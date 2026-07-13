@@ -155,6 +155,7 @@ uploaded by default.
 ## Project policy
 
 - [Contributing](CONTRIBUTING.md)
+- [Security](SECURITY.md)
 - [Citation metadata](CITATION.cff)
 - [MIT license](LICENSE)
 
