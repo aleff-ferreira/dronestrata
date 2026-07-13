@@ -1,0 +1,103 @@
+import hashlib
+import json
+import subprocess
+from pathlib import Path
+
+from mission_planner import mtp_bridge
+from mission_planner.mtp_bridge import WindowsMtpWaypointBridge, looks_like_windows_mtp_path, windows_path_to_wsl_path
+
+
+def test_detects_portuguese_android_mtp_waypoint_path():
+    assert looks_like_windows_mtp_path(
+        r"This PC\Operator's phone\Internal storage\Android\data\dji.go.v5\files\waypoint"
+    )
+
+
+def test_does_not_mark_real_filesystem_paths_as_mtp():
+    assert not looks_like_windows_mtp_path(
+        r"C:\Users\User\AppData\Local\DroneSuite\mtp_waypoint_bridge\waypoint"
+    )
+    assert not looks_like_windows_mtp_path(
+        "/mnt/c/Users/User/AppData/Local/DroneSuite/mtp_waypoint_bridge/waypoint"
+    )
+
+
+def test_converts_windows_staging_path_to_wsl_mount_path():
+    assert (
+        windows_path_to_wsl_path(r"C:\Users\User\AppData\Local\DroneSuite\mtp_waypoint_bridge\waypoint")
+        == "/mnt/c/Users/User/AppData/Local/DroneSuite/mtp_waypoint_bridge/waypoint"
+    )
+
+
+def test_powershell_runner_spools_large_variables_to_files(monkeypatch, tmp_path):
+    large_report = "x" * 300_000
+    captured = {}
+
+    def fake_run(args, **kwargs):
+        captured["args"] = args
+        command_line = " ".join(str(item) for item in args)
+        assert len(command_line) < 2_000
+        variables_path = Path(args[-1])
+        variables = json.loads(variables_path.read_text(encoding="utf-8"))
+        assert variables["ReportJson"] == large_report
+        assert "ReportJson" not in command_line
+        return subprocess.CompletedProcess(args, 0, stdout='{"ok":true}\n', stderr="")
+
+    monkeypatch.setattr(mtp_bridge, "_powershell_bridge_dir", lambda: tmp_path)
+    monkeypatch.setattr(mtp_bridge, "_wsl_path_to_windows", lambda path: str(path))
+    monkeypatch.setattr(mtp_bridge.subprocess, "run", fake_run)
+
+    result = mtp_bridge._run_powershell(
+        "powershell.exe",
+        "OutJson @{ ok=$true }",
+        {"ReportJson": large_report, "MtpPath": r"Este Computador\Phone\Internal storage"},
+        timeout=5,
+    )
+
+    assert result.returncode == 0
+    assert "-File" in captured["args"]
+    assert not list(tmp_path.iterdir())
+
+
+def test_export_script_uses_verified_copy_and_fallback_insert():
+    script = mtp_bridge._export_script()
+
+    assert "WaitForMtpChildSize" in script
+    assert "NewFallbackMissionInsert" in script
+    assert "fallback_insert" in script
+    assert "InvokeVerb" not in script
+
+
+def test_phone_verification_accepts_fallback_insert_target(monkeypatch, tmp_path):
+    payload = b"generated mission kmz"
+    expected_hash = hashlib.sha256(payload).hexdigest()
+    phone_root = tmp_path / "phone_waypoint"
+    mission = phone_root / "NEW-MISSION"
+    (mission / "image").mkdir(parents=True)
+    (mission / "NEW-MISSION.kmz").write_bytes(payload)
+    (mission / "image" / "ShotSnap.json").write_text("[]", encoding="utf-8")
+    (phone_root / "NEW-MISSION.kmz").write_bytes(payload)
+    bridge = WindowsMtpWaypointBridge(tmp_path)
+
+    monkeypatch.setattr(
+        bridge,
+        "import_waypoint",
+        lambda mtp_path, purpose: {"ok": True, "mirror_wsl_path": str(phone_root), "mtp_path": mtp_path, "purpose": purpose},
+    )
+
+    result = bridge.verify_phone_copy(
+        r"Este Computador\Phone\Internal storage\Android\data\dji.go.v5\files\waypoint",
+        {
+            "placeholder": {"folder_name": "OLD-MISSION", "kmz_name": "OLD-MISSION.kmz", "root_kmz_paths": ["OLD-MISSION.kmz"]},
+            "generated": {"sha256": expected_hash, "take_photo_count": 1},
+        },
+        {"fallback_insert": {"folder_name": "NEW-MISSION", "kmz_name": "NEW-MISSION.kmz", "root_kmz_name": "NEW-MISSION.kmz"}},
+    )
+
+    assert result["ok"] is True
+    assert result["checks"] == {
+        "folder_kmz_hash_match": True,
+        "root_kmz_hashes_match": True,
+        "shot_snap_present": True,
+    }
+    assert result["details"]["mode"] == "fallback_insert"

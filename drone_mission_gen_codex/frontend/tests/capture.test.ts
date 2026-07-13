@@ -1,0 +1,235 @@
+import { describe, expect, it } from "vitest";
+import { createDefaultState, DEFAULT_CAMERA } from "../src/core/defaults";
+import { buildMission, buildSegmentedWaypointPhotoMissions, missionToBackendSpec, segmentedMissionSetToBackendSpec } from "../src/core/mission";
+import {
+  capturePointsForMission,
+  captureQuality,
+  photoActionStrategyForMission,
+  waypointPhotoActionsVerified
+} from "../src/core/capture";
+import type { CompatibilityProfile, MissionPlan } from "../src/core/models";
+import { validateLocal } from "../src/core/validation";
+
+const square = [
+  { lat: 0, lon: 0 },
+  { lat: 0, lon: 0.001 },
+  { lat: 0.001, lon: 0.001 },
+  { lat: 0.001, lon: 0 }
+];
+
+function verifiedTakePhotoProfile(maxWaypoints = 200): CompatibilityProfile {
+  return {
+    profile_name: "test",
+    aircraft_name: "Mini 5 Pro",
+    verified: true,
+    field_tested: false,
+    max_waypoints: maxWaypoints,
+    min_speed_mps: 1,
+    max_speed_mps: 10,
+    min_altitude_m: 20,
+    max_regulatory_altitude_m: 120,
+    max_mission_distance_m: 20000,
+    nominal_flight_time_min: 24,
+    min_battery_reserve_percent: 30,
+    camera: null,
+    action_support: { takePhoto: true },
+    action_support_status: { takePhoto: "verified_from_user_files" },
+    observed_fields: {},
+    verified_sample_hashes: ["abc"],
+    notes: []
+  };
+}
+
+function longPhotoMission(count: number): MissionPlan {
+  const state = createDefaultState();
+  const settings = {
+    ...state.settings,
+    capture_method: "waypoint",
+    trigger_mode: "waypoint",
+    manual_interval_required: false,
+    photo_action_strategy: "segmented_wpml_stop_and_shoot"
+  } as MissionPlan["settings"];
+  return {
+    settings,
+    waypoints: Array.from({ length: count }, (_, index) => ({
+      point: { lat: 0, lon: index * 0.0001, alt_m: settings.altitude_m },
+      altitude_m: settings.altitude_m,
+      speed_mps: settings.speed_mps,
+      gimbal_pitch_deg: settings.gimbal_pitch_deg,
+      heading_mode: "followWayline",
+      photo: true,
+      risky: false
+    })),
+    polygon: [],
+    centerline: [],
+    poi: null,
+    stats: null,
+    source: "test_waypoint_photo_segmented"
+  };
+}
+
+describe("photo capture planning", () => {
+  it("defaults to manual interval capture before takePhoto is verified from imported files", () => {
+    const state = createDefaultState();
+    expect(state.settings.capture_mode).toBe("orthomosaic");
+    expect(state.settings.capture_method).toBe("interval");
+    expect(state.settings.trigger_mode).toBe("interval");
+  });
+
+  it("generates capture points along a grid route", () => {
+    const state = createDefaultState();
+    state.polygon = square;
+    state.gridGenerated = true;
+    state.settings.capture_method = "interval";
+    state.settings.trigger_mode = "interval";
+    const mission = buildMission(state);
+    const points = capturePointsForMission(mission, state, DEFAULT_CAMERA);
+    expect(points.length).toBeGreaterThan(2);
+    expect(points.length).toBeGreaterThanOrEqual(mission.waypoints.length);
+  });
+
+  it("generates automatic photo capture waypoints when takePhoto is verified from imported DJI files", () => {
+    const state = createDefaultState();
+    state.polygon = square;
+    state.gridGenerated = true;
+    state.settings.capture_method = "waypoint";
+    state.settings.trigger_mode = "waypoint";
+    state.profile = verifiedTakePhotoProfile(200);
+    expect(waypointPhotoActionsVerified(state)).toBe(true);
+    const mission = buildMission(state);
+    expect(mission.waypoints.some((wp) => wp.photo)).toBe(true);
+    expect(mission.source).toContain("waypoint_photo_capture");
+    const report = validateLocal(mission, state);
+    expect(report.issues.some((issue) => issue.code === "takephoto-unverified-automatic")).toBe(false);
+  });
+
+  it("turns over-limit automatic photo capture into a segmented mission set instead of a blocker", () => {
+    const state = createDefaultState();
+    state.settings.capture_method = "waypoint";
+    state.settings.trigger_mode = "waypoint";
+    state.profile = verifiedTakePhotoProfile(200);
+    const mission = longPhotoMission(405);
+
+    const strategy = photoActionStrategyForMission(mission, state, DEFAULT_CAMERA);
+    expect(strategy.key).toBe("segmented_wpml_stop_and_shoot");
+    expect(strategy.segmentCount).toBe(3);
+    expect(strategy.segmentWaypointLimit).toBe(190);
+
+    const report = validateLocal(mission, state);
+    expect(report.issues.some((issue) => issue.code === "too-many-waypoints" && issue.category === "blocking")).toBe(false);
+    expect(report.issues.some((issue) => issue.code === "automatic-capture-segmented-mission-set" && issue.category === "ready")).toBe(true);
+  });
+
+  it("builds numbered automatic photo segments under the DJI Fly waypoint limit with overlap", () => {
+    const state = createDefaultState();
+    state.settings.capture_method = "waypoint";
+    state.settings.trigger_mode = "waypoint";
+    state.profile = verifiedTakePhotoProfile(200);
+    const mission = longPhotoMission(405);
+
+    const set = buildSegmentedWaypointPhotoMissions(state, mission);
+    expect(set?.missions).toHaveLength(3);
+    expect(set?.missions.every((segment) => segment.waypoints.length <= 190)).toBe(true);
+    expect(set?.missions[0].waypoints.at(-2)?.point.lon).toBe(set?.missions[1].waypoints[0].point.lon);
+    expect(set?.missions[1].settings.name).toMatch(/_part_02$/);
+    expect(set?.missions.every((segment) => segment.settings.photo_action_strategy === "wpml_stop_and_shoot")).toBe(true);
+
+    const payload = segmentedMissionSetToBackendSpec(state, mission) as any;
+    expect(payload.mission_set.segment_count).toBe(3);
+    expect(payload.mission_segments).toHaveLength(3);
+    expect(payload.mission_segments[0].waypoints).toHaveLength(190);
+  });
+
+  it("allows automatic shutter export with a non-blocking warning when takePhoto was not observed", () => {
+    const state = createDefaultState();
+    state.polygon = square;
+    state.gridGenerated = true;
+    state.settings.capture_method = "waypoint";
+    state.settings.trigger_mode = "waypoint";
+    const mission = buildMission(state);
+    expect(mission.waypoints.some((wp) => wp.photo)).toBe(true);
+    const strategy = photoActionStrategyForMission(mission, state, DEFAULT_CAMERA);
+    expect(strategy.key).toBe("wpml_stop_and_shoot");
+    expect(strategy.canEncode).toBe(true);
+    const report = validateLocal(mission, state);
+    expect(report.issues.some((issue) => issue.code === "takephoto-unverified-automatic" && issue.category === "ready")).toBe(true);
+    expect(report.issues.some((issue) => issue.code === "takephoto-unverified-automatic" && issue.category === "blocking")).toBe(false);
+  });
+
+  it("allows Expert mode to encode official takePhoto actions without local takePhoto evidence", () => {
+    const state = createDefaultState();
+    state.polygon = square;
+    state.gridGenerated = true;
+    state.uiMode = "expert";
+    state.settings.capture_method = "waypoint";
+    state.settings.trigger_mode = "waypoint";
+    const mission = buildMission(state);
+    expect(mission.waypoints.some((wp) => wp.photo)).toBe(true);
+    const strategy = photoActionStrategyForMission(mission, state, DEFAULT_CAMERA);
+    expect(strategy.key).toBe("wpml_stop_and_shoot");
+    const report = validateLocal(mission, state);
+    expect(report.issues.some((issue) => issue.code === "takephoto-unverified-automatic" && issue.category === "ready")).toBe(true);
+  });
+
+  it("marks low-overlap orthomosaic plans as bad quality", () => {
+    const state = createDefaultState();
+    state.settings.frontal_overlap = 0.55;
+    state.settings.side_overlap = 0.50;
+    const quality = captureQuality(state, DEFAULT_CAMERA);
+    expect(quality.status).toBe("bad");
+    expect(quality.reasons.join(" ")).toMatch(/Overlap/i);
+  });
+
+  it("does not block export validity for pilot-review cautions once structure is valid", () => {
+    const state = createDefaultState();
+    state.polygon = square;
+    state.gridGenerated = true;
+    state.placeholder = { filename: "placeholder.kmz", sha256: "a", has_template: true, has_waylines: true, entries: [], values: {}, classification: {} };
+    state.waypointReport = {
+      compatibility: { profile_verified: true, score: 90 },
+      derived_limits: {},
+      states: {
+        folder_analyzed: { complete: true, missing: [], next_action: "" },
+        profile_verified: { complete: true, missing: [], next_action: "" },
+        export_ready: { complete: false, missing: [], next_action: "" }
+      }
+    } as any;
+    state.profile = {
+      profile_name: "test",
+      aircraft_name: "Mini 5 Pro",
+      verified: true,
+      field_tested: false,
+      max_waypoints: 300,
+      min_speed_mps: 1,
+      max_speed_mps: 15,
+      min_altitude_m: 20,
+      max_regulatory_altitude_m: 120,
+      max_mission_distance_m: 10000,
+      nominal_flight_time_min: 30,
+      min_battery_reserve_percent: 25,
+      camera: DEFAULT_CAMERA,
+      action_support: { takePhoto: false },
+      action_support_status: { takePhoto: "unsupported_or_absent_in_user_files" },
+      observed_fields: { droneEnumValue: "confirmed", payloadPositionIndex: "confirmed" },
+      verified_sample_hashes: ["hash"],
+      notes: []
+    };
+    const report = validateLocal(buildMission(state), state);
+    expect(report.ok).toBe(true);
+    expect(report.issues.some((issue) => issue.category === "blocking")).toBe(false);
+    expect(report.issues.some((issue) => issue.category === "pilot_review")).toBe(true);
+  });
+
+  it("exports the already-built mapping route instead of requiring backend profile camera regeneration", () => {
+    const state = createDefaultState();
+    state.polygon = square;
+    state.gridGenerated = true;
+    state.settings.capture_method = "interval";
+    state.settings.trigger_mode = "interval";
+    const mission = buildMission(state);
+    const spec = missionToBackendSpec(state, mission) as any;
+    expect(spec.generator).toBeUndefined();
+    expect(spec.waypoints.length).toBe(mission.waypoints.length);
+    expect(spec.stats.estimated_image_count).toBeGreaterThan(0);
+  });
+});

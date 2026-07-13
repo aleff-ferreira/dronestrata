@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "drone-mission-gen"
+version = "1.0.0"
+description = "Clean-room DJI Fly KMZ waypoint mission planner with safety validation."
+requires-python = ">=3.11"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Aleff Ferreira Francisco", email = "labioprot.toxin@gmail.com" }]
+dependencies = []
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[project.scripts]
+drone-plan = "mission_planner.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["mission_planner*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

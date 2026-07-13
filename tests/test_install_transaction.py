@@ -1,0 +1,285 @@
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+import pytest
+
+from dronesuit.flight_package import FlightPackageService, demo_flight_payload
+from mission_planner.generators import manual_waypoint_path
+from mission_planner.kmz import build_kmz_bytes, sha256_data
+from mission_planner.models import (
+    CameraSpec,
+    CompatibilityProfile,
+    DroneInfo,
+    MissionSettings,
+    PayloadInfo,
+    Point,
+)
+from mission_planner.profile import load_profile, save_profile
+
+
+def fake_profile() -> CompatibilityProfile:
+    return CompatibilityProfile(
+        profile_name="test-profile",
+        aircraft_name="Test Aircraft",
+        dji_fly_version="test",
+        verified=True,
+        drone_info=DroneInfo(drone_enum_value=68, drone_sub_enum_value=0, provenance="test"),
+        payload_info=PayloadInfo(payload_enum_value=None, payload_position_index=0, provenance="test"),
+        camera=CameraSpec(
+            name="test-camera",
+            image_width_px=8000,
+            image_height_px=6000,
+            sensor_width_mm=13.2,
+            sensor_height_mm=8.8,
+            focal_length_mm=8.8,
+            provenance="test",
+        ),
+        max_waypoints=200,
+        min_speed_mps=0.1,
+        max_speed_mps=15.0,
+        min_altitude_m=20.0,
+        max_regulatory_altitude_m=120.0,
+        max_mission_distance_m=10_000.0,
+        nominal_flight_time_min=25.0,
+        min_battery_reserve_percent=30.0,
+        action_support={"takePhoto": True},
+        action_support_status={"takePhoto": "verified_from_user_files"},
+        action_schema={"takePhoto": {"actionGroupModes": ["parallel"], "actionTriggerTypes": ["reachPoint"], "paramFields": ["payloadPositionIndex", "useGlobalPayloadLensIndex"]}},
+        observed_fields={"droneEnumValue": "confirmed", "payloadPositionIndex": "confirmed"},
+        verified_sample_hashes=["0" * 64],
+    )
+
+
+def make_placeholder(root: Path, profile: CompatibilityProfile) -> Path:
+    folder_name = "11111111-1111-4111-8111-111111111111"
+    folder = root / folder_name
+    folder.mkdir(parents=True)
+    mission = manual_waypoint_path(
+        [Point(0, 0, 40), Point(0, 0.001, 40)],
+        MissionSettings(name="placeholder", altitude_m=40, speed_mps=4, rth_height_m=60),
+    )
+    kmz = build_kmz_bytes(mission, profile)
+    (folder / f"{folder_name}.kmz").write_bytes(kmz)
+    (root / f"{folder_name}.kmz").write_bytes(kmz)
+    (folder / "image").mkdir()
+    (folder / "image" / "ShotSnap.json").write_text(json.dumps({"POI_POINT": {}, "WAY_POINT": {"old.jpg": 0}}), encoding="utf-8")
+    preview = root / "map_preview" / folder_name
+    preview.mkdir(parents=True)
+    (preview / f"{folder_name}.jpg").write_bytes(b"preview")
+    for item in [folder, *folder.rglob("*"), root / f"{folder_name}.kmz", preview, *preview.rglob("*")]:
+        os.utime(item, (100, 100))
+    return folder
+
+
+def make_service(tmp_path: Path, profile: CompatibilityProfile | None = None) -> FlightPackageService:
+    active = tmp_path / "private" / "profiles" / "active.json"
+    active.parent.mkdir(parents=True)
+    save_profile(profile or fake_profile(), active)
+    return FlightPackageService(
+        profile_path=active,
+        profile_seed_path=active,
+        payload_store_dir=tmp_path / "private" / "payloads",
+        install_plan_dir=tmp_path / "private" / "install_plans",
+    )
+
+
+def test_install_apply_and_rollback_restore_placeholder(tmp_path: Path) -> None:
+    root = tmp_path / "waypoint"
+    (root / "capability").mkdir(parents=True)
+    (root / "capability" / "SPEEDCapability.json").write_text("{}", encoding="utf-8")
+    profile = fake_profile()
+    folder = make_placeholder(root, profile)
+    original_hash = sha256_data((folder / f"{folder.name}.kmz").read_bytes())
+    service = make_service(tmp_path, profile)
+
+    dry = service.plan_install_transaction(root, demo_flight_payload(), selector=folder.name)
+    applied = service.apply_install_transaction(
+        root,
+        demo_flight_payload(),
+        selector=folder.name,
+        plan_id=dry["plan_id"],
+    )
+
+    assert dry["ok"] is True
+    assert dry["rollback_supported"] is True
+    assert dry["hash_verified"] is True
+    assert dry["write_count"] == len(dry["actions"])
+    assert applied["ok"] is True
+    assert applied["verification"]["checks"]["capability_json_unchanged"] is True
+    assert sha256_data((folder / f"{folder.name}.kmz").read_bytes()) != original_hash
+
+    rollback = service.rollback_install(root, applied["backup_dir"])
+
+    assert rollback["ok"] is True
+    assert sha256_data((folder / f"{folder.name}.kmz").read_bytes()) == original_hash
+    assert (root / "map_preview" / folder.name / f"{folder.name}.jpg").exists()
+
+    second_preview = service.plan_install_transaction(root, demo_flight_payload(), selector=folder.name)
+    second_apply = service.apply_install_transaction(root, demo_flight_payload(), plan_id=second_preview["plan_id"])
+    assert second_apply["ok"] is True
+    assert second_apply["backup_dir"] != applied["backup_dir"]
+
+
+def test_install_dry_run_rejects_blocking_mission_errors_before_device_scan(tmp_path: Path) -> None:
+    service = make_service(tmp_path)
+    payload = demo_flight_payload()
+    payload["waypoints"] = []
+
+    result = service.plan_install_transaction(tmp_path / "missing-waypoint", payload)
+
+    assert result["ok"] is False
+    assert result["validation"]["ok"] is False
+    assert any("no waypoints" in message.lower() for message in result["errors"])
+
+
+def test_active_profile_is_copied_to_private_mutable_state_without_changing_seed(tmp_path: Path) -> None:
+    seed = tmp_path / "package" / "seed.json"
+    seed.parent.mkdir()
+    save_profile(fake_profile(), seed)
+    seed_bytes = seed.read_bytes()
+    active = tmp_path / "runtime" / "profiles" / "active.json"
+
+    service = FlightPackageService(
+        profile_path=active,
+        profile_seed_path=seed,
+        payload_store_dir=tmp_path / "payloads",
+        install_plan_dir=tmp_path / "plans",
+    )
+    changed = service.load_profile(with_default_camera=False)
+    changed.profile_name = "controller-derived"
+    service._save_profile_atomic(changed)
+
+    assert seed.read_bytes() == seed_bytes
+    assert load_profile(active).profile_name == "controller-derived"
+    assert active.stat().st_mode & 0o077 == 0
+
+
+def test_apply_rejects_mission_profile_and_placeholder_drift(tmp_path: Path) -> None:
+    root = tmp_path / "waypoint"
+    (root / "capability").mkdir(parents=True)
+    profile = fake_profile()
+    folder = make_placeholder(root, profile)
+    original = (folder / f"{folder.name}.kmz").read_bytes()
+    service = make_service(tmp_path, profile)
+
+    mission_plan = service.plan_install_transaction(root, demo_flight_payload(), selector=folder.name)
+    changed_payload = demo_flight_payload()
+    changed_payload["settings"]["name"] = "different_exact_mission"
+    with pytest.raises(ValueError, match="mission changed"):
+        service.apply_install_transaction(root, changed_payload, plan_id=mission_plan["plan_id"])
+
+    profile_plan = service.plan_install_transaction(root, demo_flight_payload(), selector=folder.name)
+    changed_profile = service.load_profile(with_default_camera=False)
+    changed_profile.profile_name = "changed-after-preview"
+    service._save_profile_atomic(changed_profile)
+    with pytest.raises(ValueError, match="profile changed"):
+        service.apply_install_transaction(root, demo_flight_payload(), plan_id=profile_plan["plan_id"])
+
+    service._save_profile_atomic(profile)
+    placeholder_plan = service.plan_install_transaction(root, demo_flight_payload(), selector=folder.name)
+    (folder / "image" / "ShotSnap.json").write_text('{"changed":true}', encoding="utf-8")
+    result = service.apply_install_transaction(root, demo_flight_payload(), plan_id=placeholder_plan["plan_id"])
+
+    assert result["ok"] is False
+    assert result["precondition_failed"] is True
+    assert (folder / f"{folder.name}.kmz").read_bytes() == original
+
+
+def test_preview_binds_the_exact_hash_verified_stored_mission(tmp_path: Path) -> None:
+    profile = fake_profile()
+    root = tmp_path / "waypoint"
+    (root / "capability").mkdir(parents=True)
+    folder = make_placeholder(root, profile)
+    service = make_service(tmp_path, profile)
+    stored = service.store_planner_payload(demo_flight_payload())
+    reference = {"payload_id": stored["payload_id"], "sha256": stored["sha256"]}
+
+    preview = service.plan_install_transaction(root, reference, selector=folder.name)
+    applied = service.apply_install_transaction(root, reference, plan_id=preview["plan_id"])
+
+    assert preview["mission_sha256"] == stored["sha256"]
+    assert applied["ok"] is True
+
+
+def test_plan_is_expiring_one_use_and_bound_to_root(tmp_path: Path) -> None:
+    profile = fake_profile()
+    root = tmp_path / "waypoint"
+    other_root = tmp_path / "other" / "waypoint"
+    (root / "capability").mkdir(parents=True)
+    (other_root / "capability").mkdir(parents=True)
+    folder = make_placeholder(root, profile)
+    other = make_placeholder(other_root, profile)
+    service = make_service(tmp_path, profile)
+
+    root_plan = service.plan_install_transaction(root, demo_flight_payload(), selector=folder.name)
+    with pytest.raises(ValueError, match="root changed"):
+        service.apply_install_transaction(other_root, demo_flight_payload(), selector=other.name, plan_id=root_plan["plan_id"])
+
+    expiring = service.plan_install_transaction(root, demo_flight_payload(), selector=folder.name)
+    plan_path = service._install_plan_path(expiring["plan_id"])
+    record = json.loads(plan_path.read_text(encoding="utf-8"))
+    record["expires_at_epoch"] = 0
+    service._write_install_plan(record)
+    with pytest.raises(ValueError, match="expired"):
+        service.apply_install_transaction(root, demo_flight_payload(), plan_id=expiring["plan_id"])
+
+    usable = service.plan_install_transaction(root, demo_flight_payload(), selector=folder.name)
+    applied = service.apply_install_transaction(root, demo_flight_payload(), plan_id=usable["plan_id"])
+    assert applied["ok"] is True
+    with pytest.raises(ValueError, match="already used"):
+        service.apply_install_transaction(root, demo_flight_payload(), plan_id=usable["plan_id"])
+
+
+def test_rollback_requires_untampered_manifest_and_private_apply_receipt(tmp_path: Path) -> None:
+    profile = fake_profile()
+    root = tmp_path / "waypoint"
+    (root / "capability").mkdir(parents=True)
+    folder = make_placeholder(root, profile)
+    service = make_service(tmp_path, profile)
+    preview = service.plan_install_transaction(root, demo_flight_payload(), selector=folder.name)
+    applied = service.apply_install_transaction(root, demo_flight_payload(), plan_id=preview["plan_id"])
+    manifest = Path(applied["backup_manifest"])
+    manifest.write_text(manifest.read_text(encoding="utf-8") + " ", encoding="utf-8")
+
+    result = service.rollback_install(root, applied["backup_dir"])
+
+    assert result["ok"] is False
+    assert result["rollback_verified"] is False
+    assert "private apply receipt" in result["error"]
+
+
+def test_symlinked_waypoint_or_placeholder_is_never_modified(tmp_path: Path) -> None:
+    profile = fake_profile()
+    real_root = tmp_path / "real" / "waypoint"
+    (real_root / "capability").mkdir(parents=True)
+    make_placeholder(real_root, profile)
+    linked_root = tmp_path / "linked-waypoint"
+    linked_root.symlink_to(real_root, target_is_directory=True)
+    service = make_service(tmp_path, profile)
+
+    with pytest.raises(ValueError, match="symbolic link"):
+        service.plan_install_transaction(linked_root, demo_flight_payload())
+
+    unsafe_root = tmp_path / "unsafe" / "waypoint"
+    unsafe_root.mkdir(parents=True)
+    real_mission = next(path for path in real_root.iterdir() if path.name not in {"capability", "map_preview"} and path.is_dir())
+    (unsafe_root / "linked-mission").symlink_to(real_mission, target_is_directory=True)
+    result = service.plan_install_transaction(unsafe_root, demo_flight_payload())
+    assert result["ok"] is False
+    assert "No saved DJI Fly placeholder" in result["errors"][0]
+
+
+def test_windows_mtp_rollback_is_explicitly_unsupported(tmp_path: Path) -> None:
+    service = make_service(tmp_path)
+
+    result = service.rollback_install(
+        r"This PC\Phone\Internal storage\Android\data\dji.go.v5\files\waypoint",
+        tmp_path / "staging-backup",
+    )
+
+    assert result["ok"] is False
+    assert result["rollback_supported"] is False
+    assert result["rollback_verified"] is False

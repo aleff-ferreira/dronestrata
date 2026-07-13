@@ -1,0 +1,41 @@
+# Python
+__pycache__/
+*.pyc
+*.egg-info/
+build/
+dist/
+.venv/
+.pytest_cache/
+*.tsbuildinfo
+**/test-results/
+**/playwright-report/
+
+# Runtime state and generated artifacts
+.dronesuit_ops/
+.dronesuit_tools/
+.dronesuit_runtime/*
+!.dronesuit_runtime/start_server.py
+mm3d-LogFile.txt
+
+# Node (legacy planner frontend source)
+drone_mission_gen_codex/frontend/node_modules/
+
+# Editor / OS noise
+*.swp
+*Zone.Identifier
+
+# Private survey data and local reference material (never publish)
+references/
+orthophotos_*/
+drone_mission_gen_codex/waypoint/
+drone_mission_gen_codex/flightplan/
+.dronesuit_runtime/operation_log.jsonl
+.dronesuit_runtime/uploads/
+
+# Vendored MicMac tree (2.3 GB; install separately - see README "Engines")
+orthoGEN/micmac/
+orthoGEN/.mm3d_probe/
+orthoGEN/runs/
+
+# MicMac crash dumps
+MM-Error-*.txt

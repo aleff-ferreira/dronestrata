@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools==80.9.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dronesuit"
+version = "1.0.0"
+description = "Native drone flight design and map building suite."
+requires-python = ">=3.11"
+license = "MIT"
+authors = [{ name = "Aleff Ferreira Francisco", email = "labioprot.toxin@gmail.com" }]
+dependencies = [
+    "Pillow==12.3.0",
+    "exifread==3.5.1",
+    "numpy==2.5.1",
+]
+
+[project.optional-dependencies]
+test = ["pytest==9.1.1"]
+
+[project.scripts]
+dronesuit = "dronesuit.safe_ops:launcher_main"
+
+[tool.setuptools]
+include-package-data = false
+
+[tool.setuptools.packages.find]
+include = ["dronesuit*", "drone_mission_gen_codex*", "orthoGEN*"]
+exclude = ["orthoGEN.micmac*"]
+namespaces = false
+
+[tool.setuptools.package-data]
+dronesuit = ["web/*.html", "web/*.js", "web/*.css", "web/media/*.png"]
+drone_mission_gen_codex = ["profiles/*.json", "profiles/*.md", "web/*.html", "web/assets/*.js", "web/assets/*.css"]
+orthoGEN = ["README.md", "requirements.txt"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
