@@ -60,6 +60,7 @@ import {
 } from "./ui/location";
 
 // ============================================================ DOM
+const dronesuitIconUrl = new URL("./assets/dronesuit_icon.png", import.meta.url).href;
 const root = document.querySelector<HTMLDivElement>("#app")!;
 root.innerHTML = `
   <div class="appShell" role="application">
@@ -72,9 +73,9 @@ root.innerHTML = `
     </div>
 
     <div class="topBar">
-      <div class="brandPill" title="Mini 5 Pro Mission Planner">
-        <span class="brandMark">M5</span>
-        <span class="brandText">Mini 5 Pro Mission Planner</span>
+      <div class="brandPill" role="img" aria-label="dronesuit Flight Planner" title="dronesuit Flight Planner for Mini 5 Pro">
+        <span class="brandMark" aria-hidden="true"><img src="${dronesuitIconUrl}" alt="" width="512" height="512" /></span>
+        <span class="brandText"><strong>dronesuit</strong><small>Flight planner</small></span>
       </div>
 
       <div class="searchPanel" id="searchPanel">
@@ -278,22 +279,22 @@ function installLayers(): void {
   });
   if (!map.getLayer("draftPolygonFill")) {
     map.addLayer({ id: "userAccuracyFill", type: "fill", source: "userAccuracy",
-      paint: { "fill-color": "#2563eb", "fill-opacity": 0.14 } });
+      paint: { "fill-color": "#f92f8b", "fill-opacity": 0.14 } });
     map.addLayer({ id: "userAccuracyOutline", type: "line", source: "userAccuracy",
-      paint: { "line-color": "#2563eb", "line-width": 1.6, "line-opacity": 0.7 } });
+      paint: { "line-color": "#f92f8b", "line-width": 1.6, "line-opacity": 0.7 } });
     map.addLayer({ id: "userLocationHalo", type: "circle", source: "userLocation",
-      paint: { "circle-radius": 15, "circle-color": "#2563eb", "circle-opacity": 0.18 } });
+      paint: { "circle-radius": 15, "circle-color": "#f92f8b", "circle-opacity": 0.18 } });
     map.addLayer({ id: "userLocationDot", type: "circle", source: "userLocation",
       paint: {
         "circle-radius": 6,
-        "circle-color": "#2563eb",
+        "circle-color": "#f92f8b",
         "circle-stroke-color": "#ffffff",
         "circle-stroke-width": 2.5
       } });
     map.addLayer({ id: "draftPolygonFill", type: "fill", source: "draftPolygon",
-      paint: { "fill-color": "#4f9cf9", "fill-opacity": 0.18 } });
+      paint: { "fill-color": "#18ddf3", "fill-opacity": 0.18 } });
     map.addLayer({ id: "draftPolygonOutline", type: "line", source: "draftPolygon",
-      paint: { "line-color": "#4f9cf9", "line-width": 2.4 } });
+      paint: { "line-color": "#18ddf3", "line-width": 2.4 } });
     map.addLayer({ id: "draftPolygonInvalid", type: "line", source: "draftPolygon",
       filter: ["==", ["get", "invalid"], true],
       paint: { "line-color": "#ff6b6b", "line-width": 3, "line-dasharray": [2, 2] } });
@@ -333,10 +334,10 @@ function installLayers(): void {
       } });
     map.addLayer({ id: "poiCircle", type: "circle", source: "poi",
       filter: ["==", ["geometry-type"], "Point"],
-      paint: { "circle-radius": 8, "circle-color": "#7c3aed", "circle-stroke-color": "#ffffff", "circle-stroke-width": 2 } });
+      paint: { "circle-radius": 8, "circle-color": "#f92f8b", "circle-stroke-color": "#ffffff", "circle-stroke-width": 2 } });
     map.addLayer({ id: "orbitPreview", type: "line", source: "poi",
       filter: ["==", ["geometry-type"], "LineString"],
-      paint: { "line-color": "#7c3aed", "line-width": 2, "line-dasharray": [2, 2] } });
+      paint: { "line-color": "#f92f8b", "line-width": 2, "line-dasharray": [2, 2] } });
     map.addLayer({ id: "safetyLine", type: "line", source: "safety",
       paint: { "line-color": "#fbbf24", "line-width": 1.5, "line-dasharray": [1, 2], "line-opacity": 0.6 } });
   }
@@ -986,6 +987,23 @@ document.getElementById("moreBtn")!.addEventListener("click", () => {
             sub: state.allowOnlineGeocoder ? "Currently using Nominatim" : "Coordinates only",
             icon: "⌕",
             action: () => { state.allowOnlineGeocoder = !state.allowOnlineGeocoder; saveState(state); showToast(state.allowOnlineGeocoder ? "Online search enabled." : "Online search disabled."); }
+          }
+        ]
+      },
+      {
+        title: "About dronesuit",
+        items: [
+          {
+            label: "Free software - AGPL-3.0-or-later",
+            sub: "Source code and license on GitHub",
+            icon: "◆",
+            action: () => { window.open("https://github.com/aleff-ferreira/dronesuit", "_blank", "noopener"); }
+          },
+          {
+            label: "Third-party notices",
+            sub: "Licenses of bundled map libraries",
+            icon: "§",
+            action: () => { window.open("/assets/THIRD-PARTY-NOTICES.txt", "_blank", "noopener"); }
           }
         ]
       }

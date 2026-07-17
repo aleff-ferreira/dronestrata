@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """OpenDroneMap fallback map-build engine.
 
 The bundled MicMac stack is dronesuit's primary engine, but it cannot reconstruct
@@ -32,8 +33,11 @@ from .paths import MANAGED_TOOLS_ROOT
 from .process_guard import (
     CONTAINER_MANAGED_LABEL,
     CONTAINER_RUN_LABEL,
+    MEMORY_GUARD_EXIT_CODE,
     ManagedContainerCleanup,
+    ProcessMemorySafetyStop,
     cleanup_managed_container,
+    external_process_memory_guard_kwargs,
     guarded_popen,
     terminate_guarded_process,
 )
@@ -50,6 +54,66 @@ RESTART_SUPPORT = {
 }
 _ACTIVE_LOCK = threading.Lock()
 _ACTIVE_EVENTS: dict[str, threading.Event] = {}
+_ODM_PROGRESS_ORDER = (
+    "prepare_dataset",
+    "match_photos",
+    "solve_cameras",
+    "georeference",
+    "build_surface",
+    "build_orthomosaic",
+    "inspect_outputs",
+)
+_ODM_PROGRESS_INDEX = {stage: index for index, stage in enumerate(_ODM_PROGRESS_ORDER)}
+
+
+def _odm_progress_stage(line: str, current_stage: str) -> str:
+    """Translate ODM's unstructured phase log into a monotonic workflow stage."""
+
+    if current_stage not in _ODM_PROGRESS_INDEX:
+        raise ValueError(f"Unknown canonical ODM progress stage: {current_stage!r}")
+    text = line.casefold().replace("-", "_")
+    candidate = current_stage
+    if any(token in text for token in (
+        "odm_orthophoto",
+        "orthophoto stage",
+        "orthophoto generation",
+        "odm_orthophoto.tif",
+    )):
+        candidate = "build_orthomosaic"
+    elif any(token in text for token in (
+        "odm_dem",
+        "dem stage",
+        "odm_filterpoints",
+        "odm_meshing",
+        "mvs_texturing",
+        "openmvs",
+        "dense point cloud",
+    )):
+        candidate = "build_surface"
+    elif any(token in text for token in (
+        "odm_georeferencing",
+        "georeferencing stage",
+        "georeferenced model",
+    )):
+        candidate = "georeference"
+    elif any(token in text for token in (
+        "reconstruct.py",
+        "reconstruction stage",
+        "bundle adjustment",
+        "reconstructing",
+    )):
+        candidate = "solve_cameras"
+    elif any(token in text for token in (
+        "opensfm",
+        "detect_features",
+        "match_features",
+        "create_tracks",
+        "feature matching",
+    )):
+        candidate = "match_photos"
+    if _ODM_PROGRESS_INDEX[candidate] < _ODM_PROGRESS_INDEX[current_stage]:
+        return current_stage
+    return candidate
 
 
 class EngineCancelled(RuntimeError):
@@ -218,11 +282,23 @@ def _run_raster_qa(
     return output
 
 
-def _run_quiet_checked(cmd: list[str], stop_event: threading.Event) -> None:
+def _run_quiet_checked(
+    cmd: list[str],
+    stop_event: threading.Event,
+    *,
+    stage: str = "ODM post-processing",
+) -> None:
     popen_kwargs: dict[str, Any] = {} if os.name != "nt" else {
         "creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
     }
-    proc = guarded_popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, **popen_kwargs)
+    proc = guarded_popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        **external_process_memory_guard_kwargs(),
+        **popen_kwargs,
+    )
     tail: deque[str] = deque(maxlen=30)
 
     def drain() -> None:
@@ -242,6 +318,8 @@ def _run_quiet_checked(cmd: list[str], stop_event: threading.Event) -> None:
     reader.join(timeout=2)
     if proc.returncode:
         detail = "\n".join(tail)
+        if proc.returncode == MEMORY_GUARD_EXIT_CODE:
+            raise ProcessMemorySafetyStop.from_output(stage, tuple(tail))
         raise RuntimeError(
             f"Post-processing command exited {proc.returncode}: {' '.join(cmd[:2])}"
             + (f"\n{detail}" if detail else "")
@@ -256,6 +334,7 @@ def _normalise_product_rasters(ortho: Path, dsm: Path, stop_event: threading.Eve
             _run_quiet_checked(
                 [gdalwarp, "-overwrite", "-dstalpha", "-co", "COMPRESS=LZW", "-co", "TILED=YES", str(ortho), str(output)],
                 stop_event,
+                stage="Normalizing the ODM orthomosaic alpha band",
             )
             os.replace(output, ortho)
         finally:
@@ -266,6 +345,7 @@ def _normalise_product_rasters(ortho: Path, dsm: Path, stop_event: threading.Eve
             _run_quiet_checked(
                 [gdalwarp, "-overwrite", "-dstnodata", "-9999", "-co", "COMPRESS=LZW", "-co", "TILED=YES", str(dsm), str(output)],
                 stop_event,
+                stage="Normalizing the ODM DSM NoData metadata",
             )
             os.replace(output, dsm)
         finally:
@@ -390,7 +470,13 @@ def _validate_and_publish(
     return contract, None, None
 
 
-def build_odm_command(photos_dir: Path, project_dir: Path, *, ortho_resolution_cm: float | None = None) -> list[str]:
+def build_odm_command(
+    photos_dir: Path,
+    project_dir: Path,
+    *,
+    ortho_resolution_cm: float | None = None,
+    container_memory_limit_bytes: int | None = None,
+) -> list[str]:
     """Compose the ODM invocation for the detected runtime.
 
     ODM expects images under <project>/images/. For the container runtime the
@@ -408,8 +494,19 @@ def build_odm_command(photos_dir: Path, project_dir: Path, *, ortho_resolution_c
         return [*found["command"], "--project-path", str(project_dir.parent), project_dir.name, *opts]
     # container runtime: bind-mount the datasets root and address the project by name
     datasets_root = project_dir.parent
+    resource_options: list[str] = []
+    if container_memory_limit_bytes is not None and container_memory_limit_bytes > 0:
+        # The heavy ODM process belongs to the runtime daemon, not the attached
+        # Docker/Podman CLI process group, so enforce the same ceiling in-container.
+        resource_options = [
+            "--memory",
+            str(int(container_memory_limit_bytes)),
+            "--memory-swap",
+            str(int(container_memory_limit_bytes)),
+        ]
     return [
         *found["command"],
+        *resource_options,
         "--label",
         f"{CONTAINER_MANAGED_LABEL}=true",
         "--label",
@@ -442,17 +539,18 @@ def run_odm(
     The final update carries ok=True and ortho_path when the orthomosaic exists.
     """
     if resume_run_dir is not None:
-        yield {"status": "failed", "running": False, "ok": False, "restart_support": restart_support(),
+        yield {"status": "failed", "stage": "prepare_dataset", "running": False, "ok": False, "restart_support": restart_support(),
                "log": "This ODM integration cannot safely resume an unverified partial run. Retry creates a new run and preserves prior evidence."}
         return
     photos = Path(photos_dir).expanduser().resolve(strict=False)
     if not photos.is_dir():
-        yield {"status": "failed", "running": False, "log": f"Photo folder not found: {photos}", "ok": False}
+        yield {"status": "failed", "stage": "prepare_dataset", "running": False, "log": f"Photo folder not found: {photos}", "ok": False}
         return
     found = detect_odm()
     if not found:
         yield {
             "status": "failed",
+            "stage": "prepare_dataset",
             "running": False,
             "ok": False,
             "log": "OpenDroneMap is not installed. Install a container runtime and 'docker pull opendronemap/odm', "
@@ -466,12 +564,12 @@ def run_odm(
     try:
         (project / "images").mkdir(parents=True, exist_ok=False)
     except FileExistsError:
-        yield {"status": "failed", "running": False, "ok": False,
+        yield {"status": "failed", "stage": "prepare_dataset", "running": False, "ok": False,
                "log": f"ODM run directory already exists and will not be reused: {project}"}
         return
     event = stop_event or threading.Event()
     if event.is_set():
-        yield {"status": "stopped", "running": False, "ok": False, "run_dir": str(project),
+        yield {"status": "stopped", "stage": "prepare_dataset", "running": False, "ok": False, "run_dir": str(project),
                "restart_support": restart_support(), "log": "ODM build cancelled before launch."}
         return
     project_key = str(project)
@@ -485,7 +583,7 @@ def run_odm(
         if event.is_set():
             with _ACTIVE_LOCK:
                 _ACTIVE_EVENTS.pop(project_key, None)
-            yield {"status": "stopped", "running": False, "ok": False, "run_dir": str(project),
+            yield {"status": "stopped", "stage": "prepare_dataset", "running": False, "ok": False, "run_dir": str(project),
                    "restart_support": restart_support(), "log": "ODM build cancelled while staging photos."}
             return
         dst = project / "images" / item.name
@@ -497,7 +595,7 @@ def run_odm(
     if linked < 2:
         with _ACTIVE_LOCK:
             _ACTIVE_EVENTS.pop(project_key, None)
-        yield {"status": "failed", "running": False, "ok": False, "log": "ODM needs at least two images."}
+        yield {"status": "failed", "stage": "prepare_dataset", "running": False, "ok": False, "log": "ODM needs at least two images."}
         return
 
     try:
@@ -507,7 +605,7 @@ def run_odm(
     except Exception as exc:
         with _ACTIVE_LOCK:
             _ACTIVE_EVENTS.pop(project_key, None)
-        yield {"status": "failed", "running": False, "ok": False, "run_dir": str(project),
+        yield {"status": "failed", "stage": "prepare_dataset", "running": False, "ok": False, "run_dir": str(project),
                "log": f"Could not fingerprint the ODM input dataset: {exc}"}
         return
     manifest_path = project / "source_manifest.json"
@@ -516,8 +614,19 @@ def run_odm(
     manifest_tmp.chmod(0o600)
     os.replace(manifest_tmp, manifest_path)
 
-    cmd = build_odm_command(photos, project, ortho_resolution_cm=ortho_resolution_cm)
-    yield {"status": "ODM starting", "running": True, "run_dir": str(project), "log": " ".join(cmd)}
+    memory_guard_kwargs = external_process_memory_guard_kwargs()
+    cmd = build_odm_command(
+        photos,
+        project,
+        ortho_resolution_cm=ortho_resolution_cm,
+        container_memory_limit_bytes=(
+            memory_guard_kwargs.get("guard_max_group_rss_bytes")
+            if found.get("kind") == "container"
+            else None
+        ),
+    )
+    current_stage = "prepare_dataset"
+    yield {"status": "ODM starting", "stage": current_stage, "running": True, "run_dir": str(project), "log": " ".join(cmd)}
     try:
         popen_kwargs: dict[str, Any] = {} if os.name != "nt" else {
             "creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
@@ -536,20 +645,24 @@ def run_odm(
             text=True,
             bufsize=1,
             container_cleanup=container_cleanup,
+            **memory_guard_kwargs,
             **popen_kwargs,
         )
     except Exception as exc:  # noqa: BLE001
         with _ACTIVE_LOCK:
             _ACTIVE_EVENTS.pop(project_key, None)
-        yield {"status": "failed", "running": False, "ok": False, "log": f"Could not launch ODM: {exc}"}
+        yield {"status": "failed", "stage": current_stage, "running": False, "ok": False, "log": f"Could not launch ODM: {exc}"}
         return
     assert proc.stdout is not None
     output: queue.Queue[str | None] = queue.Queue(maxsize=2000)
+    output_tail: deque[str] = deque(maxlen=30)
 
     def drain() -> None:
         try:
             for line in iter(proc.stdout.readline, ""):
-                output.put(line.rstrip())
+                stripped = line.rstrip()
+                output_tail.append(stripped)
+                output.put(stripped)
         finally:
             output.put(None)
 
@@ -569,20 +682,35 @@ def run_odm(
             if line is None:
                 saw_eof = True
             elif line:
-                yield {"status": "ODM running", "running": True, "run_dir": str(project), "log": line}
+                current_stage = _odm_progress_stage(line, current_stage)
+                yield {"status": "ODM running", "stage": current_stage, "running": True, "run_dir": str(project), "log": line}
         proc.wait()
         reader.join(timeout=2)
     except EngineCancelled as exc:
-        yield {"status": "stopped", "running": False, "ok": False, "run_dir": str(project), "log": str(exc)}
+        yield {"status": "stopped", "stage": current_stage, "running": False, "ok": False, "run_dir": str(project), "log": str(exc)}
         return
     finally:
         if proc.poll() is not None:
             (project / ".odm-container.cid").unlink(missing_ok=True)
         with _ACTIVE_LOCK:
             _ACTIVE_EVENTS.pop(project_key, None)
+    if proc.returncode == MEMORY_GUARD_EXIT_CODE:
+        stopped = ProcessMemorySafetyStop.from_output("OpenDroneMap reconstruction", tuple(output_tail))
+        yield {
+            "status": "action_required",
+            "stage": current_stage,
+            "running": False,
+            "ok": False,
+            "run_dir": str(project),
+            "restart_support": restart_support(),
+            "failure": stopped.failure_payload(engine="odm"),
+            "log": str(stopped),
+        }
+        return
     ortho = project / ODM_ORTHO_RELPATH
     dsm = project / ODM_DSM_RELPATH
     if proc.returncode == 0 and ortho.is_file() and dsm.is_file():
+        current_stage = "build_orthomosaic"
         from .product_contract import fingerprint_dataset
 
         final_dataset = fingerprint_dataset(project / "images", recursive=False)
@@ -596,6 +724,7 @@ def run_odm(
             quarantine_artifacts(staging, project / "quarantine", reason="dataset-changed-during-run")
             yield {
                 "status": "failed",
+                "stage": current_stage,
                 "running": False,
                 "ok": False,
                 "run_dir": str(project),
@@ -610,18 +739,32 @@ def run_odm(
         except EngineCancelled as exc:
             with _ACTIVE_LOCK:
                 _ACTIVE_EVENTS.pop(project_key, None)
-            yield {"status": "stopped", "running": False, "ok": False, "run_dir": str(project),
+            yield {"status": "stopped", "stage": current_stage, "running": False, "ok": False, "run_dir": str(project),
                    "restart_support": restart_support(), "log": str(exc)}
             return
+        except ProcessMemorySafetyStop as exc:
+            yield {
+                "status": "action_required",
+                "stage": current_stage,
+                "running": False,
+                "ok": False,
+                "run_dir": str(project),
+                "restart_support": restart_support(),
+                "failure": exc.failure_payload(engine="odm"),
+                "log": str(exc),
+            }
+            return
         except RuntimeError as exc:
-            yield {"status": "Normalizing output warning", "running": True, "run_dir": str(project),
+            yield {"status": "Normalizing output warning", "stage": current_stage, "running": True, "run_dir": str(project),
                    "log": str(exc) + "; the product contract will report any resulting incompatibility."}
         finally:
             with _ACTIVE_LOCK:
                 _ACTIVE_EVENTS.pop(project_key, None)
         contributing, registration_method, registration_observed = _odm_registration_evidence(project, linked)
+        current_stage = "inspect_outputs"
         yield {
             "status": "ODM product QA",
+            "stage": current_stage,
             "running": True,
             "run_dir": str(project),
             "log": f"Measuring raster integrity, coverage, sharpness, seams, and overlap evidence ({contributing}/{linked} registered photos).",
@@ -636,13 +779,25 @@ def run_odm(
                 stop_event=event,
             )
         except EngineCancelled as exc:
-            yield {"status": "stopped", "running": False, "ok": False, "run_dir": str(project),
+            yield {"status": "stopped", "stage": current_stage, "running": False, "ok": False, "run_dir": str(project),
                    "restart_support": restart_support(), "log": str(exc)}
+            return
+        except ProcessMemorySafetyStop as exc:
+            yield {
+                "status": "action_required",
+                "stage": current_stage,
+                "running": False,
+                "ok": False,
+                "run_dir": str(project),
+                "restart_support": restart_support(),
+                "failure": exc.failure_payload(engine="odm"),
+                "log": str(exc),
+            }
             return
         except RuntimeError as exc:
             # Continue to the shared contract.  Missing core evidence rejects and
             # quarantines the candidate instead of losing the engine output.
-            yield {"status": "ODM QA warning", "running": True, "run_dir": str(project),
+            yield {"status": "ODM QA warning", "stage": current_stage, "running": True, "run_dir": str(project),
                    "log": f"Shared raster QA could not complete: {exc}"}
         finally:
             with _ACTIVE_LOCK:
@@ -655,6 +810,7 @@ def run_odm(
         shutil.move(str(dsm), str(dsm_candidate))
         yield {
             "status": "Validating product integrity",
+            "stage": current_stage,
             "running": True,
             "run_dir": str(project),
             "log": "Decoding and hashing every orthomosaic and DSM block before atomic publication.",
@@ -687,6 +843,7 @@ def run_odm(
                     pass
             yield {
                 "status": "stopped",
+                "stage": current_stage,
                 "running": False,
                 "ok": False,
                 "run_dir": str(project),
@@ -706,6 +863,7 @@ def run_odm(
                     shutil.move(str(staging), str(fallback))
             yield {
                 "status": "failed",
+                "stage": current_stage,
                 "running": False,
                 "ok": False,
                 "run_dir": str(project),
@@ -717,6 +875,7 @@ def run_odm(
         failures = (product.get("qa") or {}).get("failures") or []
         yield {
             "status": "complete" if accepted else product["state"],
+            "stage": current_stage,
             "product_status": product["state"],
             "running": False,
             "ok": accepted,
@@ -732,6 +891,7 @@ def run_odm(
     else:
         yield {
             "status": "failed",
+            "stage": current_stage,
             "running": False,
             "ok": False,
             "run_dir": str(project),

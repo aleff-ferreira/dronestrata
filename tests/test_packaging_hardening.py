@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 from __future__ import annotations
 
 import importlib
@@ -22,6 +23,7 @@ def test_wheel_configuration_contains_runtime_siblings_and_assets() -> None:
     assert "orthoGEN.micmac*" in package_find["exclude"]
     assert "profiles/*.json" in package_data["drone_mission_gen_codex"]
     assert "web/assets/*.js" in package_data["drone_mission_gen_codex"]
+    assert "web/assets/*.png" in package_data["drone_mission_gen_codex"]
     assert "web/media/*.png" in package_data["dronesuit"]
     assert Path("drone_mission_gen_codex/__init__.py").is_file()
     assert Path("orthoGEN/__init__.py").is_file()
@@ -44,6 +46,19 @@ def test_install_and_runner_use_local_noneditable_runtime() -> None:
     assert "MANAGED_TOOLS_ROOT" in runner
     assert "$TOOLS_ROOT/env_micmac_build/bin" in runner
     assert 'cd "$HERE"' in runner
+
+
+def test_project_is_agpl_dual_licensed() -> None:
+    config = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+    project = config["project"]
+
+    assert project["license"] == "AGPL-3.0-or-later"
+    assert project["license-files"] == ["LICENSE", "NOTICE", "COMMERCIAL.md"]
+    assert config["tool"]["setuptools"]["include-package-data"] is False
+    for name in project["license-files"]:
+        assert Path(name).is_file()
+    assert "GNU AFFERO GENERAL PUBLIC LICENSE" in Path("LICENSE").read_text(encoding="utf-8")
+    assert "Copyright (C) 2026 Aleff Ferreira Francisco" in Path("LICENSE").read_text(encoding="utf-8")
 
 
 def test_console_entry_uses_friendly_launcher() -> None:

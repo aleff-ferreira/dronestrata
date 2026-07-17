@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 from __future__ import annotations
 
 from pathlib import Path
@@ -22,6 +23,7 @@ def test_primary_routes_use_native_lifecycle_names() -> None:
     assert "/api/map/command-plan" in all_routes
     assert "/api/dji-fly/preview-load" in all_routes
     assert "/api/package/export" in all_routes
+    assert "/media/dronesuit_icon.png" in PRIMARY_ROUTES["GET"]
     assert "/media/orthomosaic-canopy.png" in PRIMARY_ROUTES["GET"]
     assert "/api/micmac/plan" not in all_routes
     assert "/api/dataset/analyze" not in all_routes
@@ -31,6 +33,7 @@ def test_primary_routes_use_native_lifecycle_names() -> None:
 def test_main_ui_media_route_is_exactly_allowlisted() -> None:
     server = (ROOT / "dronesuit" / "app_server.py").read_text(encoding="utf-8")
 
+    assert 'parsed.path == "/media/dronesuit_icon.png"' in server
     assert 'parsed.path == "/media/orthomosaic-canopy.png"' in server
     assert 'parsed.path.startswith("/media/")' not in server
 

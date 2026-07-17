@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 import os
 import queue
 import shutil
@@ -6,9 +7,23 @@ import threading
 from typing import Dict, Generator, Optional
 
 try:  # Installed package
-    from .utils import StopRequested, guarded_popen, terminate_process_tree
+    from .utils import (
+        MEMORY_GUARD_EXIT_CODE,
+        ProcessMemorySafetyStop,
+        StopRequested,
+        external_process_memory_guard_kwargs,
+        guarded_popen,
+        terminate_process_tree,
+    )
 except ImportError:  # Legacy direct import
-    from utils import StopRequested, guarded_popen, terminate_process_tree
+    from utils import (  # type: ignore
+        MEMORY_GUARD_EXIT_CODE,
+        ProcessMemorySafetyStop,
+        StopRequested,
+        external_process_memory_guard_kwargs,
+        guarded_popen,
+        terminate_process_tree,
+    )
 
 
 def _run_cmd(cmd, workdir, log_cb, stop_event) -> Generator[Dict, None, None]:
@@ -26,10 +41,12 @@ def _run_cmd(cmd, workdir, log_cb, stop_event) -> Generator[Dict, None, None]:
             stderr=subprocess.STDOUT,
             text=True,
             bufsize=1,
+            **external_process_memory_guard_kwargs(),
             **popen_kwargs,
         )
         assert proc.stdout is not None
         output: queue.Queue[Optional[str]] = queue.Queue(maxsize=2000)
+        output_tail: list[str] = []
 
         def drain() -> None:
             try:
@@ -53,10 +70,14 @@ def _run_cmd(cmd, workdir, log_cb, stop_event) -> Generator[Dict, None, None]:
             if line is None:
                 saw_eof = True
             elif line:
+                output_tail.append(line)
+                del output_tail[:-30]
                 log_cb(line)
                 yield {"log": line}
         proc.wait()
         reader.join(timeout=2)
+        if proc.returncode == MEMORY_GUARD_EXIT_CODE:
+            raise ProcessMemorySafetyStop.from_output("MicMac georeferencing", output_tail)
         if proc.returncode:
             raise RuntimeError(f"Command failed with exit {proc.returncode}")
     except StopRequested:

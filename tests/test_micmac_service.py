@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 from __future__ import annotations
 
 import importlib
@@ -5,6 +6,7 @@ import sys
 import types
 from pathlib import Path
 
+import pytest
 from PIL import Image
 
 from dronesuit import photo_map_engine as pme
@@ -234,6 +236,15 @@ def test_gps_georef_alias_normalizes_to_exif(tmp_path: Path) -> None:
 
     assert config.georef_mode == "exif"
     assert commands[1]["cmd"][:2] == ["mm3d", "XifGps2Xml"]
+
+
+def test_colmap_orthomosaic_resolution_override_is_validated() -> None:
+    assert config_from_payload({"ortho_resolution_m": "0.12"}).ortho_resolution_m == pytest.approx(0.12)
+
+    with pytest.raises(ValueError, match="between 0.01 and 5"):
+        config_from_payload({"ortho_resolution_m": 0.005})
+    with pytest.raises(ValueError, match="between 0.01 and 5"):
+        config_from_payload({"ortho_resolution_m": 5.1})
 
 
 def test_command_plan_exposes_dense_quality_tradeoff() -> None:
@@ -511,9 +522,60 @@ def test_map_build_manager_preserves_engine_failure_status(tmp_path: Path, monke
     manager.thread.join(timeout=2)
     snapshot = manager.snapshot()
     assert snapshot["status"] == "failed"
-    assert snapshot["stage"] == "failed"
+    assert snapshot["stage"] == "prepare_dataset"
+    assert snapshot["failure"]["code"] == "micmac_pipeline_failed"
     assert "Pipeline failed" in snapshot["message"]
-    assert snapshot["progress"]["current_stage"] == "failed"
+    assert snapshot["progress"]["current_stage"] == "prepare_dataset"
+
+
+def test_map_build_manager_preserves_typed_resource_failure_and_stage() -> None:
+    manager = MapBuildManager()
+    manager.state.engine = "colmap"
+    manager.state.running = True
+    manager.state.stage = "build_orthomosaic"
+    manager.state.status = "Orthorectifying (seamline mosaic)"
+
+    manager._apply_update(
+        {
+            "running": False,
+            "status": "Orthorectifying (seamline mosaic) failed",
+            "failure": {
+                "category": "resource_preflight",
+                "code": "memory_preflight",
+                "stage": "orthorectify",
+                "summary": "The requested canvas exceeds the safe memory budget.",
+                "message": "Use a resource-safe output plan or retry after freeing memory.",
+                "exit_code": 3,
+                "retryable": True,
+                "overrideable": True,
+                "evidence": {"estimated_bytes": 13_700_422_752, "budget_bytes": 9_905_129_062},
+                "actions": [{"id": "expert", "label": "Adjust settings"}],
+            },
+        }
+    )
+
+    snapshot = manager.snapshot()
+    assert snapshot["status"] == "action_required"
+    assert snapshot["stage"] == "build_orthomosaic"
+    assert snapshot["running"] is False
+    assert snapshot["finished_at"]
+    assert snapshot["failure"] == {
+        "schema": "dronesuit.pipeline-failure/v1",
+        "category": "resource_preflight",
+        "code": "memory_preflight",
+        "stage": "build_orthomosaic",
+        "summary": "The requested canvas exceeds the safe memory budget.",
+        "message": "Use a resource-safe output plan or retry after freeing memory.",
+        "exit_code": 3,
+        "retryable": True,
+        "overrideable": True,
+        "evidence": {"estimated_bytes": 13_700_422_752, "budget_bytes": 9_905_129_062},
+        "actions": [{"id": "expert", "label": "Adjust settings"}],
+    }
+
+
+def test_elapsed_seconds_accepts_fractional_iso_utc_timestamps() -> None:
+    assert pme._elapsed_seconds("2026-07-14T02:55:02.423Z", "2026-07-14T04:22:14.067Z") == 5231
 
 
 def test_map_build_reports_failed_when_engine_bails_without_outputs(tmp_path: Path, monkeypatch) -> None:
@@ -540,7 +602,8 @@ def test_map_build_reports_failed_when_engine_bails_without_outputs(tmp_path: Pa
     manager.thread.join(timeout=2)
     snapshot = manager.snapshot()
     assert snapshot["status"] == "failed"
-    assert snapshot["stage"] == "failed"
+    assert snapshot["stage"] == "prepare_dataset"
+    assert snapshot["failure"]["code"] == "micmac_product_missing"
     assert "without a validated orthomosaic and DSM contract" in snapshot["message"]
 
 

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 from __future__ import annotations
 
 from pathlib import Path
@@ -40,6 +41,20 @@ def test_first_run_photo_workspace_uses_a_real_orthomosaic_visual() -> None:
     assert preview.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
 
 
+def test_dashboard_uses_the_packaged_brand_mark_on_desktop_and_mobile() -> None:
+    index, _ = _sources()
+    styles = (WEB / "styles.css").read_text(encoding="utf-8")
+    icon = WEB / "media" / "dronesuit_icon.png"
+
+    assert index.count('src="/media/dronesuit_icon.png"') == 2
+    assert 'rel="icon" type="image/png" href="/media/dronesuit_icon.png"' in index
+    assert 'class="mobileBrandMark"' in index
+    assert ".mobileBrandMark { display: block; }" in styles
+    assert "--brand-cyan:" in styles
+    assert "--brand-pink:" in styles
+    assert icon.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+
+
 def test_photo_drop_target_obeys_the_busy_mutation_lock() -> None:
     _, script = _sources()
 
@@ -56,6 +71,15 @@ def test_automatic_build_sends_only_explicit_overrides() -> None:
     assert "mapConfig()" not in script
     assert "sampleFlightPayload" not in script
     assert "dronesuit_native_demo" not in script
+
+
+def test_resource_recommendation_prefills_a_real_resolution_override() -> None:
+    index, script = _sources()
+
+    assert 'data-enable-override="ortho_resolution_m"' in index
+    assert 'data-override-control="ortho_resolution_m"' in index
+    assert "evidence.recommended_resolution_m" in script
+    assert "{ ortho_resolution_m: recommended }" in script
 
 
 def test_quality_and_storage_overrides_are_acknowledged() -> None:
@@ -77,11 +101,14 @@ def test_outputs_use_artifact_capabilities_and_rejected_export_is_opt_in() -> No
     assert "include_rejected_debug: $(\"includeRejectedDebug\").checked" in script
 
 
-def test_ui_does_not_claim_checkpoint_resume_or_raw_build_readiness() -> None:
+def test_ui_offers_resume_only_for_verified_post_dense_checkpoints() -> None:
     index, script = _sources()
 
-    assert "Retry build" in index
-    assert "Resume build" not in index + script
+    assert "Rebuild from photos" in index
+    assert "Resume from saved surface" in index
+    assert 'support.supported === true && support.mode === "resume_post_dense"' in script
+    assert 'mode = "retry_new_run"' in script
+    assert 'retryRun($("resumeButton").dataset.runId, "resume_post_dense")' in script
     assert "DNG requires conversion" in index
     assert "raw_conversion_required" in script
 
@@ -93,6 +120,36 @@ def test_ui_requires_three_usable_photos_and_surfaces_structural_dng_blocker() -
     assert "This is a structural input blocker and cannot be overridden" in script
     assert 'id="chooseConvertedButton"' in index
     assert "inspectionBlockers().length" in script
+
+
+def test_restored_photo_folder_is_not_presented_as_unselected_before_inspection() -> None:
+    _, script = _sources()
+
+    assert 'const selectedPath = $("photosDir").value.trim()' in script
+    assert '$("datasetLead").textContent = selectedPath || "No folder selected"' in script
+    assert 'selectedPath ? "Not inspected" : "Not selected"' in script
+    durable_refresh = script[script.index("async function refreshDurableState"):script.index("function startEventStream")]
+    event_snapshot = script[script.index('source.addEventListener("snapshot"'):script.index("async function refreshBaselineStatus")]
+    assert durable_refresh.index("hydrateProject(projectResponse.project)") < durable_refresh.index("renderDataset()")
+    assert event_snapshot.index("hydrateProject(snapshot.project)") < event_snapshot.index("renderDataset()") < event_snapshot.index("if (snapshot.map)")
+    assert "renderBuildAvailability()" in durable_refresh
+    assert event_snapshot.rindex("renderBuildAvailability()") > event_snapshot.index("if (snapshot.map)")
+
+
+def test_bootstrap_renders_hydrated_project_while_plan_evidence_refreshes() -> None:
+    _, script = _sources()
+
+    bootstrap = script[script.index("async function bootstrap()"):script.index("function hydrateProject")]
+    initial_render = bootstrap.index("renderAll()")
+    busy_start = bootstrap.index('setBusy("project", true)')
+    plan_refresh = bootstrap.index("await refreshPlanEvidence({ bootstrap: true })")
+    finally_block = bootstrap.index("} finally {")
+    busy_clear = bootstrap.index('setBusy("project", false)')
+    final_render = bootstrap.index("renderAll()", initial_render + 1)
+    stream_start = bootstrap.index("startEventStream()")
+
+    assert initial_render < busy_start < plan_refresh < finally_block < busy_clear < final_render < stream_start
+    assert "The hydrated project remains usable" in bootstrap
 
 
 def test_storage_override_is_bound_to_the_exact_preflight_evidence() -> None:
@@ -122,11 +179,99 @@ def test_dependency_gate_uses_selected_engine_readiness_and_persisted_install_jo
 def test_recovery_distinguishes_retry_from_candidate_promotion() -> None:
     _, script = _sources()
 
-    assert "No complete product exists yet" in script
+    assert "No complete map candidate exists" in script
+    assert "it does not publish this stopped run" in script
     assert "Review candidate promotion" in script
     assert "Promote retained candidate" in script
     assert 'api("/api/map/resume"' in script
     assert 'api("/api/map/accept-override"' in script
+
+
+def test_quality_ui_keeps_map_surface_and_mask_semantics_separate() -> None:
+    _, script = _sources()
+
+    for label in [
+        "Valid map inside survey",
+        "Missing inside survey",
+        "Sparse-validity area",
+        "Largest interior gap",
+        "Direct surface support",
+        "Direct + bounded surface",
+    ]:
+        assert label in script
+
+    assert 'key === "internal_nodata_fraction"' in script
+    assert 'key === "low_valid_density_fraction"' in script
+    assert 'key === "dsm_bounded_support_fraction"' in script
+    assert 'key === "largest_internal_hole_area_m2"' in script
+    assert "orderedKeys.map((key)" in script
+    assert 'key === "coverage_of_canvas"' not in script[script.index("function qaMetricTone"):script.index("function setBadge")]
+
+
+def test_published_preview_is_hash_verified_and_pixel_contract_bound() -> None:
+    _, script = _sources()
+    styles = (WEB / "styles.css").read_text(encoding="utf-8")
+
+    assert "dronesuit.preview-render-contract/v1" in script
+    assert "previewRenderContract.preview_content_sha256 === expectedDigest" in script
+    assert 'window.crypto.subtle.digest("SHA-256", bytes)' in script
+    assert "async function verifyDecodedPreview(image, renderContract)" in script
+    assert "export { verifyDecodedPreview };" in script
+    assert "image.naturalWidth !== dimensions[0]" in script
+    assert "context.getImageData(0, 0, canvas.width, canvas.height).data" in script
+    assert "actualPixelDigest !== expectedPixelDigest" in script
+    assert 'cache: "no-store"' in script
+    assert "Preview integrity failed" in script
+    assert "previewBlobUrls: new Map()" in script
+    assert "background-image: conic-gradient" in styles
+    assert "inset: 0;" in styles[styles.index(".plannerDialog {"):]
+
+
+def test_legacy_georeference_failure_explains_visual_registration() -> None:
+    _, script = _sources()
+
+    assert "function userFacingRunMessage(message)" in script
+    assert 'raw.includes("[insufficient_3d_controls]")' in script
+    assert "Your source photos may already have complete GPS" in script
+    assert "COLMAP visually registered ${threshold} GPS-tagged photos" in script
+    assert "This is a photo-matching issue, not proof of missing GPS" in script
+    assert 'userFacingRunMessage(display.message)' in script
+    assert 'userFacingRunMessage(status.message || run.message)' in script
+    assert 'userFacingRunMessage(run.message) || humanize(status)' in script
+
+
+def test_memory_safety_stop_is_distinct_actionable_and_operator_controlled() -> None:
+    _, script = _sources()
+
+    assert '"memory_safety_stopped"' in script
+    assert '"Build stopped safely"' in script
+    assert "Free memory and Retry" in script
+    assert "change the engine or settings in Expert controls" in script
+    assert "DroneSuit will not choose for you" in script
+    assert "memory_safety: durable.memory_safety || status.memory_safety" in script
+    assert "memory_safety: run.memory_safety || null" in script
+
+
+def test_resource_preflight_has_durable_action_ui_and_no_qa_override_path() -> None:
+    index, script = _sources()
+    styles = (WEB / "styles.css").read_text(encoding="utf-8")
+
+    assert 'id="pipelineFailure"' in index
+    assert 'id="failureExpertButton"' in index
+    assert 'id="failureRetryButton"' in index
+    assert "function isResourceFailure(failure)" in script
+    assert '.filter((failure) => !isResourceFailure(failure))' in script
+    assert 'status === "action_required"' in script
+    assert "failure: durable.failure || status.failure" in script
+    assert "failure: run.failure || null" in script
+    assert ".failureResolution" in styles
+    assert 'schema: "dronesuit.pipeline-failure/v1"' in script
+    assert 'terminalStatus === "memory_safety_stopped"' in script
+    assert 'code: memorySafety.code || "memory_safety_stop"' in script
+    assert "function retryAllowedFor(status, run, product)" in script
+    assert "&& retryAllowedFor(status, run, product)" in script
+    assert "&& retryAllowedFor(run, run, run.product || {})" in script
+    assert "if (selected && !retryAllowedFor(selected, selected, selected.product || {}))" in script
 
 
 def test_quality_baseline_state_is_bound_to_the_selected_run() -> None:
@@ -142,8 +287,47 @@ def test_explicit_overrides_preserve_other_acknowledgements() -> None:
     _, script = _sources()
 
     assert "preservedAcknowledgements" in script
-    assert 'code: risky ? "expert_risk_override" : "expert_recommendation_override"' in script
+    assert 'const acknowledgements = risky ?' in script
+    assert 'code: "expert_risk_override"' in script
+    assert 'if (risky && (!$("expertRiskCheck").checked || reason.length < 8))' in script
+    assert '$("expertRisk").hidden = !risky' in script
     assert "state.acknowledgements = acknowledgements" in script
+
+
+def test_preflight_controls_explain_real_blocking_work_without_polling_flicker() -> None:
+    index, script = _sources()
+
+    assert 'id="preflightActionState"' in index
+    assert 'id="preflightActionElapsed"' in index
+    assert 'aria-live="polite" aria-atomic="true"' in index
+    assert 'function activePreflightBusyKey()' in script
+    assert 'const blockingKeys = ["start", "retry", "upload", "inspect", "dependencyCancel", "dependency", "project"]' in script
+    assert 'function renderPendingBuildStart()' in script
+    assert 'function recoverActiveBuildAfterStartError(error)' in script
+    assert '$("preflightBand").setAttribute("aria-busy", busy ? "true" : "false")' in script
+
+
+def test_about_dialog_surfaces_the_agpl_source_offer_from_project_status() -> None:
+    index, script = _sources()
+
+    assert 'id="aboutButton"' in index
+    assert 'id="aboutDialog"' in index
+    assert 'href="https://github.com/aleff-ferreira/dronesuit"' in index
+    assert 'href="/assets/THIRD-PARTY-NOTICES.txt"' in index
+    assert 'aria-label="Close about dialog"' in index
+    assert "GNU AGPL-3.0-or-later" in index
+    assert 'status.license || "AGPL-3.0-or-later"' in script
+    assert 'sourceUrl.startsWith("https://")' in script
+    assert '$("aboutButton").addEventListener("click", openAboutDialog)' in script
+
+
+def test_dialog_close_controls_cannot_submit_mutating_forms() -> None:
+    index, script = _sources()
+
+    assert 'closeDialog" value="cancel"' not in index
+    assert index.count('class="iconButton closeDialog" type="button"') >= 6
+    assert index.count('type="button" class="secondaryButton closeDialog">Cancel') == 3
+    assert '$$(".closeDialog").forEach((button) => button.addEventListener("click", () => button.closest("dialog").close("cancel")))' in script
 
 
 def test_live_run_blocks_dataset_and_project_mutation_even_while_reviewing_history() -> None:

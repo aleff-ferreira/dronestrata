@@ -7,7 +7,9 @@ name = "dronesuit"
 version = "1.0.0"
 description = "Native drone flight design and map building suite."
 requires-python = ">=3.11"
-license = "MIT"
+readme = "README.md"
+license = "AGPL-3.0-or-later"
+license-files = ["LICENSE", "NOTICE", "COMMERCIAL.md"]
 authors = [{ name = "Aleff Ferreira Francisco", email = "labioprot.toxin@gmail.com" }]
 dependencies = [
     "Pillow==12.3.0",
@@ -17,6 +19,9 @@ dependencies = [
 
 [project.optional-dependencies]
 test = ["pytest==9.1.1"]
+
+[project.urls]
+Repository = "https://github.com/aleff-ferreira/dronesuit"
 
 [project.scripts]
 dronesuit = "dronesuit.safe_ops:launcher_main"
@@ -31,7 +36,7 @@ namespaces = false
 
 [tool.setuptools.package-data]
 dronesuit = ["web/*.html", "web/*.js", "web/*.css", "web/media/*.png"]
-drone_mission_gen_codex = ["profiles/*.json", "profiles/*.md", "web/*.html", "web/assets/*.js", "web/assets/*.css"]
+drone_mission_gen_codex = ["profiles/*.json", "profiles/*.md", "web/*.html", "web/assets/*.js", "web/assets/*.css", "web/assets/*.png", "web/assets/*.txt"]
 orthoGEN = ["README.md", "requirements.txt"]
 
 [tool.pytest.ini_options]

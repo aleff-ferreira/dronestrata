@@ -49,11 +49,27 @@ const state = {
   dependencyPollTimer: null,
   uploadRequest: null,
   busy: new Set(),
+  busyStartedAt: new Map(),
+  busyUiTimer: null,
+  restartMode: null,
+  operationFeedback: null,
   picker: { kind: "photos", target: "photosDir", path: "", parent: "", selected: "" },
   pollTimer: null,
   eventSource: null,
-  pollSequence: 0
+  pollSequence: 0,
+  mapActivityJobId: "",
+  mapActivitySignature: "",
+  lastEngineActivityAt: 0,
+  lastMapResponseAt: 0,
+  mapTransportHealthy: null,
+  mapSnapshotOrder: new Map(),
+  progressEnvelope: new Map(),
+  previewBlobUrls: new Map(),
+  previewIntegrityFailures: new Set()
 };
+
+const MAP_QUIET_NOTICE_MS = 2 * 60 * 1000;
+const MAP_STALL_REVIEW_MS = 10 * 60 * 1000;
 
 let lastCaptureAnalysis = null;
 
@@ -68,15 +84,19 @@ const stageDefinitions = [
 ];
 
 const qaLabels = {
-  coverage_within_footprint_union: "Survey coverage",
+  valid_rgb_fraction_within_expected_footprint: "Valid map inside survey",
+  internal_nodata_fraction: "Missing inside survey",
+  low_valid_density_fraction: "Sparse-validity area",
+  largest_internal_hole_area_m2: "Largest interior gap",
+  coverage_within_footprint_union: "Source-footprint coverage",
   coverage_of_canvas: "Canvas coverage",
   largest_fragment_fraction: "Largest connected area",
-  dsm_raw_fill_fraction: "Raw DSM support",
-  dsm_bounded_support_fraction: "Bounded DSM support",
-  sharpness_laplacian_var: "Sharpness",
-  seam_visibility_ratio: "Seam visibility",
-  local_displacement_p90_m: "Local displacement p90",
+  dsm_raw_fill_fraction: "Direct surface support",
+  dsm_bounded_support_fraction: "Direct + bounded surface",
   registration_ratio: "Photos registered",
+  local_displacement_p90_m: "Local displacement p90",
+  seam_visibility_ratio: "Seam visibility",
+  sharpness_laplacian_var: "Sharpness",
   mean_overlap_where_valid: "Mean source overlap",
   occlusion_rejected_px: "Occlusions rejected"
 };
@@ -129,15 +149,34 @@ function formatDate(value) {
   }).format(date);
 }
 
+function userFacingRunMessage(message) {
+  const raw = String(message || "").trim();
+  if (!raw.includes("[insufficient_3d_controls]")) return raw;
+  const requiredMatch = raw.match(/At least\s+(\d+)\s+registered photos/i);
+  const threshold = requiredMatch ? `fewer than ${requiredMatch[1]}` : "too few";
+  return `Your source photos may already have complete GPS. COLMAP visually registered ${threshold} GPS-tagged photos into one 3D reconstruction, so DroneSuit safely withheld the map instead of placing it incorrectly. This is a photo-matching issue, not proof of missing GPS.`;
+}
+
 function formatMetric(key, value) {
   if (value === null || value === undefined) return "Not measured";
   if (Array.isArray(value)) return value.map((item) => Number(item).toFixed(0)).join(" / ");
   if (typeof value === "string") return value;
   const numeric = Number(value);
   if (!Number.isFinite(numeric)) return String(value);
-  if (["coverage_within_footprint_union", "coverage_of_canvas", "largest_fragment_fraction", "dsm_raw_fill_fraction", "dsm_bounded_support_fraction", "registration_ratio"].includes(key)) {
+  if ([
+    "valid_rgb_fraction_within_expected_footprint",
+    "internal_nodata_fraction",
+    "low_valid_density_fraction",
+    "coverage_within_footprint_union",
+    "coverage_of_canvas",
+    "largest_fragment_fraction",
+    "dsm_raw_fill_fraction",
+    "dsm_bounded_support_fraction",
+    "registration_ratio"
+  ].includes(key)) {
     return `${(numeric * 100).toFixed(1)}%`;
   }
+  if (key === "largest_internal_hole_area_m2") return `${numeric.toLocaleString(undefined, { maximumFractionDigits: 1 })} m2`;
   if (key === "local_displacement_p90_m") return `${numeric.toFixed(2)} m`;
   if (key === "seam_visibility_ratio") return numeric.toFixed(2);
   if (key === "mean_overlap_where_valid") return `${numeric.toFixed(1)} views`;
@@ -146,6 +185,109 @@ function formatMetric(key, value) {
 
 function metricCard(label, value, tone = "") {
   return `<div class="metric ${escapeHtml(tone)}"><span>${escapeHtml(label)}</span><strong>${escapeHtml(value ?? "-")}</strong></div>`;
+}
+
+function hexDigest(bytes) {
+  return Array.from(new Uint8Array(bytes), (value) => value.toString(16).padStart(2, "0")).join("");
+}
+
+function withholdPreview(container, digest, title, detail) {
+  state.previewIntegrityFailures.add(digest);
+  if (!container.isConnected) return;
+  container.innerHTML = `<div class="previewPlaceholder">${icon("alert")}<strong>${escapeHtml(title)}</strong><span>${escapeHtml(detail)}</span></div>`;
+}
+
+async function verifyDecodedPreview(image, renderContract) {
+  const dimensions = Array.isArray(renderContract.dimensions_px) ? renderContract.dimensions_px : [];
+  if (dimensions.length !== 2 || image.naturalWidth !== dimensions[0] || image.naturalHeight !== dimensions[1]) {
+    throw new Error("Decoded preview dimensions do not match the accepted raster render");
+  }
+  const expectedPixelDigest = String(renderContract.rgba_pixel_sha256 || "");
+  if (!/^[0-9a-f]{64}$/.test(expectedPixelDigest) || renderContract.mode !== "RGBA") {
+    throw new Error("Accepted preview render evidence is incomplete");
+  }
+  const canvas = document.createElement("canvas");
+  canvas.width = image.naturalWidth;
+  canvas.height = image.naturalHeight;
+  const context = canvas.getContext("2d", { willReadFrequently: true });
+  if (!context) throw new Error("Browser preview decoding is unavailable");
+  context.clearRect(0, 0, canvas.width, canvas.height);
+  context.drawImage(image, 0, 0);
+  const rgba = context.getImageData(0, 0, canvas.width, canvas.height).data;
+  const actualPixelDigest = hexDigest(await window.crypto.subtle.digest(
+    "SHA-256",
+    rgba.buffer.slice(rgba.byteOffset, rgba.byteOffset + rgba.byteLength)
+  ));
+  if (actualPixelDigest !== expectedPixelDigest) {
+    throw new Error("Browser-decoded RGBA pixels do not match the accepted raster render");
+  }
+}
+
+async function showVerifiedPreview(container, image, sourceUrl, expectedDigest, renderContract) {
+  try {
+    if (!window.crypto || !window.crypto.subtle) throw new Error("Browser SHA-256 verification is unavailable");
+    let blobUrl = state.previewBlobUrls.get(expectedDigest);
+    if (!blobUrl) {
+      const response = await fetch(sourceUrl, { cache: "no-store", credentials: "same-origin" });
+      if (!response.ok) throw new Error(`Preview delivery returned HTTP ${response.status}`);
+      const bytes = await response.arrayBuffer();
+      const actualDigest = hexDigest(await window.crypto.subtle.digest("SHA-256", bytes));
+      if (actualDigest !== expectedDigest) throw new Error("Preview bytes do not match the accepted run manifest");
+      blobUrl = URL.createObjectURL(new Blob([bytes], { type: response.headers.get("Content-Type") || "image/png" }));
+      state.previewBlobUrls.set(expectedDigest, blobUrl);
+      while (state.previewBlobUrls.size > 3) {
+        const [oldestDigest, oldestUrl] = state.previewBlobUrls.entries().next().value;
+        state.previewBlobUrls.delete(oldestDigest);
+        URL.revokeObjectURL(oldestUrl);
+      }
+    }
+    if (!image.isConnected || image.dataset.contentSha256 !== expectedDigest) return;
+    image.addEventListener("load", async () => {
+      try {
+        await verifyDecodedPreview(image, renderContract);
+        if (!image.isConnected) return;
+        image.hidden = false;
+        container.querySelector(".previewPlaceholder")?.remove();
+      } catch (error) {
+        withholdPreview(
+          container,
+          expectedDigest,
+          "Preview integrity check failed",
+          `${error.message || error}. The accepted GeoTIFF remains available; this preview was withheld.`
+        );
+      }
+    }, { once: true });
+    image.addEventListener("error", () => {
+      withholdPreview(
+        container,
+        expectedDigest,
+        "Preview decode failed",
+        "The accepted GeoTIFF remains available; this preview was withheld."
+      );
+    }, { once: true });
+    image.src = blobUrl;
+  } catch (error) {
+    if (container.isConnected && container.contains(image)) {
+      withholdPreview(
+        container,
+        expectedDigest,
+        "Preview integrity failed",
+        error.message || "The preview could not be verified."
+      );
+    }
+  }
+}
+
+function qaMetricTone(key, value) {
+  if (!Number.isFinite(value)) return "";
+  if (["valid_rgb_fraction_within_expected_footprint", "coverage_within_footprint_union", "largest_fragment_fraction", "registration_ratio"].includes(key)) {
+    return value >= .98 ? "ok" : value >= .90 ? "warn" : "bad";
+  }
+  if (key === "internal_nodata_fraction") return value <= .005 ? "ok" : value <= .02 ? "warn" : "bad";
+  if (key === "low_valid_density_fraction") return value <= .002 ? "ok" : value <= .01 ? "warn" : "bad";
+  if (key === "dsm_bounded_support_fraction") return value >= .98 ? "ok" : value >= .95 ? "warn" : "bad";
+  if (key === "local_displacement_p90_m") return value <= .25 ? "ok" : value <= .75 ? "warn" : "bad";
+  return "";
 }
 
 function setBadge(element, label, tone = "neutral") {
@@ -184,24 +326,37 @@ async function api(path, body, options = {}) {
   const headers = { Accept: options.responseType === "blob" ? "*/*" : "application/json" };
   if (state.sessionToken) headers["X-Dronesuit-Token"] = state.sessionToken;
   if (body !== undefined) headers["Content-Type"] = "application/json";
-  const response = await fetch(path, {
-    method: body === undefined ? "GET" : "POST",
-    headers,
-    credentials: "same-origin",
-    body: body === undefined ? undefined : JSON.stringify(body)
-  });
-  if (!response.ok) {
-    const error = await response.json().catch(async () => ({ error: (await response.text().catch(() => "")) || response.statusText }));
-    throw new ApiError(error.error || error.message || response.statusText || `Request failed (${response.status})`, response.status, error);
+  const timeoutMs = Math.max(0, Number(options.timeoutMs || 0));
+  const timeoutController = timeoutMs && "AbortController" in window ? new AbortController() : null;
+  const timeoutId = timeoutController ? window.setTimeout(() => timeoutController.abort(), timeoutMs) : null;
+  try {
+    const response = await fetch(path, {
+      method: body === undefined ? "GET" : "POST",
+      headers,
+      credentials: "same-origin",
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: options.signal || (timeoutController && timeoutController.signal) || undefined
+    });
+    if (!response.ok) {
+      const error = await response.json().catch(async () => ({ error: (await response.text().catch(() => "")) || response.statusText }));
+      throw new ApiError(error.error || error.message || response.statusText || `Request failed (${response.status})`, response.status, error);
+    }
+    if (options.responseType === "blob") {
+      const disposition = response.headers.get("Content-Disposition") || "";
+      const utfMatch = disposition.match(/filename\*=UTF-8''([^;]+)/i);
+      const plainMatch = disposition.match(/filename="?([^";]+)"?/i);
+      const filename = decodeURIComponent((utfMatch && utfMatch[1]) || (plainMatch && plainMatch[1]) || options.filename || "dronesuit-download");
+      return { blob: await response.blob(), filename };
+    }
+    return response.json();
+  } catch (error) {
+    if (timeoutController && timeoutController.signal.aborted) {
+      throw new Error(`The local DroneSuit service did not answer within ${formatDuration(timeoutMs / 1000)}.`);
+    }
+    throw error;
+  } finally {
+    if (timeoutId !== null) window.clearTimeout(timeoutId);
   }
-  if (options.responseType === "blob") {
-    const disposition = response.headers.get("Content-Disposition") || "";
-    const utfMatch = disposition.match(/filename\*=UTF-8''([^;]+)/i);
-    const plainMatch = disposition.match(/filename="?([^";]+)"?/i);
-    const filename = decodeURIComponent((utfMatch && utfMatch[1]) || (plainMatch && plainMatch[1]) || options.filename || "dronesuit-download");
-    return { blob: await response.blob(), filename };
-  }
-  return response.json();
 }
 
 function apiFormWithProgress(path, formData, onProgress) {
@@ -238,8 +393,16 @@ function downloadBlob(result) {
 }
 
 function setBusy(key, active) {
-  if (active) state.busy.add(key);
-  else state.busy.delete(key);
+  if (active) {
+    if (!state.busy.has(key)) {
+      state.busyStartedAt.set(key, Date.now());
+      state.operationFeedback = null;
+    }
+    state.busy.add(key);
+  } else {
+    state.busy.delete(key);
+    state.busyStartedAt.delete(key);
+  }
   const inspectBusy = state.busy.has("inspect") || state.busy.has("upload");
   $("inspectPhotos").disabled = inspectBusy;
   $("browsePhotosButton").disabled = state.busy.has("upload");
@@ -264,6 +427,11 @@ function renderWorkspaceMutations() {
   $("projectIdentity").title = running ? "Stop the current build before changing project" : "Start a new project";
   $$("[data-subset-first]", $("surveyChoices")).forEach((button) => { button.disabled = blocked; });
   $$(".openProjectButton", $("recentProjectsList")).forEach((button) => { button.disabled = blocked || button.dataset.current === "true"; });
+  ["retryButton", "resumeButton", "failureRetryButton", "failureGenericResumeButton", "failureResumeButton"].forEach((id) => {
+    const button = $(id);
+    if (button && !button.hidden) button.disabled = blocked;
+  });
+  $$(".retryRunButton, .resumeRunButton", $("runHistory")).forEach((button) => { button.disabled = blocked; });
   $("projectSubmit").disabled = blocked;
 }
 
@@ -282,6 +450,7 @@ function photoInputLocked() {
 }
 
 function showActivity(title, percent, detail, tone = "") {
+  state.operationFeedback = { title, detail: detail || "" };
   const panel = $("photoActivity");
   panel.hidden = false;
   panel.className = `activityPanel ${tone}`;
@@ -299,6 +468,7 @@ function showActivity(title, percent, detail, tone = "") {
     track.removeAttribute("aria-valuenow");
     track.setAttribute("aria-valuetext", title);
   }
+  renderBuildAvailability();
 }
 
 function hideActivity(delay = 900) {
@@ -342,16 +512,27 @@ async function bootstrap() {
     ]);
     if (results[0].status === "fulfilled") hydrateProject(results[0].value.project);
     if (results[1].status === "fulfilled") state.runs = results[1].value.runs || [];
-    if (results[2].status === "fulfilled") state.map = state.liveMap = results[2].value;
+    if (results[2].status === "fulfilled") {
+      state.map = state.liveMap = results[2].value;
+      recordMapTransport(true);
+    }
     if (results[3].status === "fulfilled") hydrateDependencies(results[3].value);
     if (results[4].status === "fulfilled") state.projectStatus = results[4].value;
     if (results[5].status === "fulfilled") state.mission = results[5].value;
     if (results[6].status === "fulfilled") state.recentProjects = results[6].value.projects || [];
     state.map = state.liveMap = sanitizeMapForProject(state.liveMap, state.runs);
-    if (state.inspection && !inspectionBlockers().length) {
-      await refreshPlanEvidence({ bootstrap: true }).catch(() => {});
-    }
     renderAll();
+    if (state.inspection && !inspectionBlockers().length) {
+      setBusy("project", true);
+      try {
+        await refreshPlanEvidence({ bootstrap: true });
+      } catch (_) {
+        // The hydrated project remains usable when optional plan evidence is unavailable.
+      } finally {
+        setBusy("project", false);
+        renderAll();
+      }
+    }
     startEventStream();
     scheduleMapPoll(isBuildRunning() ? 1400 : 12000);
   } catch (error) {
@@ -428,12 +609,78 @@ function renderProject() {
   $("runCount").textContent = String(count);
 }
 
+function qualitySignal(label, value, detail, tone = "") {
+  return `<div class="qualitySignal ${escapeHtml(tone)}"><span>${escapeHtml(label)}</span><strong>${escapeHtml(value)}</strong><small>${escapeHtml(detail)}</small></div>`;
+}
+
+function renderPhotoQuality(inspection) {
+  const quality = inspection && inspection.photo_quality;
+  const panel = $("qualityReadiness");
+  if (!quality || !quality.summary) {
+    panel.hidden = true;
+    return;
+  }
+  panel.hidden = false;
+  const summary = quality.summary || {};
+  const coverage = quality.coverage || {};
+  const altitude = quality.altitude || {};
+  const findings = Array.isArray(quality.findings) ? quality.findings : [];
+  const excluded = Number(summary.recommended_exclusion_count || 0);
+  const readable = Number(summary.readable_count || 0);
+  const usable = Number(summary.usable_count ?? readable);
+  const status = String(quality.status || "unavailable");
+  const presentations = {
+    ready: ["Ready", "ok", "All measured pre-build checks passed."],
+    ready_with_adaptations: ["Ready with cleanup", "warn", `${usable} of ${readable} readable photos form the conservative build set.`],
+    needs_review: ["Review recommended", "warn", `${usable} of ${readable} photos remain usable, with measured risks listed below.`],
+    blocked: ["Recapture required", "bad", "This photo set does not contain enough distinct, usable viewpoints for a defensible reconstruction."],
+    unavailable: ["Checks incomplete", "warn", "Basic inspection passed, but detailed image measurements did not finish."]
+  };
+  const [label, tone, lead] = presentations[status] || presentations.unavailable;
+  panel.dataset.tone = tone;
+  setBadge($("qualityReadinessBadge"), label, tone);
+  $("qualityReadinessIcon").querySelector("use").setAttribute("href", tone === "ok" ? "#i-check" : "#i-alert");
+  const cleanup = excluded
+    ? ` ${excluded} redundant or severely degraded frame${excluded === 1 ? " is" : "s are"} excluded only where retained neighbors preserve coverage.`
+    : " No photo is being removed automatically.";
+  $("qualityReadinessSummary").textContent = `${lead}${cleanup}`;
+
+  const overlap = Number(coverage.predicted_median_overlap);
+  const overlapValue = Number.isFinite(overlap) ? `${Math.round(overlap * 100)}% predicted` : "Measured in alignment";
+  const overlapDetail = Number(coverage.gap_count || 0)
+    ? `${coverage.gap_count} path gap${Number(coverage.gap_count) === 1 ? "" : "s"}`
+    : coverage.status === "good" ? "GPS footprint connected" : "GPS footprint unavailable";
+  const blurCount = Number(summary.severe_blur_count || 0);
+  const exposureCount = Number(summary.exposure_issue_count || 0);
+  const duplicateCount = Number(summary.exact_duplicate_count || 0);
+  const altitudeMedian = Number(altitude.median_m);
+  $("qualitySignals").innerHTML = [
+    qualitySignal("Sharpness", blurCount ? `${blurCount} severe` : "No severe outliers", "Flight-relative measurement", blurCount ? "warn" : "ok"),
+    qualitySignal("Exposure", exposureCount ? `${exposureCount} flagged` : "Within range", "Clipped shadows and highlights", exposureCount ? "warn" : "ok"),
+    qualitySignal("Repeated frames", duplicateCount ? `${duplicateCount} exact` : "None exact", "Byte-verified", duplicateCount ? "warn" : "ok"),
+    qualitySignal("Coverage", overlapValue, overlapDetail, coverage.status === "weak" ? "warn" : "info"),
+    qualitySignal("Flight height", Number.isFinite(altitudeMedian) ? `${altitudeMedian.toFixed(1)} m` : "Not available", altitude.reference === "dji_xmp_relative_to_takeoff" ? "DJI relative altitude" : "Not used as AGL", Number(altitude.outlier_count || 0) ? "warn" : "")
+  ].join("");
+
+  $("qualityFindings").innerHTML = findings.length ? findings.map((finding) => {
+    const severity = ["error", "warning", "info"].includes(finding.severity) ? finding.severity : "info";
+    const files = Array.isArray(finding.files) ? finding.files : [];
+    const fileText = files.length ? `<div class="qualityFiles">${escapeHtml(files.slice(0, 8).join(", "))}${files.length > 8 ? ` +${files.length - 8} more` : ""}</div>` : "";
+    return `<details class="qualityFinding ${severity}" ${severity === "error" ? "open" : ""}><summary><span><strong>${escapeHtml(finding.title || humanize(finding.code))}</strong> · ${escapeHtml(finding.message || "Measured condition")}</span><small>${escapeHtml(severity)}</small></summary><div class="qualityFindingBody"><strong>Next action</strong>${escapeHtml(finding.recommended_action || "Review the affected images before building.")}${fileText}</div></details>`;
+  }).join("") : `<div class="qualityNextValidation">No pre-build defect outliers were measured.</div>`;
+  $("qualityNextValidation").textContent = "Alignment will measure tie-point overlap and camera geometry. Dense QA will then map interpolation and multiview disagreement; absolute accuracy remains GNSS-estimated until validated by control or checkpoints.";
+}
+
 function renderDataset() {
   const inspection = state.inspection;
   if (!inspection) {
+    const selectedPath = $("photosDir").value.trim();
     $("datasetEvidence").hidden = true;
     $("preflightBand").hidden = true;
-    setBadge($("datasetStatus"), "Not selected", "neutral");
+    $("datasetLead").textContent = selectedPath || "No folder selected";
+    $("datasetLead").title = selectedPath;
+    setBadge($("datasetStatus"), selectedPath ? "Not inspected" : "Not selected", "neutral");
+    $("qualityReadiness").hidden = true;
     updateWorkflow("photos");
     return;
   }
@@ -446,10 +693,13 @@ function renderDataset() {
   const gsd = inspection.gsd_assessment || {};
   const rawCount = Number(inspection.raw_photo_count || (inspection.extensions || {})[".dng"] || (inspection.extensions || {}).dng || 0);
   const structuralBlockers = Array.isArray(inspection.preflight_blockers) ? inspection.preflight_blockers : [];
+  const qualityStatus = String((inspection.photo_quality || {}).status || "unavailable");
   const valid = imageCount >= 3 && rawCount === 0 && structuralBlockers.length === 0;
   $("preflightBand").hidden = structuralBlockers.length > 0;
-  setBadge($("datasetStatus"), rawCount ? "Conversion required" : structuralBlockers.length ? "Input blocked" : valid ? `${imageCount} photos` : "Needs photos", valid ? "ok" : "bad");
+  const datasetLabel = rawCount ? "Conversion required" : structuralBlockers.length ? "Input blocked" : qualityStatus === "needs_review" ? "Review recommended" : valid ? `${imageCount} photos` : "Needs photos";
+  setBadge($("datasetStatus"), datasetLabel, !valid ? "bad" : qualityStatus === "needs_review" || qualityStatus === "ready_with_adaptations" ? "warn" : "ok");
   $("datasetLead").textContent = inspection.path || "Selected photo folder";
+  $("datasetLead").title = inspection.path || "";
   $("datasetMetrics").innerHTML = [
     metricCard("Photos", imageCount.toLocaleString(), valid ? "ok" : "bad"),
     metricCard("Flight size", formatBytes(inspection.total_size_bytes), "info"),
@@ -461,6 +711,7 @@ function renderDataset() {
     metricCard("Flight segments", String((inspection.capture_groups || []).length || (imageCount ? 1 : 0)), (inspection.capture_groups || []).length > 1 ? "warn" : ""),
     ...(rawCount ? [metricCard("DNG conversion", `${rawCount} required`, "bad")] : [])
   ].join("");
+  renderPhotoQuality(inspection);
 
   const warnings = Array.isArray(inspection.warnings) ? inspection.warnings : [];
   const segment = inspection.segment_assessment || {};
@@ -502,6 +753,27 @@ function renderDataset() {
 
 function inspectionBlockers() {
   return Array.isArray((state.inspection || {}).preflight_blockers) ? state.inspection.preflight_blockers : [];
+}
+
+function georeferencePreflightReason() {
+  const inspection = state.inspection || {};
+  const quality = inspection.photo_quality || {};
+  const summary = quality.summary || {};
+  const georeference = quality.georeference || {};
+  const effective = { ...(state.suggestion || {}), ...(state.overrides || {}) };
+  if (effective.require_utm === false) return "";
+  const mode = String(effective.georef_mode || "none").toLowerCase();
+  if (mode === "gcp") {
+    return effective.gcp_def && effective.gcp_meas ? "" : "Choose both ground-control files before building a UTM product.";
+  }
+  if (mode !== "exif") return "Choose complete photo GPS or ground control before building a UTM product.";
+  if (summary.complete_3d_gps_count === undefined || summary.complete_3d_gps_count === null) return "";
+  const complete = Number(summary.complete_3d_gps_count || 0);
+  if (complete < 6) return `Only ${complete} photos have validated latitude, longitude, and absolute altitude; at least 6 are required.`;
+  if (georeference.utm_epsg === null && Array.isArray(georeference.utm_epsg_candidates) && georeference.utm_epsg_candidates.length > 1) {
+    return "The photo positions cross metric coordinate-system zones; split the survey or use suitable ground control.";
+  }
+  return "";
 }
 
 function separateSurveySignature() {
@@ -903,11 +1175,14 @@ function renderPlan() {
   const engineNames = { colmap: "COLMAP CUDA", micmac: "MicMac CPU", odm: "OpenDroneMap" };
   const effective = { ...suggestion, ...state.overrides };
   const georef = effective.georef_mode || "none";
+  const autoExcluded = effective.photo_selection_policy === "keep_all" ? 0 : Array.isArray(effective.excluded_images) ? effective.excluded_images.length : 0;
+  const selectedPhotos = Math.max(0, Number(state.inspection.image_count || 0) - autoExcluded);
   const decisions = [
     ["Engine", engineNames[engine] || humanize(engine), engine === "colmap" ? "GPU reconstruction" : engine === "micmac" ? "Hardened local CPU" : "Local fallback"],
     ["Reference", georef === "exif" ? "Photo GPS to UTM" : georef === "gcp" ? "Ground control to UTM" : "Unreferenced", effective.require_utm === false ? "UTM check disabled" : "UTM required"],
     ["Surface", humanize(effective.dense_quality || "balanced"), effective.generate_3d_surface === false ? "Orientation diagnostic only" : "DSM plus true ortho"],
     ["Matching", humanize(effective.tiepoint_profile || "standard"), humanize(effective.neighbor_strategy || "sequential")],
+    ["Photo set", `${selectedPhotos} selected`, autoExcluded ? `${autoExcluded} safe exclusion${autoExcluded === 1 ? "" : "s"}` : "Every readable frame retained"],
     ["Validation", "Automatic QA", "Coverage, sharpness, seams, alignment"]
   ];
   $("planDecisions").innerHTML = decisions.map(([label, value, detail]) => `<div class="decision"><span>${escapeHtml(label)}</span><strong>${escapeHtml(value)}</strong><small>${escapeHtml(detail)}</small></div>`).join("");
@@ -919,13 +1194,65 @@ function renderPlan() {
   const storageNeedsDecision = Boolean(storageReport() && storageReport().ok === false && !hasAcknowledgement("low_disk_space"));
   $("buildEstimate").textContent = separateSurveyDecisionRequired()
     ? "Survey decision required"
+    : georeferencePreflightReason()
+      ? "Reference input required"
     : dependencyBlockers().length
       ? "Engine setup required"
       : storageNeedsDecision
         ? "Storage decision required"
-        : estimate ? `Estimated ${formatDuration(estimate)}` : `${state.inspection.image_count} photos ready`;
+        : estimate ? `Estimated ${formatDuration(estimate)}` : `${selectedPhotos} photos ready`;
+  $("buildContract").textContent = `UTM orthomosaic, DSM, confidence evidence, and automatic QA · ${selectedPhotos} selected photo${selectedPhotos === 1 ? "" : "s"}`;
   $("planReason").textContent = hardware.engine_gpu && hardware.engine_gpu.reason ? hardware.engine_gpu.reason : "Hardware, metadata, terrain, and texture checks set the processing path.";
   renderBuildAvailability();
+}
+
+function activePreflightBusyKey() {
+  const blockingKeys = ["start", "retry", "upload", "inspect", "dependencyCancel", "dependency", "project"];
+  return blockingKeys.find((key) => state.busy.has(key)) || (state.dependencyJob ? "dependencyJob" : "");
+}
+
+function preflightBusyPresentation(key) {
+  const retryCopy = state.restartMode === "resume_post_dense"
+    ? ["Verifying saved surface", "Checking every surface hash before continuing with DSM and orthomosaic generation.", "Starting resume"]
+    : ["Preparing a full rebuild", "Preserving the prior evidence while a new run starts from the source photos.", "Starting rebuild"];
+  const defaults = {
+    start: ["Verifying photo identity", "Hashing every selected source photo before the run is created.", "Starting build"],
+    retry: retryCopy,
+    upload: ["Preparing uploaded photos", "Receiving and indexing the selected photo set locally.", "Preparing photos"],
+    inspect: ["Inspecting photos", "Reading metadata and preparing the automatic hardware-aware plan.", "Preparing plan"],
+    dependencyCancel: ["Stopping engine setup", "Waiting for the managed local install to stop cleanly.", "Stopping setup"],
+    dependency: ["Checking the map engine", "Verifying the approved local engine installation.", "Checking engine"],
+    dependencyJob: ["Preparing the map engine", "The approved local installation continues in the background.", "Preparing engine"],
+    project: ["Loading project", "Restoring the selected project and its saved run evidence.", "Loading project"]
+  };
+  const [fallbackTitle, fallbackDetail, buildLabel] = defaults[key] || ["Working locally", "The current operation is still active.", "Please wait"];
+  const canUsePhotoFeedback = ["start", "upload", "inspect"].includes(key) && state.operationFeedback;
+  const feedback = canUsePhotoFeedback ? state.operationFeedback : null;
+  const startedAt = key === "dependencyJob"
+    ? Number((state.dependencyJob || {}).startedAtClient || Date.parse((state.dependencyJob || {}).started_at || "") || Date.now())
+    : Number(state.busyStartedAt.get(key) || Date.now());
+  return {
+    key,
+    title: (feedback && feedback.title) || fallbackTitle,
+    detail: (feedback && feedback.detail) || fallbackDetail,
+    buildLabel,
+    startedAt
+  };
+}
+
+function formatBusyElapsed(startedAt) {
+  const seconds = Math.max(0, Math.floor((Date.now() - Number(startedAt || Date.now())) / 1000));
+  if (seconds < 60) return `${seconds}s elapsed`;
+  return `${Math.floor(seconds / 60)}m ${String(seconds % 60).padStart(2, "0")}s elapsed`;
+}
+
+function syncBusyUiTimer(active) {
+  if (active && !state.busyUiTimer) {
+    state.busyUiTimer = window.setInterval(() => renderBuildAvailability(), 1000);
+  } else if (!active && state.busyUiTimer) {
+    window.clearInterval(state.busyUiTimer);
+    state.busyUiTimer = null;
+  }
 }
 
 function renderBuildAvailability() {
@@ -936,16 +1263,67 @@ function renderBuildAvailability() {
   const storage = storageReport();
   const storageBlocked = Boolean(storage && storage.ok === false && !hasAcknowledgement("low_disk_space"));
   const running = isBuildRunning();
-  const structuralBlocked = inspectionBlockers().length > 0;
+  const structuralBlockers = inspectionBlockers();
+  const structuralBlocked = structuralBlockers.length > 0;
   const separateSurveyBlocked = separateSurveyDecisionRequired();
-  const busy = state.busy.size > 0 || Boolean(state.dependencyJob);
-  const ready = enoughPhotos && !rawBlocked && !structuralBlocked && !separateSurveyBlocked && !storageBlocked && blockers.length === 0 && !running && !busy;
-  $("buildMapButton").disabled = !ready;
-  $("buildMapButton").querySelector("span").textContent = running ? "Build running" : "Build Map";
-  $("expertButton").disabled = running || busy;
+  const referenceBlockedReason = georeferencePreflightReason();
+  const busyKey = activePreflightBusyKey();
+  const activity = busyKey ? preflightBusyPresentation(busyKey) : null;
+  const busy = Boolean(activity);
+  const ready = enoughPhotos && !rawBlocked && !structuralBlocked && !separateSurveyBlocked && !referenceBlockedReason && !storageBlocked && blockers.length === 0 && !running && !busy;
+  const buildButton = $("buildMapButton");
+  const expertButton = $("expertButton");
+  buildButton.disabled = !ready;
+  expertButton.disabled = running || busy;
+  buildButton.classList.toggle("is-busy", busy && !running);
+  expertButton.classList.toggle("is-busy", busy && !running);
+  buildButton.querySelector(".buttonLabel").textContent = running ? "Build running" : activity ? activity.buildLabel : "Build Map";
+  expertButton.querySelector(".buttonLabel").textContent = running ? "Locked during build" : activity ? "Settings loading" : "Expert controls";
+
+  const blockedReason = !enoughPhotos
+    ? "Select at least three usable photos before building."
+    : rawBlocked
+      ? "Convert DNG inputs to a supported full-resolution format before building."
+        : structuralBlocked
+        ? (structuralBlockers[0].message || "Resolve the photo-set blocker before building.")
+        : separateSurveyBlocked
+          ? "Choose a detected survey or review the full-set override before building."
+          : referenceBlockedReason
+            ? referenceBlockedReason
+          : storageBlocked
+            ? "Review the measured storage margin before building."
+            : blockers.length
+              ? (blockers[0].detail || "Prepare the selected local map engine before building.")
+              : "";
+  const actionDetailId = "preflightActionDetail";
+  if (running || activity) {
+    buildButton.setAttribute("aria-describedby", actionDetailId);
+    expertButton.setAttribute("aria-describedby", actionDetailId);
+  } else {
+    buildButton.setAttribute("aria-describedby", blockedReason ? "buildEstimate" : "buildContract");
+    expertButton.removeAttribute("aria-describedby");
+  }
+  buildButton.title = running ? "This map build is already running" : activity ? activity.detail : blockedReason;
+  expertButton.title = running ? "Settings are locked to the active run and unlock when it finishes" : activity ? "Settings unlock automatically when this operation finishes" : "Review optional processing overrides";
+
+  const actionState = $("preflightActionState");
+  actionState.hidden = !running && !activity;
+  $("preflightBand").setAttribute("aria-busy", busy ? "true" : "false");
+  if (running) {
+    $("preflightActionTitle").textContent = "Map build in progress";
+    $("preflightActionDetail").textContent = "Settings are locked to this run. Live stage, progress, and engine activity are shown below.";
+    $("preflightActionElapsed").textContent = "Active";
+  } else if (activity) {
+    $("preflightActionTitle").textContent = activity.title;
+    $("preflightActionDetail").textContent = `${activity.detail} Controls unlock automatically when this finishes.`;
+    $("preflightActionElapsed").textContent = formatBusyElapsed(activity.startedAt);
+  }
+  syncBusyUiTimer(busy);
   if (running) {
     setBadge($("preflightStatus"), "Build active", "running");
-  } else if (blockers.length || rawBlocked || structuralBlocked || separateSurveyBlocked || storageBlocked) {
+  } else if (busy) {
+    setBadge($("preflightStatus"), "Working", "running");
+  } else if (blockers.length || rawBlocked || structuralBlocked || separateSurveyBlocked || referenceBlockedReason || storageBlocked) {
     setBadge($("preflightStatus"), "Blocked", "bad");
   } else if (!enoughPhotos) {
     setBadge($("preflightStatus"), "Needs photos", "neutral");
@@ -1091,12 +1469,65 @@ async function uploadPhotos(files) {
   }
 }
 
+function renderPendingBuildStart() {
+  const message = "Verifying the selected photos before the reconstruction process is created.";
+  state.mapActivityJobId = "";
+  state.mapActivitySignature = "";
+  state.lastEngineActivityAt = Date.now();
+  $("buildBand").hidden = false;
+  $("resultsBand").hidden = true;
+  $("stopBuildButton").hidden = true;
+  $("buildMessage").textContent = message;
+  setBadge($("buildStateBadge"), "Verifying photos", "running");
+  renderProgress({
+    running: true,
+    stage: "prepare_dataset",
+    message,
+    progress: {
+      schema: "dronesuit.build-progress/v2",
+      percent: 0,
+      overall_determinate: false,
+      current_stage: "prepare_dataset",
+      current_label: "Verifying source photos",
+      stage_determinate: false,
+      estimate_label: "Time remaining unavailable",
+      eta_basis: "unavailable",
+      confidence: "unavailable",
+      detail: "Hashing source files so this run remains reproducible.",
+      counters: {}
+    }
+  });
+  renderEvents([{ level: "info", stage: "prepare_dataset", message: "Verifying source photo identity", timestamp: new Date().toISOString() }]);
+  updateWorkflow("build");
+}
+
+async function recoverActiveBuildAfterStartError(error) {
+  const ambiguousFailure = !(error instanceof ApiError) || error.status === 409 || error.status >= 500;
+  if (!ambiguousFailure) return false;
+  try {
+    const status = await api("/api/map/status");
+    if (!status || !status.running) return false;
+    recordMapTransport(true);
+    state.selectedRunId = status.job_id || null;
+    adoptMapSnapshot(status);
+    renderMapStatus(state.map || state.liveMap || status);
+    await refreshDurableState().catch(() => {});
+    scheduleMapPoll(900);
+    toast("Map build confirmed active", "The start response was interrupted, so dronesuit recovered the live run status.", "success", 7000);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
 async function startBuild() {
   if (!state.inspection) return inspectPhotos();
+  let started = false;
   try {
     setBusy("start", true);
-    $("buildMapButton").querySelector("span").textContent = "Starting";
     showActivity("Verifying photo identity", null, "Hashing the selected photos before a new run is created.");
+    renderPendingBuildStart();
+    $("buildBand").scrollIntoView({ behavior: "smooth", block: "start" });
     const payload = {
       photos_dir: $("photosDir").value.trim(),
       config: { ...state.overrides },
@@ -1104,15 +1535,20 @@ async function startBuild() {
       strong_fingerprint: true
     };
     const response = await api("/api/map/start", payload);
-    state.map = state.liveMap = response.status || response;
-    state.selectedRunId = state.map.job_id || null;
-    renderMapStatus(state.map);
+    recordMapTransport(true);
+    const startedStatus = response.status || response;
+    state.selectedRunId = startedStatus.job_id || null;
+    adoptMapSnapshot(startedStatus);
+    renderMapStatus(state.map || state.liveMap || startedStatus);
     await refreshDurableState();
     scheduleMapPoll(900);
+    started = true;
     toast("Map build started", `${state.map.image_count || state.inspection.image_count} photos queued.`, "success");
-    $("buildBand").scrollIntoView({ behavior: "smooth", block: "start" });
   } catch (error) {
-    if (handleSeparateSurveyBuildError(error)) {
+    started = await recoverActiveBuildAfterStartError(error);
+    if (started) {
+      // The live status is now authoritative even though the original response was lost.
+    } else if (handleSeparateSurveyBuildError(error)) {
       // The full-set choice remains available next to the detected survey subsets.
     } else if (error instanceof ApiError && error.status === 507 && error.payload && error.payload.error_code === "low_disk_space") {
       state.preflight = error.payload.preflight || state.preflight;
@@ -1122,49 +1558,114 @@ async function startBuild() {
     } else {
       toast("Build could not start", error.message, "error", 0);
     }
+    if (!started) renderMapStatus(state.map || {});
   } finally {
     setBusy("start", false);
-    $("buildMapButton").querySelector("span").textContent = "Build Map";
     renderBuildAvailability();
     hideActivity(500);
   }
 }
 
 async function stopBuild() {
+  const activeStatus = state.liveMap || state.map || {};
+  const surfaceSaved = resumeAvailableFor(activeStatus, durableActiveRun() || {});
   const approved = await confirmAction({
     kicker: "Active build",
     title: "Stop map build?",
-    detail: "The current process is stopped cleanly. Its logs and evidence stay preserved; Retry starts a fresh run.",
+    detail: surfaceSaved
+      ? "The process stops cleanly. Its verified dense surface stays available to resume, and a full rebuild remains your choice."
+      : "The process stops cleanly. Its logs and evidence stay preserved; rebuilding starts from the source photos.",
     confirmLabel: "Stop build",
     danger: true
   });
   if (!approved) return;
   try {
     const response = await api("/api/map/stop", {});
-    state.liveMap = response.status || { ...(state.liveMap || state.map), stop_requested: true, message: response.message };
-    if (!state.selectedRunId || state.selectedRunId === state.liveMap.job_id) state.map = state.liveMap;
-    renderMapStatus(state.map);
+    const stoppedStatus = response.status || { ...(state.liveMap || state.map), stop_requested: true, message: response.message };
+    adoptMapSnapshot(stoppedStatus);
+    renderMapStatus(state.map || state.liveMap || stoppedStatus);
     toast("Stop requested", "The active engine is terminating cleanly.", "warning");
   } catch (error) {
     toast("Stop request failed", error.message, "error", 0);
   }
 }
 
-async function retryRun(runId) {
+function dsmFillRetryAction(failure) {
+  const actions = failure && Array.isArray(failure.actions) ? failure.actions : [];
+  const action = actions.find((item) => item && item.code === "retry_with_dsm_fill_distance");
+  if (!action || String(action.resume_mode || "") !== "resume_post_dense") return null;
+  const fillDistance = Number(action.dsm_fill_distance_m);
+  if (!Number.isFinite(fillDistance) || fillDistance < 0.1 || fillDistance > 50) return null;
+  return { ...action, resume_mode: "resume_post_dense", dsm_fill_distance_m: fillDistance };
+}
+
+function dsmFillLabel(fillDistance) {
+  return Number(fillDistance).toFixed(2).replace(/0+$/, "").replace(/\.$/, "");
+}
+
+async function retryWithDsmFillDistance(runId, action) {
+  const normalized = dsmFillRetryAction({ actions: [action] });
+  if (!normalized) {
+    toast("Recovery setting unavailable", "The saved recovery action is incomplete. Resume with current settings, adjust settings, or rebuild from photos.", "warning", 7000);
+    return;
+  }
+  const fillDistance = normalized.dsm_fill_distance_m;
+  const fillLabel = dsmFillLabel(fillDistance);
+  const approved = await confirmAction({
+    kicker: "Saved-surface recovery",
+    title: `Resume with ${fillLabel} m DSM fill?`,
+    detail: `Photo matching, camera alignment, global georeferencing, and dense stereo reconstruction stay retained. DroneSuit will verify and restore that checkpoint, then rerun dense-cloud crop/outlier filtering, DSM rasterization with gaps filled up to ${fillLabel} m, orthomosaic generation, and product QA. Wider interpolation may reduce local surface fidelity inside unsupported gaps. Final QA and any locked quality-baseline gates remain unchanged, so the candidate can still be rejected. The ${fillLabel} m value applies only to this attempt; saved automatic and expert defaults stay unchanged.`,
+    confirmLabel: `Resume with ${fillLabel} m fill`
+  });
+  if (!approved) return;
+  await retryRun(runId, "resume_post_dense", { dsm_fill_distance_m: fillDistance });
+}
+
+async function retryRun(runId, mode = "retry_new_run", attemptOverrides = {}) {
+  const resumesSurface = mode === "resume_post_dense";
+  const attemptOnlyOverrides = attemptOverrides && typeof attemptOverrides === "object" && !Array.isArray(attemptOverrides)
+    ? { ...attemptOverrides }
+    : {};
   if (isBuildRunning()) {
-    toast("A build is already active", "Stop the current build before starting a Retry.", "warning", 7000);
+    toast("A build is already active", `Stop the current build before ${resumesSurface ? "resuming" : "rebuilding"}.`, "warning", 7000);
+    return;
+  }
+  const selected = state.runs.find((run) => run.run_id === runId)
+    || ((state.map || {}).job_id === runId ? state.map : null);
+  if (selected && !retryAllowedFor(selected, selected, selected.product || {})) {
+    toast("Build restart is not available", "This run is marked non-retryable. Review its preserved evidence or start a new build from the photo set.", "warning", 7000);
+    return;
+  }
+  if (resumesSurface && selected && !resumeAvailableFor(selected, selected)) {
+    toast("Saved surface is unavailable", "This run has no verified post-dense checkpoint. Rebuild from the source photos instead.", "warning", 7000);
     return;
   }
   try {
+    state.restartMode = mode;
     setBusy("retry", true);
-    const response = await api("/api/map/resume", { run_id: runId, overrides: { ...state.overrides }, acknowledgements: currentAcknowledgements() });
-    state.map = state.liveMap = response.status || response;
-    state.selectedRunId = state.map.job_id || null;
-    renderMapStatus(state.map);
+    const response = await api("/api/map/resume", {
+      run_id: runId,
+      mode,
+      overrides: { ...state.overrides, ...attemptOnlyOverrides },
+      acknowledgements: currentAcknowledgements()
+    });
+    recordMapTransport(true);
+    const restartedStatus = response.status || response;
+    state.selectedRunId = restartedStatus.job_id || null;
+    adoptMapSnapshot(restartedStatus);
+    renderMapStatus(state.map || state.liveMap || restartedStatus);
     await refreshDurableState();
     switchView("map");
     scheduleMapPoll(900);
-    toast("New build started", "The prior run remains preserved as evidence.", "success");
+    toast(
+      resumesSurface ? "Resume started" : "Full rebuild started",
+      resumesSurface
+        ? Number.isFinite(Number(attemptOnlyOverrides.dsm_fill_distance_m))
+          ? `DroneSuit is verifying the saved surface, then rerunning filtering, DSM rasterization with up to ${dsmFillLabel(attemptOnlyOverrides.dsm_fill_distance_m)} m fill, orthomosaic generation, and QA. The fill distance applies only to this attempt; final QA and baseline gates are unchanged.`
+          : "DroneSuit is verifying the source photos and every saved-surface hash, then rerunning DSM, orthomosaic, and QA. Camera alignment and dense reconstruction are reused."
+        : "DroneSuit is rerunning alignment, georeferencing, dense reconstruction, DSM, orthomosaic, and QA from the source photos. This is the longest recovery path; the prior run remains preserved.",
+      "success"
+    );
   } catch (error) {
     if (handleSeparateSurveyBuildError(error)) {
       // Retry remains pending until the operator chooses a subset or the full set.
@@ -1172,12 +1673,13 @@ async function retryRun(runId) {
       state.preflight = error.payload.preflight || state.preflight;
       renderStoragePreflight();
       const accepted = await acknowledgeLowDisk();
-      if (accepted) window.setTimeout(() => retryRun(runId), 0);
+      if (accepted) window.setTimeout(() => retryRun(runId, mode, attemptOnlyOverrides), 0);
     } else {
-      toast("Retry failed", error.message, "error", 0);
+      toast(resumesSurface ? "Resume blocked" : "Rebuild failed", error.message, "error", 0);
     }
   } finally {
     setBusy("retry", false);
+    state.restartMode = null;
   }
 }
 
@@ -1193,14 +1695,198 @@ function handleSeparateSurveyBuildError(error) {
   return true;
 }
 
+function canonicalProgressStage(stage) {
+  return {
+    calibrate_camera: "solve_cameras",
+    refine_alignment: "solve_cameras",
+    merge_alignment: "solve_cameras",
+    dense: "build_surface",
+    orthomosaic: "build_orthomosaic",
+    qa: "inspect_outputs"
+  }[stage] || stage;
+}
+
+function progressStageIndex(stage) {
+  return stageDefinitions.findIndex(([key]) => key === canonicalProgressStage(stage));
+}
+
+function legacyDenseTotal(status, progress, depthMaps, sourceImages) {
+  const messages = (status.events || []).map((event) => String(event.message || ""));
+  let registeredImages = 0;
+  for (const message of messages) {
+    const match = message.match(/Processing view\s+\d+\s*\/\s*(\d+)/i);
+    if (match) registeredImages = Math.max(registeredImages, Number(match[1]) || 0);
+  }
+  if (!registeredImages) registeredImages = sourceImages;
+  let mapsPerImage = messages.some((message) => /geom_consistency:\s*1\b/i.test(message)) ? 2
+    : messages.some((message) => /geom_consistency:\s*0\b/i.test(message)) ? 1
+      : 0;
+  if (!mapsPerImage) {
+    const legacyStagePercent = Number(progress.stage_percent);
+    const impliedTotal = legacyStagePercent > 0 ? depthMaps / (legacyStagePercent / 100) : 0;
+    const impliedMultiplier = registeredImages > 0 ? Math.round(impliedTotal / registeredImages) : 0;
+    mapsPerImage = [1, 2].includes(impliedMultiplier) ? impliedMultiplier : 2;
+  }
+  return Math.max(1, registeredImages * mapsPerImage);
+}
+
+function stageEvidence(progress, status) {
+  const counters = progress.counters || {};
+  const trustedModel = progress.schema === "dronesuit.build-progress/v2" || Number(progress.model_version) >= 2;
+  let completed = Number(progress.completed_units ?? progress.stage_completed_units);
+  let total = Number(progress.total_units ?? progress.stage_total_units);
+  let unit = String(progress.unit || progress.stage_unit || "items");
+  let hasCounts = Number.isFinite(completed) && Number.isFinite(total) && total > 0;
+  let stagePercent = Number(progress.stage_percent);
+  let determinate = progress.stage_determinate === true && (trustedModel ? Number.isFinite(stagePercent) : hasCounts);
+  const stage = canonicalProgressStage(progress.current_stage || status.stage || "ready");
+  if (!determinate && stage === "build_surface") {
+    const depthMaps = Number(counters.depth_maps);
+    const imageCount = Number(counters.image_count || status.image_count);
+    if (Number.isFinite(depthMaps) && depthMaps > 0 && Number.isFinite(imageCount) && imageCount > 0) {
+      completed = depthMaps;
+      total = legacyDenseTotal(status, progress, depthMaps, imageCount);
+      unit = "depth maps";
+      hasCounts = true;
+      stagePercent = completed / total * 100;
+      determinate = true;
+    }
+  }
+  return {
+    determinate,
+    percent: determinate ? Math.max(0, Math.min(100, trustedModel ? stagePercent : completed / total * 100)) : null,
+    completed: hasCounts ? Math.max(0, completed) : null,
+    total: hasCounts ? Math.max(1, total) : null,
+    hasCounts,
+    unit
+  };
+}
+
+function progressEnvelope(status, progress, trustedModel) {
+  const jobId = String(status.job_id || "pending");
+  const terminalAccepted = ["accepted", "accepted_with_override", "rejected", "unreferenced", "invalid"].includes(effectiveProductStatus(status));
+  const rawPercent = Number(progress.percent);
+  const currentStage = canonicalProgressStage(progress.overall_stage || progress.current_stage || status.stage || "ready");
+  const currentIndex = progressStageIndex(currentStage);
+  const previous = state.progressEnvelope.get(jobId) || { percent: 0, stageIndex: -1 };
+  const eligiblePercent = trustedModel && Number.isFinite(rawPercent) ? Math.max(0, Math.min(100, rawPercent)) : null;
+  const percent = terminalAccepted ? 100 : eligiblePercent === null ? previous.percent : Math.max(previous.percent, eligiblePercent);
+  const stageIndex = Math.max(previous.stageIndex, currentIndex);
+  const next = { percent, stageIndex };
+  state.progressEnvelope.set(jobId, next);
+  return next;
+}
+
+function progressElapsedSeconds(status, progress) {
+  const reported = Number(progress.elapsed_seconds);
+  if (!status.running || !status.started_at) return Number.isFinite(reported) ? Math.max(0, reported) : 0;
+  const startedAt = Date.parse(status.started_at);
+  const wallClock = Number.isFinite(startedAt) ? Math.max(0, (Date.now() - startedAt) / 1000) : 0;
+  return Math.max(Number.isFinite(reported) ? reported : 0, wallClock);
+}
+
+function etaConfidenceLabel(progress, trustedModel) {
+  if (!trustedModel) return "Legacy estimate withheld";
+  const basis = String(progress.eta_basis || "unavailable").toLowerCase();
+  const confidence = String(progress.confidence || "unavailable").toLowerCase();
+  if (basis.startsWith("measured")) return `Measured stage pace${confidence !== "unavailable" ? ` · ${humanize(confidence)} confidence` : ""}`;
+  if (basis.includes("planning")) return `Planning range${confidence !== "unavailable" ? ` · ${humanize(confidence)} confidence` : ""}`;
+  return "Learning from this stage";
+}
+
+function progressMetadataValue(name, value) {
+  if (value === null || value === undefined || value === "") return "";
+  if (typeof value !== "object" || Array.isArray(value)) return typeof value === "boolean" ? (value ? "Active" : "Inactive") : String(value);
+
+  const completedBytes = Number(value.completed_bytes ?? value.bytes_done ?? value.bytes_verified);
+  const totalBytes = Number(value.total_bytes ?? value.bytes_total);
+  const completedUnits = Number(value.completed_units ?? value.completed ?? value.files_done ?? value.files_verified);
+  const totalUnits = Number(value.total_units ?? value.total ?? value.files_total ?? value.total_files);
+  const unit = String(value.unit || ((value.files_done !== undefined || value.files_verified !== undefined || value.files_total !== undefined || value.total_files !== undefined) ? "files" : "items"));
+  const parts = [];
+  const status = value.status ?? value.state ?? value.mode ?? value.label;
+  if (status !== null && status !== undefined && status !== "") parts.push(humanize(String(status)));
+  if (Number.isFinite(completedBytes) && Number.isFinite(totalBytes) && totalBytes > 0) {
+    parts.push(`${formatBytes(Math.max(0, completedBytes))} of ${formatBytes(totalBytes)}`);
+  } else if (Number.isFinite(completedUnits) && Number.isFinite(totalUnits) && totalUnits > 0) {
+    parts.push(`${Math.max(0, completedUnits).toLocaleString()} of ${totalUnits.toLocaleString()} ${unit}`);
+  } else if (Number.isFinite(Number(value.hits)) || Number.isFinite(Number(value.misses))) {
+    const hits = Math.max(0, Number(value.hits) || 0);
+    const misses = Math.max(0, Number(value.misses) || 0);
+    parts.push(`${hits.toLocaleString()} hit${hits === 1 ? "" : "s"} · ${misses.toLocaleString()} miss${misses === 1 ? "" : "es"}`);
+  } else if (typeof value.hit === "boolean") {
+    parts.push(value.hit ? "Hit" : "Miss");
+  } else if (Number.isFinite(Number(value.artifact_count)) && Number(value.artifact_count) >= 0) {
+    const artifactCount = Number(value.artifact_count);
+    parts.push(`${artifactCount.toLocaleString()} artifact${artifactCount === 1 ? "" : "s"}`);
+  } else if (value.id) {
+    parts.push("Available");
+  }
+  if (!parts.length) {
+    const detail = value.message ?? value.detail ?? value.name ?? value.path;
+    if (detail !== null && detail !== undefined && detail !== "") parts.push(String(detail));
+  }
+  return parts.slice(0, 2).join(" · ");
+}
+
+function progressMetadataEntries(progress) {
+  const entries = [];
+  const currentItem = progress.current_item;
+  if (currentItem !== null && currentItem !== undefined && currentItem !== "") {
+    const value = typeof currentItem === "object" && !Array.isArray(currentItem)
+      ? currentItem.label ?? currentItem.name ?? currentItem.path ?? currentItem.message
+      : currentItem;
+    if (value !== null && value !== undefined && value !== "") entries.push(["Current item", String(value)]);
+  }
+  [["checkpoint", "Saved surface"], ["cache", "Cache"]].forEach(([key, label]) => {
+    const value = progressMetadataValue(key, progress[key]);
+    if (value) entries.push([label, value]);
+  });
+  return entries;
+}
+
 function renderProgress(status) {
+  observeEngineEvidence(status);
   const progress = status.progress || {};
-  const percent = Math.max(0, Math.min(100, Number(progress.percent || 0)));
-  $("progressPercent").textContent = `${percent.toFixed(percent % 1 ? 1 : 0)}%`;
+  const trustedModel = progress.schema === "dronesuit.build-progress/v2" || Number(progress.model_version) >= 2;
+  const envelope = progressEnvelope(status, progress, trustedModel);
+  const overallDeterminate = (trustedModel && progress.overall_determinate !== false) || (!status.running && envelope.percent >= 100);
+  const percent = envelope.percent;
+  const percentLabel = `${percent.toFixed(percent % 1 ? 1 : 0)}%`;
+  $("progressPercent").textContent = overallDeterminate ? percentLabel : status.running && trustedModel && percent > 0 ? `At least ${percentLabel}` : status.running ? "In progress" : percent >= 100 ? "100%" : "Stopped";
+  $("progressFill").className = "progressFill";
   $("progressFill").style.width = `${percent}%`;
-  $("buildProgressTrack").setAttribute("aria-valuenow", String(Math.round(percent)));
-  $("progressEta").textContent = progress.estimate_label || (status.running ? "Estimating" : formatDuration(progress.elapsed_seconds));
-  $("progressDetail").textContent = progress.detail || status.message || "Waiting for engine evidence.";
+  if (overallDeterminate) {
+    $("buildProgressTrack").setAttribute("aria-valuenow", String(Math.round(percent)));
+    $("buildProgressTrack").removeAttribute("aria-valuetext");
+  } else {
+    $("buildProgressTrack").removeAttribute("aria-valuenow");
+    $("buildProgressTrack").setAttribute("aria-valuetext", status.running && trustedModel && percent > 0 ? `At least ${percentLabel} complete; current stage progress is being measured` : status.running ? "Overall workflow is in progress; measured percentage is not available" : "Build stopped");
+  }
+  $("progressEta").textContent = trustedModel
+    ? progress.estimate_label || (status.running ? "Time remaining unavailable" : `Finished after ${formatDuration(progress.elapsed_seconds)}`)
+    : status.running ? "Time remaining unavailable" : `Elapsed ${formatDuration(progress.elapsed_seconds)}`;
+  $("progressElapsed").textContent = `Elapsed ${formatDuration(progressElapsedSeconds(status, progress))}`;
+  $("progressConfidence").textContent = etaConfidenceLabel(progress, trustedModel);
+  const evidence = stageEvidence(progress, status);
+  $("stageProgressLabel").textContent = progress.current_label || humanize(progress.current_stage || status.stage || "Processing");
+  const stageTrack = $("stageProgressTrack");
+  const stageFill = $("stageProgressFill");
+  if (evidence.determinate) {
+    const stagePercent = evidence.percent;
+    $("stageProgressValue").textContent = evidence.hasCounts ? `${Math.min(evidence.completed, evidence.total).toLocaleString()} of ${evidence.total.toLocaleString()} ${evidence.unit}` : `${stagePercent.toFixed(stagePercent % 1 ? 1 : 0)}% of stage`;
+    stageFill.className = "progressFill";
+    stageFill.style.width = `${stagePercent}%`;
+    stageTrack.setAttribute("aria-valuenow", String(Math.round(stagePercent)));
+    stageTrack.setAttribute("aria-valuetext", $("stageProgressValue").textContent);
+  } else {
+    $("stageProgressValue").textContent = status.running ? "Measuring activity" : "No further processing";
+    stageFill.className = `progressFill${status.running ? " indeterminate" : ""}`;
+    stageFill.style.width = status.running ? "35%" : "0";
+    stageTrack.removeAttribute("aria-valuenow");
+    stageTrack.setAttribute("aria-valuetext", $("stageProgressValue").textContent);
+  }
+  $("progressDetail").textContent = userFacingRunMessage(progress.detail || status.message) || "Waiting for engine evidence.";
   const counters = progress.counters || {};
   const labels = {
     working_images: "Working photos",
@@ -1211,21 +1897,143 @@ function renderProgress(status) {
     depth_maps: "Depth maps",
     dense_tiles: "Surface tiles"
   };
-  $("liveCounters").innerHTML = Object.entries(counters).filter(([, value]) => Number(value) > 0).slice(0, 7).map(([key, value]) => `<span>${escapeHtml(labels[key] || humanize(key))}<strong>${escapeHtml(value)}</strong></span>`).join("");
-  renderStageTrack(progress.current_stage || status.stage || "ready");
+  const counterEntries = Object.entries(counters)
+    .filter(([, value]) => Number(value) > 0)
+    .slice(0, 6)
+    .map(([key, value]) => [labels[key] || humanize(key), value]);
+  $("liveCounters").innerHTML = [...counterEntries, ...progressMetadataEntries(progress)].slice(0, 9)
+    .map(([label, value]) => `<span>${escapeHtml(label)}<strong>${escapeHtml(value)}</strong></span>`).join("");
+  renderStageTrack(progress.current_stage || status.stage || "ready", envelope.stageIndex);
+  renderEngineActivity(status);
 }
 
-function renderStageTrack(currentStage) {
-  const canonical = {
-    calibrate_camera: "solve_cameras",
-    refine_alignment: "solve_cameras",
-    merge_alignment: "solve_cameras",
-    dense: "build_surface",
-    orthomosaic: "build_orthomosaic",
-    qa: "inspect_outputs"
-  }[currentStage] || currentStage;
-  const currentIndex = Math.max(0, stageDefinitions.findIndex(([key]) => key === canonical));
-  $("stageTrack").innerHTML = stageDefinitions.map(([key, label], index) => `<li class="${key === canonical ? "active" : index < currentIndex ? "done" : ""}"${key === canonical ? ' aria-current="step"' : ""}><span>${String(index + 1).padStart(2, "0")}</span><strong>${escapeHtml(label)}</strong></li>`).join("");
+function engineEvidenceSignature(status) {
+  const progress = status.progress || {};
+  const events = Array.isArray(status.events) ? status.events : [];
+  const latest = events.length ? events[events.length - 1] : {};
+  const counters = Object.entries(progress.counters || {}).sort(([left], [right]) => left.localeCompare(right));
+  return JSON.stringify({
+    job: status.job_id || "pending",
+    running: Boolean(status.running),
+    status: status.status || "",
+    stage: progress.current_stage || status.stage || "",
+    message: status.message || "",
+    percent: Number(progress.percent || 0),
+    detail: progress.detail || "",
+    current_item: progress.current_item || null,
+    checkpoint: progress.checkpoint || null,
+    cache: progress.cache || null,
+    stage_timings_seconds: progress.stage_timings_seconds || null,
+    counters,
+    event_count: events.length,
+    latest_event: [latest.timestamp || "", latest.stage || "", latest.message || ""]
+  });
+}
+
+function observeEngineEvidence(status) {
+  if (!status || !status.running) return;
+  const now = Date.now();
+  const jobId = String(status.job_id || "pending");
+  const signature = engineEvidenceSignature(status);
+  if (state.mapActivityJobId !== jobId) {
+    state.mapActivityJobId = jobId;
+    state.mapActivitySignature = "";
+    state.lastEngineActivityAt = now;
+  }
+  if (signature !== state.mapActivitySignature) {
+    state.mapActivitySignature = signature;
+    state.lastEngineActivityAt = now;
+  }
+}
+
+function mapSnapshotOrder(status) {
+  const revision = Number(status && status.revision);
+  const observedAt = Date.parse((status && (status.updated_at || status.observed_at)) || (status && status.progress && status.progress.observed_at) || "");
+  const elapsed = Number(status && status.progress && status.progress.elapsed_seconds);
+  return {
+    revision: Number.isFinite(revision) ? revision : null,
+    observedAt: Number.isFinite(observedAt) ? observedAt : null,
+    elapsed: Number.isFinite(elapsed) ? elapsed : null
+  };
+}
+
+function adoptMapSnapshot(status) {
+  if (!status) return false;
+  const jobId = String(status.job_id || "idle");
+  const selectedJobId = state.selectedRunId ? String(state.selectedRunId) : null;
+  const liveJobId = state.liveMap && state.liveMap.job_id ? String(state.liveMap.job_id) : null;
+  // A status request started for the previous run may resolve after a new run
+  // has already been adopted. Keep it as history instead of replacing the live
+  // worker snapshot with a response from the superseded job.
+  if (selectedJobId && liveJobId === selectedJobId && jobId !== selectedJobId) return false;
+  const incoming = mapSnapshotOrder(status);
+  const previous = state.mapSnapshotOrder.get(jobId);
+  if (previous) {
+    if (incoming.revision !== null && previous.revision !== null && incoming.revision < previous.revision) return false;
+    if (incoming.revision === null || previous.revision === null) {
+      if (incoming.observedAt !== null && previous.observedAt !== null && incoming.observedAt < previous.observedAt) return false;
+      if (incoming.observedAt === null && previous.observedAt === null && incoming.elapsed !== null && previous.elapsed !== null && incoming.elapsed < previous.elapsed) return false;
+    }
+  }
+  state.mapSnapshotOrder.set(jobId, {
+    revision: incoming.revision ?? (previous && previous.revision) ?? null,
+    observedAt: Math.max(incoming.observedAt ?? 0, (previous && previous.observedAt) ?? 0) || null,
+    elapsed: Math.max(incoming.elapsed ?? 0, (previous && previous.elapsed) ?? 0) || null
+  });
+  state.liveMap = status;
+  if (!state.selectedRunId || state.selectedRunId === status.job_id) state.map = status;
+  return true;
+}
+
+function recordMapTransport(healthy) {
+  state.mapTransportHealthy = Boolean(healthy);
+  if (healthy) state.lastMapResponseAt = Date.now();
+}
+
+function renderEngineActivity(status) {
+  const panel = $("engineActivity");
+  if (!panel) return;
+  const running = Boolean(status && status.running);
+  panel.hidden = !running;
+  if (!running) return;
+  const now = Date.now();
+  const evidenceAge = Math.max(0, now - (state.lastEngineActivityAt || now));
+  const responseAge = Math.max(0, now - (state.lastMapResponseAt || now));
+  const title = $("engineActivityTitle");
+  const detail = $("engineActivityDetail");
+  if (state.mapTransportHealthy === false) {
+    panel.className = "engineActivity connectionLost";
+    title.textContent = "Status connection interrupted";
+    detail.textContent = `DroneSuit is retrying the local status connection${state.lastMapResponseAt ? `; the last response was ${formatDuration(responseAge / 1000)} ago` : ""}. The build has not been marked failed.`;
+    return;
+  }
+  if (evidenceAge >= MAP_STALL_REVIEW_MS) {
+    panel.className = "engineActivity quiet review";
+    title.textContent = "Engine connected, no new evidence yet";
+    detail.textContent = `The local service is responding, but this stage has produced no new measured progress for ${formatDuration(evidenceAge / 1000)}. Long surface and mosaic steps can be quiet; Processing activity remains available for review.`;
+    return;
+  }
+  if (evidenceAge >= MAP_QUIET_NOTICE_MS) {
+    panel.className = "engineActivity quiet";
+    title.textContent = "Long compute still connected";
+    detail.textContent = `The local service is responding. Last new engine evidence: ${formatDuration(evidenceAge / 1000)} ago. Quiet periods are normal during dense surface work.`;
+    return;
+  }
+  panel.className = "engineActivity active";
+  title.textContent = "Engine activity confirmed";
+  detail.textContent = evidenceAge < 5000 ? "New stage evidence received just now." : `Last new stage evidence: ${formatDuration(evidenceAge / 1000)} ago.`;
+}
+
+function renderStageTrack(currentStage, achievedIndex = null) {
+  const canonical = canonicalProgressStage(currentStage);
+  const rawIndex = progressStageIndex(canonical);
+  const currentIndex = rawIndex >= 0 ? rawIndex : 0;
+  const activeIndex = Number.isInteger(achievedIndex) ? Math.max(currentIndex, achievedIndex) : currentIndex;
+  $("stageTrack").innerHTML = stageDefinitions.map(([key, label], index) => {
+    const active = index === activeIndex;
+    const done = index < activeIndex;
+    return `<li class="${active ? "active" : done ? "done" : ""}"${active ? ' aria-current="step"' : ""}><span>${String(index + 1).padStart(2, "0")}</span><strong>${escapeHtml(label)}</strong></li>`;
+  }).join("");
 }
 
 function renderEvents(events) {
@@ -1260,12 +2068,17 @@ function renderMapStatus(status) {
     job_id: durable.run_id,
     running: false,
     status: durable.status,
+    stage: durable.stage || status.stage,
     message: durable.message,
+    finished_at: durable.finished_at || status.finished_at,
     product_status: durable.product_status,
     product: durable.product,
     progress: durable.progress || status.progress,
+    events: durable.events || status.events,
     qa_failures: durable.qa_failures || status.qa_failures,
     overrideable_failures: durable.overrideable_failures || status.overrideable_failures,
+    failure: durable.failure || status.failure,
+    memory_safety: durable.memory_safety || status.memory_safety,
     restart_support: durable.restart_support || status.restart_support
   } : status;
   state.map = display;
@@ -1278,7 +2091,7 @@ function renderMapStatus(status) {
   $("stopBuildButton").disabled = stopRequested;
   $("stopBuildButton").querySelector("span").textContent = stopRequested ? "Stopping" : "Stop";
   $("stopBuildButton").title = running ? "Stop this build" : "Stop the active build before changing projects or photos";
-  $("buildMessage").textContent = display.message || (running ? "Processing the selected photo set." : "Run evidence is available.");
+  $("buildMessage").textContent = userFacingRunMessage(display.message) || (running ? "Processing the selected photo set." : "Run evidence is available.");
   setBadge($("buildStateBadge"), running ? humanize(display.stage || "running") : humanize(display.status || productStatus), running ? "running" : productTone(productStatus !== "not_published" ? productStatus : display.status));
   renderProgress(display);
   renderEvents(display.events || []);
@@ -1286,7 +2099,7 @@ function renderMapStatus(status) {
   renderBuildAvailability();
 
   const terminal = ["accepted", "accepted_with_override", "rejected", "unreferenced", "invalid"].includes(productStatus)
-    || ["failed", "stopped", "interrupted"].includes(String(display.status || "").toLowerCase());
+    || ["action_required", "failed", "rejected", "stopped", "interrupted", "memory_safety_stopped"].includes(String(display.status || "").toLowerCase());
   $("resultsBand").hidden = !terminal;
   if (running) updateWorkflow("build");
   else if (terminal) updateWorkflow("review");
@@ -1298,14 +2111,373 @@ function productTone(status) {
   if (status === "accepted") return "accepted";
   if (status === "accepted_with_override") return "override";
   if (status === "unreferenced") return "unreferenced";
+  if (status === "action_required" || status === "preflight_stopped") return "warn";
   if (["rejected", "invalid", "failed"].includes(status)) return "rejected";
-  if (["interrupted", "stopped"].includes(status)) return "warn";
+  if (["interrupted", "stopped", "memory_safety_stopped"].includes(status)) return "warn";
   return "neutral";
+}
+
+function isResourceFailure(failure) {
+  if (!failure || typeof failure !== "object") return false;
+  const category = String(failure.category || "").toLowerCase();
+  const code = String(failure.code || "").toLowerCase();
+  return ["resource", "resource_preflight", "capacity"].includes(category)
+    || ["memory_preflight", "memory_safety", "disk_preflight", "resource_preflight", "capacity", "insufficient_memory"].some((token) => code.includes(token));
+}
+
+function pipelineFailureFor(status, run, product) {
+  const explicit = status.failure || run.failure;
+  if (explicit && typeof explicit === "object") {
+    return { ...explicit, schema: "dronesuit.pipeline-failure/v1" };
+  }
+  const terminalStatus = String(status.status || run.status || "").toLowerCase();
+  const memorySafety = status.memory_safety || run.memory_safety;
+  if (terminalStatus === "memory_safety_stopped" && memorySafety && typeof memorySafety === "object") {
+    return {
+      schema: "dronesuit.pipeline-failure/v1",
+      status: "action_required",
+      category: "resource",
+      code: memorySafety.code || "memory_safety_stop",
+      stage: memorySafety.stage || status.stage || run.stage || "prepare_dataset",
+      summary: "Build stopped safely before memory exhaustion",
+      message: memorySafety.message || status.message || run.message,
+      retryable: memorySafety.retryable !== false,
+      overrideable: false,
+      evidence: {
+        reason_code: memorySafety.reason_code,
+        stage_label: memorySafety.stage_label,
+        diagnostic: memorySafety.diagnostic,
+        stopped_at: memorySafety.stopped_at
+      },
+      actions: [
+        { code: "expert", label: "Adjust settings" },
+        { code: "retry", label: "Retry build" }
+      ]
+    };
+  }
+  const qa = (product && product.qa) || run.qa || {};
+  const legacyResource = mergeFailures(qa.failures || [], status.qa_failures || [], run.qa_failures || [], run.overrideable_failures || [])
+    .find((failure) => isResourceFailure(failure));
+  if (legacyResource) {
+    return {
+      ...legacyResource,
+      schema: "dronesuit.pipeline-failure/v1",
+      category: "resource_preflight",
+      stage: legacyResource.stage || status.stage || run.stage || "build_orthomosaic",
+      summary: legacyResource.summary || "This build exceeds the safe local resource budget",
+      retryable: legacyResource.retryable !== false,
+      overrideable: false
+    };
+  }
+  if (!["failed", "action_required"].includes(terminalStatus)) return null;
+  return {
+    schema: "dronesuit.pipeline-failure/v1",
+    category: terminalStatus === "action_required" ? "operator_action" : "unexpected",
+    code: "legacy_pipeline_failure",
+    stage: status.stage || run.stage || "prepare_dataset",
+    summary: userFacingRunMessage(status.message || run.message) || "The build could not continue",
+    message: userFacingRunMessage(status.message || run.message) || "Review the preserved activity and retry when ready.",
+    retryable: true,
+    overrideable: false,
+    evidence: {},
+    actions: []
+  };
+}
+
+function retryAllowedFor(status, run, product) {
+  const failure = pipelineFailureFor(status || {}, run || {}, product || {});
+  return !failure || failure.retryable !== false;
+}
+
+function resumeAvailableFor(status, run) {
+  const support = (run && run.restart_support) || (status && status.restart_support) || {};
+  return support.supported === true && support.mode === "resume_post_dense";
+}
+
+function noisyFailureEvidenceKey(key) {
+  const normalized = String(key || "").toLowerCase();
+  return normalized === "output_tail" || normalized.endsWith("_output_tail");
+}
+
+function formatEvidencePercent(value) {
+  const percent = Number(value) * 100;
+  if (!Number.isFinite(percent)) return "";
+  const digits = Math.abs(percent - Math.round(percent)) < 0.05 ? 0 : 1;
+  return `${percent.toFixed(digits)}%`;
+}
+
+function finiteEvidenceNumber(...values) {
+  for (const value of values) {
+    if (value === null || value === undefined || value === "") continue;
+    const number = Number(value);
+    if (Number.isFinite(number)) return number;
+  }
+  return null;
+}
+
+function formatFailureEvidence(key, value, depth = 0) {
+  if (value === null || value === undefined || value === "") return "";
+  if (noisyFailureEvidenceKey(key)) return "";
+  const normalizedKey = String(key || "");
+  if (normalizedKey.endsWith("_bytes") && Number.isFinite(Number(value))) return formatBytes(Number(value));
+  if (normalizedKey.endsWith("_m") && Number.isFinite(Number(value))) return `${Number(value).toFixed(3).replace(/0+$/, "").replace(/\.$/, "")} m`;
+  if (normalizedKey.toLowerCase().includes("fraction") && Number.isFinite(Number(value)) && Number(value) >= 0 && Number(value) <= 1) return formatEvidencePercent(value);
+  if (Array.isArray(value)) {
+    const structured = value.some((item) => item && typeof item === "object");
+    return value
+      .map((item) => formatFailureEvidence(key, item, depth + 1))
+      .filter(Boolean)
+      .join(structured ? "; " : " x ");
+  }
+  if (typeof value === "object") {
+    for (const preferredKey of ["message", "summary", "detail", "label"]) {
+      const preferred = value[preferredKey];
+      if (preferred !== null && preferred !== undefined && preferred !== "") {
+        return formatFailureEvidence(preferredKey, preferred, depth + 1);
+      }
+    }
+    if (depth >= 3) return "";
+    return Object.entries(value)
+      .map(([nestedKey, nestedValue]) => {
+        const formatted = formatFailureEvidence(nestedKey, nestedValue, depth + 1);
+        return formatted ? `${humanize(nestedKey)}: ${formatted}` : "";
+      })
+      .filter(Boolean)
+      .join("; ");
+  }
+  return String(value);
+}
+
+function formatUnsupportedBounds(evidence) {
+  const local = Array.isArray(evidence.unsupported_bbox_local_map_xy)
+    ? evidence.unsupported_bbox_local_map_xy.map(Number)
+    : [];
+  if (local.length === 4 && local.every(Number.isFinite)) {
+    const coordinate = (value) => value.toLocaleString(undefined, { maximumFractionDigits: 2 });
+    return `x ${coordinate(local[0])} to ${coordinate(local[2])} m · y ${coordinate(local[1])} to ${coordinate(local[3])} m (local DSM)`;
+  }
+  const pixel = Array.isArray(evidence.unsupported_bbox_pixel)
+    ? evidence.unsupported_bbox_pixel.map(Number)
+    : [];
+  if (pixel.length === 4 && pixel.every(Number.isFinite)) {
+    return `pixels [${pixel[0]}, ${pixel[1]}] to [${pixel[2]}, ${pixel[3]}] (maximum exclusive)`;
+  }
+  return "";
+}
+
+function prioritizedFailureEvidenceEntries(failure, evidence) {
+  const source = evidence && typeof evidence === "object" && !Array.isArray(evidence) ? evidence : {};
+  const nestedPreflight = source.coverage_preflight || source.dsm_coverage_preflight;
+  const preflight = nestedPreflight && typeof nestedPreflight === "object" && !Array.isArray(nestedPreflight)
+    ? nestedPreflight
+    : {};
+  const coverageEvidence = failure.code === "ortho.coverage_recovery_available" || Object.keys(preflight).length > 0;
+  const entries = [];
+  const consumed = new Set();
+  const add = (label, value, keys = []) => {
+    if (value === null || value === undefined || value === "") return;
+    entries.push([label, String(value)]);
+    keys.forEach((key) => consumed.add(key));
+  };
+
+  if (coverageEvidence) {
+    consumed.add("coverage_preflight");
+    consumed.add("dsm_coverage_preflight");
+    const selectedCoverage = finiteEvidenceNumber(
+      preflight.selected_max_achievable_coverage_fraction,
+      preflight.initial_max_achievable_coverage_fraction
+    );
+    const requiredCoverage = finiteEvidenceNumber(preflight.required_coverage_fraction, source.required_coverage_fraction);
+    const selectedFill = finiteEvidenceNumber(
+      preflight.selected_fill_distance_m,
+      preflight.initial_fill_distance_m,
+      source.fill_distance_m
+    );
+    const coverageParts = [];
+    if (selectedCoverage !== null) {
+      coverageParts.push(`${formatEvidencePercent(selectedCoverage)}${selectedFill !== null ? ` at ${dsmFillLabel(selectedFill)} m fill` : ""}`);
+    } else if (selectedFill !== null) {
+      coverageParts.push(`${dsmFillLabel(selectedFill)} m fill selected`);
+    }
+    if (requiredCoverage !== null) coverageParts.push(`${formatEvidencePercent(requiredCoverage)} required`);
+    add("Current coverage ceiling", coverageParts.join(" · "), ["required_coverage_fraction", "fill_distance_m", "fill_distance_mode"]);
+
+    const recoveryCoverage = finiteEvidenceNumber(preflight.recovery_max_achievable_coverage_fraction);
+    const recoveryFill = finiteEvidenceNumber(
+      preflight.recovery_fill_distance_m,
+      preflight.recommended_explicit_fill_distance_m
+    );
+    if (recoveryCoverage !== null || recoveryFill !== null) {
+      const recoveryParts = [];
+      if (recoveryCoverage !== null) {
+        recoveryParts.push(`${formatEvidencePercent(recoveryCoverage)}${recoveryFill !== null ? ` at ${dsmFillLabel(recoveryFill)} m fill` : ""}`);
+      } else if (recoveryFill !== null) {
+        recoveryParts.push(`${dsmFillLabel(recoveryFill)} m fill diagnostic`);
+      }
+      if (recoveryCoverage !== null && requiredCoverage !== null) {
+        recoveryParts.push(recoveryCoverage >= requiredCoverage ? "meets pre-render gate" : "below pre-render gate");
+      }
+      add("Diagnostic recovery", recoveryParts.join(" · "));
+    }
+
+    const recommended = dsmFillRetryAction(failure)
+      || (Array.isArray(failure.actions) ? failure.actions.find((action) => action && action.label) : null);
+    if (recommended && recommended.label) add("Recommended next attempt", recommended.label);
+
+    const rawSupport = finiteEvidenceNumber(source.raw_support_fraction);
+    const boundedSupport = finiteEvidenceNumber(source.bounded_support_fraction);
+    if (rawSupport !== null || boundedSupport !== null) {
+      const supportParts = [];
+      if (rawSupport !== null) supportParts.push(`raw ${formatEvidencePercent(rawSupport)}`);
+      if (boundedSupport !== null) supportParts.push(`bounded ${formatEvidencePercent(boundedSupport)}`);
+      supportParts.push("registered-camera footprint domain");
+      add("DSM support", supportParts.join(" · "), ["raw_support_fraction", "bounded_support_fraction"]);
+    }
+
+    const unsupportedCells = finiteEvidenceNumber(source.unsupported_within_footprint_cell_count);
+    const unsupportedFraction = finiteEvidenceNumber(source.unsupported_within_footprint_fraction);
+    if (unsupportedCells !== null || unsupportedFraction !== null) {
+      const unsupportedParts = [];
+      if (unsupportedCells !== null) unsupportedParts.push(`${Math.round(unsupportedCells).toLocaleString()} cells`);
+      if (unsupportedFraction !== null) unsupportedParts.push(`${formatEvidencePercent(unsupportedFraction)} of camera footprint`);
+      add("Unsupported area", unsupportedParts.join(" · "), ["unsupported_within_footprint_cell_count", "unsupported_within_footprint_fraction"]);
+    }
+
+    add("Unsupported bounds", formatUnsupportedBounds(source), [
+      "unsupported_bbox_pixel",
+      "unsupported_bbox_pixel_convention",
+      "unsupported_bbox_local_map_xy",
+      "unsupported_bbox_local_map_convention"
+    ]);
+  }
+
+  add("Stage", humanize(failure.stage || source.stage || "unknown"), ["stage"]);
+  const artifact = source.stage_result_path || source.process_log_path;
+  add("Evidence artifact", shortPath(artifact), ["stage_result_path", "process_log_path"]);
+
+  Object.entries(source).forEach(([key, value]) => {
+    if (entries.length >= 8 || consumed.has(key)) return;
+    const formatted = formatFailureEvidence(key, value);
+    if (formatted) entries.push([key, formatted]);
+  });
+  return entries.slice(0, 8);
+}
+
+function completeMapCandidateExists(product) {
+  const artifacts = product && product.artifacts || {};
+  return Boolean(artifacts.ortho && artifacts.ortho.path && artifacts.dsm && artifacts.dsm.path);
+}
+
+function rasterPreflightStopped(productStatus, failure, product) {
+  if (!failure || completeMapCandidateExists(product) || ["accepted", "accepted_with_override"].includes(productStatus)) return false;
+  const category = String(failure.category || "").toLowerCase();
+  const evidence = failure.evidence && typeof failure.evidence === "object" && !Array.isArray(failure.evidence) ? failure.evidence : {};
+  const coveragePreflight = evidence.coverage_preflight || evidence.dsm_coverage_preflight;
+  const coverageDecisionStopped = failure.code === "ortho.coverage_recovery_available"
+    || (coveragePreflight && typeof coveragePreflight === "object" && coveragePreflight.render_warranted === false);
+  return ["quality_preflight", "resource_preflight", "capacity"].includes(category)
+    || coverageDecisionStopped
+    || (category.includes("preflight") && canonicalProgressStage(failure.stage || "") === "build_orthomosaic");
+}
+
+function recoveryActionNotes(failure, savedSurface) {
+  const notes = [];
+  const fillRetry = dsmFillRetryAction(failure);
+  if (savedSurface && fillRetry) {
+    notes.push(`${dsmFillLabel(fillRetry.dsm_fill_distance_m)} m DSM fill is available for this attempt only. It may recover unsupported gaps but can reduce local surface fidelity; all final QA and locked baseline gates still apply.`);
+  }
+  if (savedSurface) {
+    notes.push("Resume verifies and reuses the saved georeferenced camera solution and dense surface, then reruns dense-cloud filtering, DSM, orthomosaic, and QA. It is faster, but unchanged inputs and settings can reproduce the same check.");
+  }
+  if (failure.retryable !== false) {
+    notes.push("Rebuild starts from the source photos and reruns alignment, georeferencing, dense reconstruction, DSM, orthomosaic, and QA. It takes longer and keeps this run unchanged.");
+  }
+  notes.push("Adjust settings changes only the next attempt. No quality or resource override is applied unless you explicitly choose it.");
+  return notes;
+}
+
+function renderPipelineFailure(status, run, product) {
+  const failure = pipelineFailureFor(status, run, product);
+  const panel = $("pipelineFailure");
+  panel.hidden = !failure;
+  if (!failure) return;
+  const resource = isResourceFailure(failure);
+  const savedSurface = resumeAvailableFor(status, run);
+  const preflightStopped = rasterPreflightStopped(effectiveProductStatus(status), failure, product);
+  const category = String(failure.category || "").toLowerCase();
+  const quality = ["qa", "quality", "quality_preflight", "quality_gate", "product_validation", "regression"].includes(category);
+  const failed = !resource && !quality;
+  panel.className = `failureResolution ${resource ? "resource" : failed ? "failed" : "rejected"}`;
+  panel.querySelector("use").setAttribute("href", `#i-${resource ? "settings" : "alert"}`);
+  $("failureKind").textContent = resource ? "Resource decision" : String(failure.category || "stage failure").replaceAll("_", " ");
+  $("failureTitle").textContent = failure.summary || failure.message || "The build needs attention";
+  const message = failure.message && failure.message !== failure.summary
+    ? failure.message
+    : preflightStopped
+      ? savedSurface
+        ? "Raster preflight stopped before a complete map candidate was rendered. The saved camera solution and dense surface remain available for a verified resume."
+        : "Raster preflight stopped before a complete map candidate was rendered. No orthomosaic was published; a rebuild starts from the source photos."
+    : resource
+      ? "DroneSuit stopped before exceeding its safe local resource budget. Choose the next attempt; the previous evidence remains intact."
+      : savedSurface
+        ? "The failed stage remains preserved. Resume verifies the saved dense surface before continuing; Rebuild starts from photos."
+        : "The failed stage remains preserved; rebuilding starts from the source photos.";
+  $("failureMessage").textContent = userFacingRunMessage(message);
+
+  const evidence = failure.evidence && typeof failure.evidence === "object" && !Array.isArray(failure.evidence)
+    ? { ...failure.evidence }
+    : {};
+  ["estimated_bytes", "budget_bytes", "available_bytes", "recommended_resolution_m", "canvas_px", "exit_code"].forEach((key) => {
+    if (failure[key] !== undefined && evidence[key] === undefined) evidence[key] = failure[key];
+  });
+  const evidenceEntries = prioritizedFailureEvidenceEntries(
+    { ...failure, stage: failure.stage || status.stage || "unknown" },
+    evidence
+  );
+  $("failureEvidence").innerHTML = evidenceEntries.map(([key, value]) => `<span>${escapeHtml(humanize(key))}<strong>${escapeHtml(value.slice(0, 260))}</strong></span>`).join("");
+
+  const actionNotes = recoveryActionNotes(failure, savedSurface);
+  $("failureActionNotes").hidden = actionNotes.length === 0;
+  $("failureActionNotes").innerHTML = actionNotes.map((note) => `<li>${escapeHtml(note)}</li>`).join("");
+
+  const runId = run.run_id || status.job_id || "";
+  const canResume = failure.retryable !== false && resumeAvailableFor(status, run);
+  const fillRetry = canResume ? dsmFillRetryAction(failure) : null;
+  $("failureRetryButton").hidden = failure.retryable === false;
+  $("failureRetryButton").disabled = isBuildRunning() || !runId;
+  $("failureRetryButton").dataset.runId = runId;
+  $("failureRetryButton").querySelector("span").textContent = canResume ? "Rebuild from photos" : "Retry build";
+  $("failureRetryButton").title = "Start a new run from the source photos and repeat alignment, georeferencing, dense reconstruction, raster generation, and validation. This is the longest recovery path.";
+  $("failureResumeButton").hidden = !canResume;
+  $("failureResumeButton").disabled = isBuildRunning() || !runId;
+  $("failureResumeButton").dataset.runId = runId;
+  delete $("failureResumeButton").dataset.dsmFillDistance;
+  delete $("failureResumeButton").dataset.recoveryAction;
+  if (fillRetry) {
+    const fillLabel = dsmFillLabel(fillRetry.dsm_fill_distance_m);
+    $("failureResumeButton").dataset.dsmFillDistance = String(fillRetry.dsm_fill_distance_m);
+    $("failureResumeButton").dataset.recoveryAction = fillRetry.code;
+    $("failureResumeButton").querySelector("span").textContent = `Resume raster stages with ${fillLabel} m fill`;
+    $("failureResumeButton").title = `Reuse the saved reconstruction and retry raster stages with DSM gaps filled up to ${fillLabel} m for this attempt only. QA and baseline gates remain unchanged.`;
+  } else {
+    $("failureResumeButton").querySelector("span").textContent = "Resume raster stages";
+    $("failureResumeButton").title = "Verify and reuse the saved camera solution and dense surface, then rerun filtering, DSM, orthomosaic, and QA. Unchanged settings may reproduce this failure.";
+  }
+  $("failureGenericResumeButton").hidden = !canResume || !fillRetry;
+  $("failureGenericResumeButton").disabled = isBuildRunning() || !runId;
+  $("failureGenericResumeButton").dataset.runId = runId;
+  $("failureGenericResumeButton").title = "Reuse the saved reconstruction with the currently selected settings instead of the attempt-specific recovery value.";
+  $("failureExpertButton").disabled = isBuildRunning();
+  $("failureExpertButton").title = "Review explicit settings for the next attempt. Opening settings does not start processing or accept a QA exception.";
 }
 
 function renderProduct(status, productStatus) {
   const run = durableActiveRun() || {};
   const product = status.product || run.product || {};
+  const hasSavedSurface = resumeAvailableFor(status, run);
+  const pipelineFailure = pipelineFailureFor(status, run, product);
+  const memorySafety = status.memory_safety || run.memory_safety || {};
+  const preflightStopped = rasterPreflightStopped(productStatus, pipelineFailure, product);
   const banner = $("productBanner");
   const descriptions = {
     accepted: ["Validated map", "Accepted", "Orthomosaic and DSM passed product, georeference, and QA checks."],
@@ -1313,27 +2485,40 @@ function renderProduct(status, productStatus) {
     rejected: ["QA rejection", "Candidate rejected", "The candidate is retained as evidence but is not published as a map product."],
     unreferenced: ["Reference contract not met", "Unreferenced candidate", "Raster geometry exists, but no UTM-georeferenced deliverable is published."],
     invalid: ["Structural product failure", "Invalid candidate", "A required orthomosaic or DSM is missing, corrupt, incompatible, or spatially inconsistent."],
-    failed: ["Build stopped before product validation", "Build failed", status.message || run.message || "Review the preserved engine evidence, then start a fresh Retry."],
-    interrupted: ["Retry available", "Build interrupted", "The server stopped during processing. Logs and run evidence remain preserved."],
-    stopped: ["Evidence retained", "Build stopped", "No candidate was published. Retry starts a fresh build and keeps this run intact."]
+    action_required: ["Operator action", "Build needs an adjustment", (pipelineFailure && (pipelineFailure.summary || pipelineFailure.message)) || "Review the measured constraint and choose how the next attempt should run."],
+    failed: ["Build stopped before product validation", "Build failed", userFacingRunMessage(status.message || run.message) || (hasSavedSurface ? "The dense surface is saved; resume the raster stages or rebuild from photos." : "Review the preserved engine evidence, then rebuild from photos.")],
+    memory_safety_stopped: ["System protected", "Build stopped safely", memorySafety.message || "DroneSuit stopped the active stage before system memory was exhausted. Your photos and run evidence are intact. Free memory and Retry, or change the engine or settings in Expert controls; DroneSuit will not choose for you."],
+    interrupted: [hasSavedSurface ? "Resume available" : "Rebuild available", "Build interrupted", hasSavedSurface ? "The server stopped after the dense surface was saved. Resume verifies it before continuing." : "The server stopped before a reusable surface was saved. Logs and run evidence remain preserved."],
+    stopped: ["Evidence retained", "Build stopped", hasSavedSurface ? "No candidate was published. The verified dense surface remains ready to resume." : "No candidate was published. Rebuilding starts from photos and keeps this run intact."]
   };
-  const normalized = descriptions[productStatus] ? productStatus : descriptions[String(status.status || "").toLowerCase()] ? String(status.status).toLowerCase() : "failed";
+  descriptions.preflight_stopped = ["Raster preflight stopped", "Map not rendered", hasSavedSurface ? "A measured raster check stopped before a complete map candidate existed. The saved surface remains available, and no orthomosaic was published." : "A measured raster check stopped before a complete map candidate existed. No orthomosaic was published."];
+  const normalized = preflightStopped ? "preflight_stopped" : descriptions[productStatus] ? productStatus : descriptions[String(status.status || "").toLowerCase()] ? String(status.status).toLowerCase() : "failed";
   const [kicker, title, message] = descriptions[normalized];
   banner.className = `productBanner ${productTone(normalized)}`;
-  banner.querySelector("use").setAttribute("href", `#i-${normalized === "accepted" || normalized === "accepted_with_override" ? "check" : normalized === "interrupted" || normalized === "stopped" ? "history" : "alert"}`);
+  banner.querySelector("use").setAttribute("href", `#i-${normalized === "accepted" || normalized === "accepted_with_override" ? "check" : normalized === "interrupted" || normalized === "stopped" || normalized === "memory_safety_stopped" ? "history" : "alert"}`);
   $("productKicker").textContent = kicker;
   $("resultsTitle").textContent = title;
   $("productMessage").textContent = message;
   const badgeStatus = productStatus !== "not_published" ? productStatus : normalized;
   setBadge($("productStateBadge"), humanize(badgeStatus), productTone(badgeStatus));
+  renderPipelineFailure(status, run, product);
   renderQa(product, run, status);
   renderArtifacts(run, status, product);
-  const resumable = ["rejected", "unreferenced", "invalid", "failed", "interrupted", "stopped"].includes(normalized);
-  $("retryButton").hidden = !resumable;
-  $("retryButton").disabled = isBuildRunning();
-  $("retryButton").title = isBuildRunning() ? "Stop the active build before starting a Retry" : "Start a fresh build and preserve this run";
-  $("retryButton").dataset.runId = run.run_id || status.job_id || "";
   const productRunId = run.run_id || status.job_id || "";
+  const resumable = ["action_required", "rejected", "unreferenced", "invalid", "failed", "interrupted", "stopped", "memory_safety_stopped"].includes(normalized)
+    && retryAllowedFor(status, run, product);
+  const checkpointResume = resumable && resumeAvailableFor(status, run);
+  const failureOwnsRecoveryActions = Boolean(pipelineFailure);
+  $("retryButton").hidden = !resumable || failureOwnsRecoveryActions;
+  $("retryButton").disabled = isBuildRunning() || !productRunId;
+  $("retryButton").title = isBuildRunning() ? "Stop the active build before rebuilding" : "Start from the source photos and preserve this run";
+  $("retryButton").dataset.runId = productRunId;
+  $("retryButton").querySelector("span").textContent = checkpointResume ? "Rebuild from photos" : "Retry build";
+  $("resumeButton").hidden = !checkpointResume || failureOwnsRecoveryActions;
+  $("resumeButton").disabled = isBuildRunning() || !productRunId;
+  $("resumeButton").title = isBuildRunning() ? "Stop the active build before resuming" : "Verify and reuse the saved camera solution and dense surface, then rerun DSM, orthomosaic, and QA";
+  $("resumeButton").dataset.runId = productRunId;
+  $("resumeButton").querySelector("span").textContent = "Resume raster stages";
   renderBaselineButton(productRunId, ["accepted", "accepted_with_override"].includes(productStatus));
   $("exportPackageButton").querySelector("span").textContent = ["accepted", "accepted_with_override"].includes(productStatus) ? "Export Package" : "Export debug package";
   if (productRunId && !state.baselineByRun.has(productRunId)) refreshBaselineStatus(productRunId).catch(() => {});
@@ -1359,18 +2544,56 @@ function renderQa(product, run, status) {
   if (Number(ortho.width) > 0 && Number(ortho.height) > 0) {
     productFacts.push(metricCard("Map dimensions", `${Number(ortho.width).toLocaleString()} x ${Number(ortho.height).toLocaleString()} px`));
   }
+  const productDigest = String(ortho.content_sha256 || "");
+  if (product.run_id && /^[0-9a-f]{64}$/.test(productDigest)) {
+    productFacts.push(metricCard("Product identity", `${String(product.run_id).slice(-12)} / ${productDigest.slice(0, 12)}`, "info"));
+  }
+  const georeference = metrics.georeference && typeof metrics.georeference === "object" ? metrics.georeference : {};
+  const residuals = georeference.residuals && typeof georeference.residuals === "object" ? georeference.residuals : {};
+  const expectedHorizontal = Number(georeference.expected_horizontal_accuracy_m ?? residuals.expected_horizontal_accuracy_m);
+  const horizontalRmse = Number(residuals.horizontal_rmse_m);
+  const referenceMode = String(((run.configuration || {}).georef_mode) || "exif");
+  if (Number.isFinite(expectedHorizontal) && expectedHorizontal > 0) {
+    productFacts.push(metricCard(
+      "Expected absolute accuracy",
+      `About ${expectedHorizontal.toFixed(1)} m`,
+      referenceMode === "gcp" ? "info" : "warn"
+    ));
+  }
+  if (Number.isFinite(horizontalRmse)) {
+    productFacts.push(metricCard(
+      "Camera reference fit",
+      `${horizontalRmse.toFixed(2)} m RMSE`,
+      Number.isFinite(expectedHorizontal) && horizontalRmse <= expectedHorizontal ? "ok" : "warn"
+    ));
+  }
+  const independent = georeference.basemap_verification && typeof georeference.basemap_verification === "object" ? georeference.basemap_verification : {};
+  if (independent.status) {
+    const independentlyPassed = independent.status === "passed";
+    productFacts.push(metricCard(
+      "Independent checkpoint",
+      independentlyPassed ? "Passed" : "Not supplied",
+      independentlyPassed ? "ok" : "warn"
+    ));
+  }
+  const confidenceEvidence = metrics.relative_confidence && typeof metrics.relative_confidence === "object" ? metrics.relative_confidence : {};
+  const confidenceMedian = Number(confidenceEvidence.median);
+  const lowConfidenceFraction = Number(confidenceEvidence.low_confidence_fraction);
+  if (confidenceEvidence.status === "generated" && Number.isFinite(confidenceMedian)) {
+    productFacts.push(metricCard("Relative confidence", `${Math.round(confidenceMedian)} / 100 median`, confidenceMedian >= 70 ? "ok" : confidenceMedian >= 50 ? "warn" : "bad"));
+  }
+  if (confidenceEvidence.status === "generated" && Number.isFinite(lowConfidenceFraction)) {
+    productFacts.push(metricCard("Low-confidence area", `${(lowConfidenceFraction * 100).toFixed(1)}%`, lowConfidenceFraction <= .05 ? "ok" : lowConfidenceFraction <= .2 ? "warn" : "bad"));
+  }
   const orderedKeys = Object.keys(qaLabels).filter((key) => metrics[key] !== undefined);
-  const qaMarkup = orderedKeys.slice(0, 9).map((key) => {
-    let tone = "";
-    const value = Number(metrics[key]);
-    if (key.includes("coverage") || key.includes("fraction") || key === "registration_ratio") tone = value >= .95 ? "ok" : value >= .8 ? "warn" : "bad";
-    if (key === "local_displacement_p90_m") tone = value <= .25 ? "ok" : value <= .75 ? "warn" : "bad";
-    return metricCard(qaLabels[key], formatMetric(key, metrics[key]), tone);
+  const qaMarkup = orderedKeys.map((key) => {
+    return metricCard(qaLabels[key], formatMetric(key, metrics[key]), qaMetricTone(key, Number(metrics[key])));
   }).join("");
   $("qaMetrics").innerHTML = productFacts.join("") + (qaMarkup || metricCard("QA evidence", qa.status ? humanize(qa.status) : "No complete metric set", qa.status === "passed" ? "ok" : "warn"));
   $("qaState").textContent = qa.status ? humanize(qa.status) : "Contract incomplete";
 
-  const failures = mergeFailures(qa.failures || [], status.qa_failures || [], run.overrideable_failures || status.overrideable_failures || []);
+  const failures = mergeFailures(qa.failures || [], status.qa_failures || [], run.qa_failures || [], run.overrideable_failures || status.overrideable_failures || [])
+    .filter((failure) => !isResourceFailure(failure));
   const contractIssues = (product.contract_issues || []).map((issue) => ({ ...issue, overrideable: false }));
   const allFailures = failures.concat(contractIssues);
   const evidenceWarnings = (Array.isArray(qa.warnings) ? qa.warnings : [])
@@ -1390,7 +2613,7 @@ function renderQa(product, run, status) {
     const canOverride = Boolean(failure.overrideable) && !overridden;
     const mode = hasRetainedCandidate ? "promote" : "retry";
     const retryBlocked = mode === "retry" && isBuildRunning();
-    return `<div class="failureItem ${canOverride ? "" : "structural"}">${icon(overridden ? "check" : "alert")}<div><strong>${escapeHtml(failure.message || humanize(failure.code || "quality exception"))}</strong><span>${escapeHtml(overridden ? "Accepted by an explicit operator decision." : canOverride ? hasRetainedCandidate ? "A complete candidate exists in quarantine. Promotion publishes it only after this measured exception is acknowledged." : "No complete product exists yet. A Retry can record this QA exception before starting a new run." : "Structural product requirement. This cannot be relabeled as accepted.")}</span></div>${canOverride ? `<button class="secondaryButton qaOverrideButton" type="button" data-code="${escapeHtml(failure.code)}" data-mode="${mode}"${retryBlocked ? ' disabled title="Stop the active build before starting a Retry"' : ""}>${hasRetainedCandidate ? "Review candidate promotion" : "Retry with exception"}</button>` : ""}</div>`;
+    return `<div class="failureItem ${canOverride ? "" : "structural"}">${icon(overridden ? "check" : "alert")}<div><strong>${escapeHtml(failure.message || humanize(failure.code || "quality exception"))}</strong><span>${escapeHtml(overridden ? "Accepted by an explicit operator decision." : canOverride ? hasRetainedCandidate ? "A complete candidate exists in quarantine. Promotion publishes it only after this measured exception is acknowledged." : "No complete map candidate exists. An explicit exception applies to a new full rebuild; it does not publish this stopped run." : "Structural product requirement. This cannot be relabeled as accepted.")}</span></div>${canOverride ? `<button class="secondaryButton qaOverrideButton" type="button" data-code="${escapeHtml(failure.code)}" data-mode="${mode}"${retryBlocked ? ' disabled title="Stop the active build before starting a rebuild"' : ""}>${hasRetainedCandidate ? "Review candidate promotion" : "Rebuild with exception"}</button>` : ""}</div>`;
   }).join("");
   container.innerHTML = warningMarkup + failureMarkup;
   $$(".qaOverrideButton", container).forEach((button) => button.addEventListener("click", () => openQaOverride(button.dataset.code, allFailures.find((failure) => String(failure.code) === button.dataset.code), button.dataset.mode)));
@@ -1416,53 +2639,117 @@ function renderArtifacts(run, status, product) {
   const records = Array.from(recordsById.values());
   const productPaths = new Map();
   Object.entries(product.artifacts || {}).forEach(([kind, artifact]) => {
-    if (artifact && artifact.path) productPaths.set(String(artifact.path), kind);
+    if (artifact && artifact.path) productPaths.set(String(artifact.path), { kind, artifact });
   });
-  const priority = { ortho: 0, dsm: 1, preview: 2, contract: 3, report: 4, evidence: 5 };
+  const bundleArtifacts = product.bundle && typeof product.bundle === "object" && product.bundle.artifacts && typeof product.bundle.artifacts === "object"
+    ? product.bundle.artifacts
+    : {};
+  const previewRenderContract = product.bundle && typeof product.bundle.preview_render_contract === "object"
+    ? product.bundle.preview_render_contract
+    : {};
+  Object.entries(bundleArtifacts).forEach(([role, artifact]) => {
+    if (artifact && artifact.path) productPaths.set(String(artifact.path), { kind: role, artifact });
+  });
+  const priority = { ortho: 0, dsm: 1, confidence: 2, preview: 3, contract: 4, report: 5, evidence: 6 };
   const productStatus = effectiveProductStatus(status);
   const publishable = ["accepted", "accepted_with_override"].includes(productStatus);
   const artifacts = records.map((record) => {
     const lower = String(record.name || "").toLowerCase();
-    let kind = productPaths.get(String(record.path || "")) || "evidence";
-    if (/preview\.(png|jpg|jpeg)$/.test(lower)) kind = "preview";
+    const declared = productPaths.get(String(record.path || ""));
+    let kind = (declared && declared.kind) || "evidence";
+    if (declared) {
+      if (kind === "quality_report") kind = "report";
+      else if (!["ortho", "dsm", "confidence", "preview"].includes(kind)) kind = "evidence";
+    } else if (/preview\.(png|jpg|jpeg)$/.test(lower)) kind = "preview";
     else if (lower.includes("product_contract")) kind = "contract";
     else if (lower.endsWith(".tif") && lower.includes("ortho")) kind = "ortho";
     else if (lower.endsWith(".tif") && (lower.includes("dsm") || lower.includes("z_num"))) kind = "dsm";
+    else if (lower === "confidence.tif") kind = "confidence";
     else if ([".json", ".html", ".md", ".pdf"].some((suffix) => lower.endsWith(suffix))) kind = "report";
-    return { ...record, kind };
-  }).sort((a, b) => (priority[a.kind] ?? 9) - (priority[b.kind] ?? 9));
+    const expectedDigest = String((declared && declared.artifact && declared.artifact.content_sha256) || "");
+    const previewRenderBound = kind !== "preview" || Boolean(
+      previewRenderContract.schema === "dronesuit.preview-render-contract/v1"
+      && previewRenderContract.preview_content_sha256 === expectedDigest
+      && previewRenderContract.source_orthomosaic_sha256 === String(((product.artifacts || {}).ortho || {}).content_sha256 || "")
+      && /^[0-9a-f]{64}$/.test(String(previewRenderContract.rgba_pixel_sha256 || ""))
+    );
+    const bound = Boolean(
+      declared
+      && /^[0-9a-f]{64}$/.test(expectedDigest)
+      && expectedDigest === String(record.content_sha256 || "")
+      && String(record.run_id || run.run_id || "") === String(product.run_id || run.run_id || "")
+      && previewRenderBound
+    );
+    return { ...record, kind, bound, expectedDigest };
+  }).filter((artifact) => !publishable || artifact.bound || artifact.kind === "contract")
+    .sort((a, b) => (priority[a.kind] ?? 9) - (priority[b.kind] ?? 9));
   $("artifactTitle").textContent = publishable ? "Delivery files" : "Debug evidence";
   $("artifactSummary").textContent = `${artifacts.length} registered file${artifacts.length === 1 ? "" : "s"}`;
   $("artifactList").innerHTML = artifacts.slice(0, 18).map((artifact) => {
-    const deliveryLabel = { ortho: "Orthomosaic", dsm: "DSM", preview: "Map preview", contract: "Product contract", report: "QA report", evidence: artifact.name }[artifact.kind];
-    const debugLabel = { ortho: "Unpublished orthomosaic candidate", dsm: "Unpublished DSM candidate", preview: "Candidate preview evidence", contract: "Candidate contract", report: "QA evidence", evidence: artifact.name }[artifact.kind];
+    const deliveryLabel = { ortho: "Orthomosaic", dsm: "DSM", confidence: "Confidence map", preview: "Map preview", contract: "Product contract", report: "QA report", evidence: artifact.name }[artifact.kind];
+    const debugLabel = { ortho: "Unpublished orthomosaic candidate", dsm: "Unpublished DSM candidate", confidence: "Candidate confidence evidence", preview: "Candidate preview evidence", contract: "Candidate contract", report: "QA evidence", evidence: artifact.name }[artifact.kind];
     const label = publishable ? deliveryLabel : debugLabel;
-    return `<a class="artifactLink${publishable ? "" : " debugArtifact"}" href="/api/map/artifact?id=${encodeURIComponent(artifact.artifact_id)}" ${artifact.kind === "preview" ? 'target="_blank" rel="noopener"' : `download="${escapeHtml(artifact.name || "dronesuit-artifact")}"`}>${icon(artifact.kind === "preview" ? "image" : artifact.kind === "ortho" || artifact.kind === "dsm" ? "map" : "package")}<span><strong>${escapeHtml(label || artifact.name || "Run evidence")}</strong><span>${escapeHtml(artifact.name || "Registered artifact")} - ${escapeHtml(formatBytes(artifact.size_bytes))}</span></span>${icon("download")}</a>`;
+    const artifactDetail = artifact.kind === "confidence"
+      ? `Relative reconstruction evidence, not absolute accuracy - ${formatBytes(artifact.size_bytes)}`
+      : `${artifact.name || "Registered artifact"} - ${formatBytes(artifact.size_bytes)}`;
+    return `<a class="artifactLink${publishable ? "" : " debugArtifact"}" href="/api/map/artifact?id=${encodeURIComponent(artifact.artifact_id)}" ${artifact.kind === "preview" ? 'target="_blank" rel="noopener"' : `download="${escapeHtml(artifact.name || "dronesuit-artifact")}"`}>${icon(artifact.kind === "preview" ? "image" : ["ortho", "dsm", "confidence"].includes(artifact.kind) ? "map" : "package")}<span><strong>${escapeHtml(label || artifact.name || "Run evidence")}</strong><span>${escapeHtml(artifactDetail)}</span></span>${icon("download")}</a>`;
   }).join("") || `<div class="inlineNotice">Registered artifact links appear after the run manifest is persisted.</div>`;
-  const preview = artifacts.find((artifact) => artifact.kind === "preview");
-  $("mapPreview").innerHTML = preview && publishable
-    ? `<img src="/api/map/artifact?id=${encodeURIComponent(preview.artifact_id)}" alt="Orthomosaic preview for this run" />`
-    : `<div class="previewPlaceholder">${icon("map")}<strong>${publishable ? "Map preview" : "No published map"}</strong><span>${publishable ? "A delivery preview was not registered." : "Candidate rasters remain labeled as debug evidence until accepted."}</span></div>`;
+  const preview = artifacts.find((artifact) => artifact.kind === "preview" && artifact.bound);
+  const previewContainer = $("mapPreview");
+  const previewDigest = String((preview || {}).content_sha256 || "");
+  if (preview && publishable && !state.previewIntegrityFailures.has(previewDigest)) {
+    const sourceUrl = `/api/map/artifact?id=${encodeURIComponent(preview.artifact_id)}`;
+    previewContainer.innerHTML = `<div class="previewPlaceholder">${icon("history")}<strong>Verifying map preview</strong><span>Checking this image against the accepted run.</span></div><img hidden data-run-id="${escapeHtml(product.run_id || run.run_id || "")}" data-content-sha256="${escapeHtml(previewDigest)}" alt="Orthomosaic preview from validated run ${escapeHtml(product.run_id || run.run_id || "")}" />`;
+    showVerifiedPreview(
+      previewContainer,
+      previewContainer.querySelector("img"),
+      sourceUrl,
+      previewDigest,
+      previewRenderContract
+    );
+  } else {
+    const integrityFailed = publishable && state.previewIntegrityFailures.has(previewDigest) && previewDigest;
+    previewContainer.innerHTML = `<div class="previewPlaceholder">${icon(integrityFailed ? "alert" : "map")}<strong>${integrityFailed ? "Preview integrity failed" : publishable ? "Preview identity unavailable" : "No published map"}</strong><span>${integrityFailed ? "The accepted GeoTIFF remains available; the inconsistent preview was withheld." : publishable ? "The orthomosaic remains downloadable, but no preview with the same validated run and hash was published." : "Candidate rasters remain labeled as debug evidence until accepted."}</span></div>`;
+  }
 }
 
 async function refreshMapStatus() {
   if (state.busy.has("status")) return;
   state.busy.add("status");
+  const requestStartedAt = Date.now();
+  let statusReceived = false;
   try {
-    const status = await api("/api/map/status");
+    const status = await api("/api/map/status", undefined, { timeoutMs: 8000 });
+    statusReceived = true;
+    recordMapTransport(true);
     const previousTerminal = state.map && !state.map.running && effectiveProductStatus(state.map);
-    state.liveMap = status;
-    if (!state.selectedRunId || state.selectedRunId === status.job_id) state.map = status;
+    const previousStatus = String((state.map || {}).status || "").toLowerCase();
+    if (!adoptMapSnapshot(status)) return;
     state.pollSequence += 1;
-    if (status.running || state.pollSequence % 3 === 0 || status.product_status !== "not_published") await refreshDurableState();
     renderMapStatus(status);
+    if (status.running || state.pollSequence % 3 === 0 || status.product_status !== "not_published") {
+      await refreshDurableState(8000).catch(() => {});
+    }
     const nowTerminal = !status.running && effectiveProductStatus(status);
+    if (previousStatus !== "memory_safety_stopped" && String(status.status || "").toLowerCase() === "memory_safety_stopped") {
+      toast("Build stopped safely", (status.memory_safety || {}).message || status.message, "warning", 0);
+    }
+    if (previousStatus !== "action_required" && String(status.status || "").toLowerCase() === "action_required") {
+      const failure = status.failure || {};
+      toast("Build needs an adjustment", failure.summary || failure.message || status.message, "warning", 0);
+    }
     if (previousTerminal !== nowTerminal && ["accepted", "accepted_with_override", "rejected", "unreferenced", "invalid"].includes(nowTerminal)) {
       toast(nowTerminal === "accepted" ? "Map accepted" : "Map build finished", productStateMessage(nowTerminal), nowTerminal === "accepted" ? "success" : "warning", 8000);
     }
     setConnection("online", "Local session");
   } catch (error) {
-    setConnection("offline", "Connection lost");
+    // A fresh SSE snapshot still proves the service is reachable even when one
+    // fallback poll fails. Never replace that newer evidence with a stale error.
+    if (!statusReceived && state.lastMapResponseAt <= requestStartedAt) {
+      recordMapTransport(false);
+      setConnection("offline", "Connection lost");
+      renderEngineActivity(state.liveMap || state.map || {});
+    }
   } finally {
     state.busy.delete("status");
     scheduleMapPoll(isBuildRunning() ? 1400 : 12000);
@@ -1484,12 +2771,18 @@ function scheduleMapPoll(delay) {
   state.pollTimer = window.setTimeout(refreshMapStatus, delay);
 }
 
-async function refreshDurableState() {
-  const [projectResponse, runsResponse] = await Promise.all([api("/api/projects/current"), api("/api/runs/history")]);
+async function refreshDurableState(timeoutMs = 0) {
+  const options = timeoutMs ? { timeoutMs } : {};
+  const [projectResponse, runsResponse] = await Promise.all([
+    api("/api/projects/current", undefined, options),
+    api("/api/runs/history", undefined, options)
+  ]);
   hydrateProject(projectResponse.project);
   state.runs = runsResponse.runs || [];
   renderProject();
+  renderDataset();
   renderRunHistory();
+  renderBuildAvailability();
 }
 
 function startEventStream() {
@@ -1500,17 +2793,20 @@ function startEventStream() {
   source.addEventListener("snapshot", (event) => {
     try {
       const snapshot = JSON.parse(event.data);
-      if (snapshot.project) hydrateProject(snapshot.project);
+      if (snapshot.project) {
+        hydrateProject(snapshot.project);
+        renderDataset();
+      }
       if (snapshot.map) {
-        state.liveMap = snapshot.map;
-        if (!state.selectedRunId || state.selectedRunId === snapshot.map.job_id) state.map = snapshot.map;
-        renderMapStatus(snapshot.map);
+        recordMapTransport(true);
+        if (adoptMapSnapshot(snapshot.map)) renderMapStatus(snapshot.map);
       }
       if (snapshot.dependencies) {
         hydrateDependencies(snapshot.dependencies);
         renderDependencies();
       }
       renderProject();
+      renderBuildAvailability();
     } catch (_) {
       // The periodic status request remains the fallback for malformed events.
     }
@@ -1580,9 +2876,12 @@ async function lockBaseline() {
 function openQaOverride(code, failure, mode = "publish") {
   $("qaOverrideForm").dataset.mode = mode;
   $("qaOverrideCode").value = code || "";
-  $("qaOverrideMessage").textContent = failure && failure.message ? failure.message : humanize(code);
-  $("qaOverrideTitle").textContent = mode === "retry" ? "Retry with QA exception" : "Promote retained candidate";
-  $("qaOverrideSubmit").textContent = mode === "retry" ? "Record exception and retry" : "Promote with exception";
+  const failureMessage = failure && failure.message ? failure.message : humanize(code);
+  $("qaOverrideMessage").textContent = mode === "retry"
+    ? `${failureMessage} This does not publish the stopped run. It starts the longest recovery path: alignment, georeferencing, dense reconstruction, DSM, orthomosaic, and QA all run again from the source photos.`
+    : failureMessage;
+  $("qaOverrideTitle").textContent = mode === "retry" ? "Rebuild with QA exception" : "Promote retained candidate";
+  $("qaOverrideSubmit").textContent = mode === "retry" ? "Record exception and rebuild" : "Promote with exception";
   $("qaOverrideReason").value = "";
   $("qaOverrideAck").value = "";
   $("qaOverrideDialog").showModal();
@@ -2116,21 +3415,27 @@ async function rollbackDji() {
 function renderRunHistory() {
   const runs = state.runs || [];
   const interrupted = runs.filter((run) => run.status === "interrupted");
+  const resumableInterrupted = interrupted.filter((run) => resumeAvailableFor(run, run));
   const recovery = $("recoveryNotice");
   recovery.hidden = interrupted.length === 0;
   if (interrupted.length) {
     recovery.className = "inlineNotice warning";
-    recovery.textContent = `${interrupted.length} interrupted run${interrupted.length === 1 ? " has" : "s have"} preserved evidence. Retry starts a fresh run.`;
+    recovery.textContent = resumableInterrupted.length
+      ? `${resumableInterrupted.length} interrupted run${resumableInterrupted.length === 1 ? " has a verified surface" : "s have verified surfaces"} ready to resume. Full rebuild remains available.`
+      : `${interrupted.length} interrupted run${interrupted.length === 1 ? " has" : "s have"} preserved evidence. Rebuild starts from the source photos.`;
   }
   $("runHistory").innerHTML = runs.map((run) => {
     const status = run.product_status && run.product_status !== "not_published" ? run.product_status : run.status || "unknown";
     const tone = productTone(status);
-    const resumable = ["interrupted", "stopped", "failed", "rejected", "unreferenced", "invalid"].includes(status);
+    const resumable = ["action_required", "interrupted", "stopped", "failed", "rejected", "unreferenced", "invalid", "memory_safety_stopped"].includes(status)
+      && retryAllowedFor(run, run, run.product || {});
+    const checkpointResume = resumable && resumeAvailableFor(run, run);
     const canExport = ["accepted", "accepted_with_override"].includes(status);
-    return `<article class="runRecord ${escapeHtml(tone)}"><div class="runStateIcon">${icon(canExport ? "check" : status === "interrupted" ? "history" : "alert")}</div><div class="runPrimary"><strong>${escapeHtml(shortPath(run.photos_dir) || run.run_id)}</strong><span>${escapeHtml(run.message || humanize(status))}</span></div><div class="runDatum"><span>State</span><strong>${escapeHtml(humanize(status))}</strong></div><div class="runDatum"><span>Engine</span><strong>${escapeHtml(humanize(run.engine))}</strong></div><div class="runDatum"><span>Started</span><strong>${escapeHtml(formatDate(run.started_at))}</strong></div><div class="runActions"><button class="iconButton viewRunButton" type="button" data-run-id="${escapeHtml(run.run_id)}" title="Open run" aria-label="Open run">${icon("external")}</button>${resumable ? `<button class="secondaryButton retryRunButton" type="button" data-run-id="${escapeHtml(run.run_id)}"${isBuildRunning() ? ' disabled title="Stop the active build before starting a Retry"' : ""}>Retry</button>` : ""}</div></article>`;
+    return `<article class="runRecord ${escapeHtml(tone)}"><div class="runStateIcon">${icon(canExport ? "check" : ["interrupted", "stopped", "memory_safety_stopped"].includes(status) ? "history" : "alert")}</div><div class="runPrimary"><strong>${escapeHtml(shortPath(run.photos_dir) || run.run_id)}</strong><span>${escapeHtml(userFacingRunMessage(run.message) || humanize(status))}</span></div><div class="runDatum"><span>State</span><strong>${escapeHtml(humanize(status))}</strong></div><div class="runDatum"><span>Engine</span><strong>${escapeHtml(humanize(run.engine))}</strong></div><div class="runDatum"><span>Started</span><strong>${escapeHtml(formatDate(run.started_at))}</strong></div><div class="runActions"><button class="iconButton viewRunButton" type="button" data-run-id="${escapeHtml(run.run_id)}" title="Open run" aria-label="Open run">${icon("external")}</button>${resumable ? `<button class="secondaryButton retryRunButton" type="button" data-run-id="${escapeHtml(run.run_id)}"${isBuildRunning() ? ' disabled title="Stop the active build before rebuilding"' : ' title="Rerun every reconstruction and validation stage from the source photos"'}>${checkpointResume ? "Rebuild" : "Retry"}</button>` : ""}${checkpointResume ? `<button class="primaryButton resumeRunButton" type="button" data-run-id="${escapeHtml(run.run_id)}"${isBuildRunning() ? ' disabled title="Stop the active build before resuming"' : ' title="Reuse the verified camera solution and dense surface; rerun DSM, orthomosaic, and QA"'}>Resume raster stages</button>` : ""}</div></article>`;
   }).join("") || `<div class="emptyState">${icon("history")}<strong>No builds yet</strong><span>Your first inspected photo set will appear here when its build starts.</span></div>`;
   $$(".viewRunButton", $("runHistory")).forEach((button) => button.addEventListener("click", () => openHistoricalRun(button.dataset.runId)));
   $$(".retryRunButton", $("runHistory")).forEach((button) => button.addEventListener("click", () => retryRun(button.dataset.runId)));
+  $$(".resumeRunButton", $("runHistory")).forEach((button) => button.addEventListener("click", () => retryRun(button.dataset.runId, "resume_post_dense")));
 }
 
 function openHistoricalRun(runId) {
@@ -2142,12 +3447,18 @@ function openHistoricalRun(runId) {
     job_id: runId,
     running: false,
     status: run.status,
+    stage: run.stage,
     product_status: run.product_status,
     product: run.product,
     message: run.message,
+    finished_at: run.finished_at,
+    events: run.events || [],
+    failure: run.failure || null,
+    memory_safety: run.memory_safety || null,
     progress: run.progress || { percent: ["accepted", "accepted_with_override", "rejected", "unreferenced", "invalid"].includes(run.product_status) ? 100 : 0 },
     qa_failures: run.qa_failures || [],
-    overrideable_failures: run.overrideable_failures || []
+    overrideable_failures: run.overrideable_failures || [],
+    restart_support: run.restart_support || null
   };
   switchView("map");
   renderMapStatus(state.map);
@@ -2171,16 +3482,17 @@ function shortPath(path) {
   return parts.slice(-2).join("/") || String(path);
 }
 
-function openExpertControls() {
+function openExpertControls(prefill = {}) {
   const suggestion = state.suggestion || {};
+  const visibleOverrides = { ...state.overrides, ...(prefill && typeof prefill === "object" ? prefill : {}) };
   $$('[data-enable-override]').forEach((toggle) => {
     const key = toggle.dataset.enableOverride;
     const control = document.querySelector(`[data-override-control="${key}"]`);
-    const enabled = Object.prototype.hasOwnProperty.call(state.overrides, key);
+    const enabled = Object.prototype.hasOwnProperty.call(visibleOverrides, key);
     toggle.checked = enabled;
     control.disabled = !enabled;
     toggle.closest(".overrideField").classList.toggle("enabled", enabled);
-    const value = enabled ? state.overrides[key] : suggestion[key];
+    const value = enabled ? visibleOverrides[key] : suggestion[key];
     if (value !== undefined && value !== null) control.value = String(value);
     else if (key === "max_threads") control.value = "";
     else if (key === "output_root") control.value = "";
@@ -2191,7 +3503,13 @@ function openExpertControls() {
       toggle.closest(".overrideField").appendChild(hint);
     }
     const suggestedValue = suggestion[key];
-    hint.textContent = suggestedValue === undefined || suggestedValue === null || suggestedValue === "" ? "Automatic: hardware default" : `Automatic: ${humanize(String(suggestedValue))}`;
+    hint.textContent = key === "dsm_fill_distance_m" && (suggestedValue === undefined || suggestedValue === null || suggestedValue === "")
+      ? "Automatic: 4 m; one 6 m coverage recovery when needed"
+      : key === "photo_selection_policy"
+        ? `Automatic: ${Array.isArray(suggestion.excluded_images) && suggestion.excluded_images.length ? `exclude ${suggestion.excluded_images.length} verified redundant or harmful frame${suggestion.excluded_images.length === 1 ? "" : "s"}` : "keep every readable photo"}`
+      : suggestedValue === undefined || suggestedValue === null || suggestedValue === ""
+        ? "Automatic: hardware default"
+        : `Automatic: ${humanize(String(suggestedValue))}`;
   });
   $("expertRiskCheck").checked = false;
   $("expertReason").value = "";
@@ -2211,20 +3529,22 @@ function updateExpertRisk() {
     if (key === "require_utm" && control.value === "false") risky = true;
     if (key === "generate_3d_surface" && control.value === "false") risky = true;
     if (key === "georef_mode" && control.value === "none" && suggestion.georef_mode !== "none") risky = true;
+    if (key === "photo_selection_policy" && control.value === "keep_all" && Array.isArray(suggestion.excluded_images) && suggestion.excluded_images.length > 0) risky = true;
     if (key === "min_registration_ratio" && Number(control.value) < Number(suggestion.min_registration_ratio || .8)) risky = true;
+    if (key === "dsm_fill_distance_m") risky = true;
   });
-  $("expertRisk").hidden = enabledCount === 0;
+  $("expertRisk").hidden = !risky;
   $("expertDialog").dataset.risky = risky ? "true" : "false";
   $("expertDialog").dataset.overrideCount = String(enabledCount);
   $("expertIntro").textContent = enabledCount ? `${enabledCount} automatic value${enabledCount === 1 ? " is" : "s are"} being replaced.` : "Automatic settings are active. Enable only values you want to replace.";
   $("applyExpertButton").textContent = enabledCount ? `Apply ${enabledCount} override${enabledCount === 1 ? "" : "s"}` : "Use automatic plan";
-  $("expertAckTitle").textContent = risky ? "I understand these values can produce an unpublishable or lower-confidence candidate." : "I am choosing these values instead of the automatic plan.";
-  $("expertAckDetail").textContent = risky ? "The original recommendation, changed values, and reason remain in the run record." : "The automatic suggestion and this reason remain in the run record.";
+  $("expertAckTitle").textContent = "I understand these values can produce an unpublishable or lower-confidence candidate.";
+  $("expertAckDetail").textContent = "The original recommendation, changed values, and reason remain in the run record.";
 }
 
 function readOverrideValue(key, control) {
   if (["max_threads"].includes(key)) return Number(control.value);
-  if (["min_registration_ratio"].includes(key)) return Number(control.value);
+  if (["min_registration_ratio", "ortho_resolution_m", "dsm_fill_distance_m"].includes(key)) return Number(control.value);
   if (["require_utm", "generate_3d_surface"].includes(key)) return control.value === "true";
   return control.value;
 }
@@ -2256,22 +3576,25 @@ async function applyExpertControls(event) {
     return;
   }
   const risky = $("expertDialog").dataset.risky === "true";
-  const hasOverrides = Object.keys(overrides).length > 0;
   const reason = $("expertReason").value.trim();
-  if (hasOverrides && (!$("expertRiskCheck").checked || reason.length < 8)) {
-    toast("Explicit acknowledgement required", `Confirm ${risky ? "the consequence" : "the choice"} and record the operational reason.`, "warning");
+  if (risky && (!$("expertRiskCheck").checked || reason.length < 8)) {
+    toast("Explicit acknowledgement required", "Confirm the consequence and record the operational reason.", "warning");
     return;
   }
   const preservedAcknowledgements = state.acknowledgements.filter((item) => item && !["expert_recommendation_override", "expert_risk_override"].includes(item.code));
-  const acknowledgements = hasOverrides ? [...preservedAcknowledgements, {
-    code: risky ? "expert_risk_override" : "expert_recommendation_override",
+  const acknowledgements = risky ? [...preservedAcknowledgements, {
+    code: "expert_risk_override",
     confirmed: true,
-    decision: risky ? "accepted-risk" : "override",
+    decision: "accepted-risk",
     reason,
     fields: Object.keys(overrides),
     recorded_at: new Date().toISOString()
   }] : preservedAcknowledgements;
+  const applyButton = $("applyExpertButton");
   try {
+    $("expertForm").setAttribute("aria-busy", "true");
+    applyButton.disabled = true;
+    applyButton.textContent = "Applying";
     const response = await api("/api/projects/current", {
       action: "configure",
       suggested: state.suggestion || {},
@@ -2291,6 +3614,10 @@ async function applyExpertControls(event) {
     toast(Object.keys(overrides).length ? "Expert overrides applied" : "Automatic settings restored", Object.keys(overrides).length ? "Only explicitly enabled controls will be sent to the build." : "Hardware-aware recommendations are active.", "success");
   } catch (error) {
     toast("Could not save overrides", error.message, "error", 0);
+  } finally {
+    $("expertForm").setAttribute("aria-busy", "false");
+    applyButton.disabled = false;
+    if ($("expertDialog").open) updateExpertRisk();
   }
 }
 
@@ -2423,6 +3750,19 @@ function selectPickerFolder() {
   }
 }
 
+function openAboutDialog() {
+  const status = state.projectStatus || {};
+  $("aboutVersion").textContent = status.version ? `dronesuit ${status.version}` : "dronesuit";
+  $("aboutLicense").textContent = String(status.license || "AGPL-3.0-or-later");
+  const sourceUrl = String(status.source_url || "");
+  if (sourceUrl.startsWith("https://")) {
+    $("aboutSourceLink").href = sourceUrl;
+    $("aboutSourceLink").firstChild.textContent = sourceUrl.replace(/^https:\/\//, "");
+  }
+  $("aboutDialog").returnValue = "cancel";
+  $("aboutDialog").showModal();
+}
+
 async function openProjectDialog() {
   if (isBuildRunning()) {
     toast("Stop the current build first", "Project switching is available as soon as the active engine stops.", "warning", 7000);
@@ -2524,7 +3864,7 @@ async function refreshEverything(options = {}) {
     ]);
     hydrateProject(project.project);
     state.runs = runs.runs || [];
-    state.map = state.liveMap = sanitizeMapForProject(map, state.runs);
+    adoptMapSnapshot(sanitizeMapForProject(map, state.runs));
     hydrateDependencies(dependencies);
     state.mission = mission;
     state.recentProjects = projects.projects || [];
@@ -2539,6 +3879,7 @@ async function refreshEverything(options = {}) {
 
 function bindEvents() {
   $$('[data-view-target]').forEach((button) => button.addEventListener("click", () => switchView(button.dataset.viewTarget)));
+  $$(".closeDialog").forEach((button) => button.addEventListener("click", () => button.closest("dialog").close("cancel")));
   $("refreshButton").addEventListener("click", refreshEverything);
   $("refreshRunsButton").addEventListener("click", refreshRuns);
   $("refreshMissionButton").addEventListener("click", refreshMission);
@@ -2568,7 +3909,31 @@ function bindEvents() {
   $("storageOverrideButton").addEventListener("click", acknowledgeLowDiskAndBuild);
   $("stopBuildButton").addEventListener("click", stopBuild);
   $("retryButton").addEventListener("click", () => retryRun($("retryButton").dataset.runId));
-  $("expertButton").addEventListener("click", openExpertControls);
+  $("failureRetryButton").addEventListener("click", () => retryRun($("failureRetryButton").dataset.runId));
+  $("resumeButton").addEventListener("click", () => retryRun($("resumeButton").dataset.runId, "resume_post_dense"));
+  $("failureGenericResumeButton").addEventListener("click", () => retryRun($("failureGenericResumeButton").dataset.runId, "resume_post_dense"));
+  $("failureResumeButton").addEventListener("click", () => {
+    const button = $("failureResumeButton");
+    if (button.dataset.recoveryAction === "retry_with_dsm_fill_distance") {
+      retryWithDsmFillDistance(button.dataset.runId, {
+        code: button.dataset.recoveryAction,
+        resume_mode: "resume_post_dense",
+        dsm_fill_distance_m: Number(button.dataset.dsmFillDistance)
+      });
+      return;
+    }
+    retryRun(button.dataset.runId, "resume_post_dense");
+  });
+  $("failureExpertButton").addEventListener("click", () => {
+    const status = state.map || {};
+    const run = durableActiveRun() || {};
+    const failure = pipelineFailureFor(status, run, status.product || run.product || {}) || {};
+    const evidence = failure.evidence && typeof failure.evidence === "object" ? failure.evidence : {};
+    const action = (Array.isArray(failure.actions) ? failure.actions : []).find((item) => item && item.code === "change_resolution");
+    const recommended = Number(evidence.recommended_resolution_m ?? failure.recommended_resolution_m ?? (action && action.resolution_m));
+    openExpertControls(Number.isFinite(recommended) && recommended > 0 ? { ortho_resolution_m: recommended } : {});
+  });
+  $("expertButton").addEventListener("click", () => openExpertControls());
   $("expertForm").addEventListener("submit", applyExpertControls);
   $("resetExpertButton").addEventListener("click", resetExpertControls);
   $$('[data-enable-override]').forEach((toggle) => toggle.addEventListener("change", () => {
@@ -2583,6 +3948,7 @@ function bindEvents() {
   $("exportPackageButton").addEventListener("click", openExportDialog);
   $("exportForm").addEventListener("submit", exportPackage);
   $("newProjectButton").addEventListener("click", openProjectDialog);
+  $("aboutButton").addEventListener("click", openAboutDialog);
   $("projectIdentity").addEventListener("click", openProjectDialog);
   $("projectForm").addEventListener("submit", createProject);
   $("openPlannerButton").addEventListener("click", openPlanner);
@@ -2630,5 +3996,7 @@ function bindEvents() {
   }));
   $$("dialog").forEach((dialog) => dialog.addEventListener("cancel", () => { dialog.returnValue = "cancel"; }));
 }
+
+export { verifyDecodedPreview };
 
 bootstrap();

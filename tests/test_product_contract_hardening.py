@@ -1,6 +1,8 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 from __future__ import annotations
 
 import json
+import hashlib
 import sys
 import threading
 import time
@@ -10,9 +12,11 @@ import pytest
 from PIL import Image, TiffImagePlugin
 
 from dronesuit import product_contract
+from dronesuit.incident_audit import AUDIT_SCHEMA, supersede_fragmented_contract
 from dronesuit.product_contract import (
     QA_REQUIRED_METRICS,
     build_product_contract,
+    commit_product_directory,
     create_staging_area,
     fingerprint_dataset,
     override_qa_failures,
@@ -20,6 +24,7 @@ from dronesuit.product_contract import (
     stage_artifacts,
     validate_product_contract,
     validate_raster,
+    verify_product_artifacts,
 )
 
 
@@ -44,6 +49,54 @@ def _metrics() -> dict:
         "overlap_color_diff_mean": 12.0,
         "color_mean_rgb": [80.0, 90.0, 70.0],
         "color_std_rgb": [30.0, 31.0, 29.0],
+    }
+
+
+def _attach_companion_bundle(contract: dict, root: Path, *, metric_version: str) -> None:
+    preview_path = root / "Preview.png"
+    preview_image = Image.new("RGBA", (7, 5), (20, 40, 60, 255))
+    preview_image.save(preview_path)
+    payloads = {
+        "confidence": ("Confidence.tif", b"confidence"),
+        "quality_report": ("QualityReport.json", b"{}\n"),
+    }
+    companions = {}
+    for role, (name, payload) in payloads.items():
+        path = root / name
+        path.write_bytes(payload)
+        companions[role] = {
+            "path": str(path),
+            "relative_path": name,
+            "content_sha256": hashlib.sha256(payload).hexdigest(),
+            "byte_size": len(payload),
+            "source_orthomosaic_sha256": contract["artifacts"]["ortho"]["content_sha256"],
+        }
+    preview_payload = preview_path.read_bytes()
+    companions["preview"] = {
+        "path": str(preview_path),
+        "relative_path": preview_path.name,
+        "content_sha256": hashlib.sha256(preview_payload).hexdigest(),
+        "byte_size": len(preview_payload),
+        "source_orthomosaic_sha256": contract["artifacts"]["ortho"]["content_sha256"],
+    }
+    contract["bundle"] = {
+        "schema": "dronesuit.product-bundle/v1",
+        "run_id": contract["run_id"],
+        "source_orthomosaic_sha256": contract["artifacts"]["ortho"]["content_sha256"],
+        "metric_definition_version": metric_version,
+        "preview_render_contract": {
+            "schema": "dronesuit.preview-render-contract/v1",
+            "source_orthomosaic_sha256": contract["artifacts"]["ortho"]["content_sha256"],
+            "preview_content_sha256": companions["preview"]["content_sha256"],
+            "dimensions_px": [preview_image.width, preview_image.height],
+            "mode": "RGBA",
+            "alpha": "straight_unpremultiplied_0_or_255",
+            "pixel_encoding": "row-major-rgba8",
+            "rgba_pixel_sha256": hashlib.sha256(preview_image.tobytes()).hexdigest(),
+            "sampling": "nearest_pixel_at_fixed_stride",
+            "downsample_factor": 1,
+        },
+        "artifacts": companions,
     }
 
 
@@ -167,3 +220,126 @@ def test_product_inspector_capture_is_guarded_and_cancellable(monkeypatch: pytes
 
     assert launched and getattr(launched[0], "_dronesuit_guarded", False) is (sys.platform != "win32")
     assert time.monotonic() - started < 5
+
+
+def test_companion_bundle_is_bound_to_run_and_orthomosaic_bytes(tmp_path: Path) -> None:
+    photos = tmp_path / "photos"
+    photos.mkdir()
+    (photos / "capture.jpg").write_bytes(b"photo")
+    ortho, dsm = tmp_path / "ortho.tif", tmp_path / "dsm.tif"
+    _geotiff(ortho, rgba=True)
+    _geotiff(dsm, rgba=False)
+    contract = build_product_contract(
+        engine="colmap",
+        dataset=photos,
+        ortho=ortho,
+        dsm=dsm,
+        qa_metrics=_metrics(),
+        qa_hotspots=[],
+        raster_backend="pillow",
+        run_id="run-content-bound",
+    )
+    _attach_companion_bundle(contract, tmp_path, metric_version="test-v1")
+
+    assert validate_product_contract(contract) == []
+    assert verify_product_artifacts(contract) == []
+
+    render_record = contract["bundle"].pop("preview_render_contract")
+    assert any(item["code"] == "contract.bundle.preview_render" for item in validate_product_contract(contract))
+    contract["bundle"]["preview_render_contract"] = render_record
+
+    (tmp_path / "Preview.png").write_bytes(b"stale preview")
+    issues = verify_product_artifacts(contract)
+    assert any(item["code"] == "contract.bundle.identity" for item in issues)
+
+    contract["bundle"]["run_id"] = "other-run"
+    assert any(item["code"] == "contract.bundle.run" for item in validate_product_contract(contract))
+
+
+def test_colmap_publication_cannot_commit_without_complete_companion_bundle(tmp_path: Path) -> None:
+    photos = tmp_path / "photos"
+    photos.mkdir()
+    (photos / "capture.jpg").write_bytes(b"photo")
+    ortho, dsm = tmp_path / "ortho.tif", tmp_path / "dsm.tif"
+    _geotiff(ortho, rgba=True)
+    _geotiff(dsm, rgba=False)
+    contract = build_product_contract(
+        engine="colmap",
+        dataset=photos,
+        ortho=ortho,
+        dsm=dsm,
+        qa_metrics=_metrics(),
+        raster_backend="pillow",
+        run_id="run-missing-companions",
+    )
+    assert contract["state"] == "accepted"
+    prepared = tmp_path / "prepared"
+    prepared.mkdir()
+
+    with pytest.raises(ValueError, match="content-bound confidence, report, and preview bundle"):
+        commit_product_directory(prepared, tmp_path / "products", contract, tmp_path / "QA" / "product.json")
+
+    assert prepared.is_dir()
+    assert not (tmp_path / "products").exists()
+
+
+def test_fragmentation_audit_atomically_supersedes_false_acceptance(tmp_path: Path) -> None:
+    run = tmp_path / "run-accepted"
+    products = run / "products"
+    qa = run / "QA"
+    products.mkdir(parents=True)
+    qa.mkdir()
+    ortho, dsm = products / "Orthomosaic.tif", products / "DSM.tif"
+    _geotiff(ortho, rgba=True)
+    _geotiff(dsm, rgba=False)
+    photos = tmp_path / "photos"
+    photos.mkdir()
+    (photos / "capture.jpg").write_bytes(b"photo")
+    contract = build_product_contract(
+        engine="colmap",
+        dataset=photos,
+        ortho=ortho,
+        dsm=dsm,
+        qa_metrics=_metrics(),
+        qa_hotspots=[],
+        raster_backend="pillow",
+        run_id=run.name,
+    )
+    assert contract["state"] == "accepted"
+    _attach_companion_bundle(contract, products, metric_version="test-v2")
+    assert validate_product_contract(contract) == []
+    (qa / "product_contract.json").write_text(json.dumps(contract), encoding="utf-8")
+    audit = {
+        "schema": AUDIT_SCHEMA,
+        "metric_definition_version": "test-v2",
+        "raster_integrity": {
+            "status": "fragmented",
+            "internal_nodata_fraction": 0.09,
+            "low_density_fraction": 0.11,
+            "largest_internal_hole_area_m2": 7800.0,
+            "largest_internal_hole_fraction": 0.013,
+        },
+        "artifacts": {
+            "products/Orthomosaic.tif": {
+                "sha256": contract["artifacts"]["ortho"]["content_sha256"],
+            },
+        },
+    }
+    audit_path = tmp_path / "audit.json"
+    audit_path.write_text(json.dumps(audit), encoding="utf-8")
+    archive = tmp_path / "original-contract.json"
+
+    supersede_fragmented_contract(run, audit_path, archive)
+
+    replaced = json.loads((qa / "product_contract.json").read_text(encoding="utf-8"))
+    assert replaced["state"] == "rejected"
+    assert replaced["publishable"] is False
+    assert replaced["qa"]["status"] == "failed"
+    assert replaced["qa"]["failures"][-1]["code"] == "fragmented_product"
+    assert replaced["qa"]["failures"][-1]["overrideable"] is True
+    assert not products.exists()
+    assert Path(replaced["artifacts"]["ortho"]["path"]).is_file()
+    assert Path(replaced["artifacts"]["dsm"]["path"]).is_file()
+    assert all(Path(item["path"]).is_file() for item in replaced["bundle"]["artifacts"].values())
+    assert verify_product_artifacts(replaced) == []
+    assert archive.stat().st_mode & 0o222 == 0

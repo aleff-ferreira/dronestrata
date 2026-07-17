@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """Assign a real-world projected CRS (UTM/WGS84) to a produced orthophoto/DSM.
 
 Reconstructions are computed in a LOCAL metric frame (COLMAP's ENU, MicMac's RTL)

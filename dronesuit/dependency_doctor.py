@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """Detect missing or broken dependencies and repair them upon operator approval.
 
 The status check is cheap and side-effect free. Every remediation is a fixed,
@@ -982,8 +983,45 @@ def detect_odm() -> dict[str, Any] | None:
 
 COLMAP_ENV = TOOLS_ROOT / "env_colmap"
 COLMAP_VERSION = "4.1.0"
-COLMAP_SPECS = [f"colmap={COLMAP_VERSION}=cuda*", "libfaiss", "openimageio", "mkl", "gdal", "pdal"]
+COLMAP_CUDA_VERSION = "12.9"
+COLMAP_CUFFT_VERSION = "11.4.1.4"
+COLMAP_CUDNN_VERSION = "9.10.2.21"
+COLMAP_SPECS = [
+    f"colmap={COLMAP_VERSION}=cuda*",
+    f"cuda-version={COLMAP_CUDA_VERSION}",
+    f"libcufft={COLMAP_CUFFT_VERSION}",
+    f"cudnn={COLMAP_CUDNN_VERSION}",
+    "libfaiss",
+    "openimageio",
+    "mkl",
+    "gdal",
+    "pdal",
+]
 COLMAP_INSTALL_TIMEOUT_S = 3600
+COLMAP_MODEL_RELEASE = "3.13.0"
+COLMAP_MODEL_ROOT = TOOLS_ROOT / "models" / f"colmap-{COLMAP_MODEL_RELEASE}"
+COLMAP_LEARNED_MODELS: tuple[dict[str, Any], ...] = (
+    {
+        "name": "ALIKED N16ROT feature model",
+        "filename": "aliked-n16rot.onnx",
+        "url": f"https://github.com/colmap/colmap/releases/download/{COLMAP_MODEL_RELEASE}/aliked-n16rot.onnx",
+        "sha256": "39c423d0a6f03d39ec89d3d1d61853765c2fb6a8b8381376c703e5758778a547",
+        "max_bytes": 8 * 1024**2,
+    },
+    {
+        "name": "ALIKED brute-force matcher model",
+        "filename": "bruteforce-matcher.onnx",
+        "url": f"https://github.com/colmap/colmap/releases/download/{COLMAP_MODEL_RELEASE}/bruteforce-matcher.onnx",
+        "sha256": "3c1282f96d83f5ffc861a873298d08bbe5219f59af59223f5ceab5c41a182a47",
+        "max_bytes": 1024**2,
+    },
+)
+_COLMAP_LEARNED_RUNTIME_PACKAGES = {
+    "cuda-version": COLMAP_CUDA_VERSION,
+    "libcufft": COLMAP_CUFFT_VERSION,
+    "cudnn": COLMAP_CUDNN_VERSION,
+}
+_COLMAP_LEARNED_RUNTIME_SONAMES = ("libcufft.so.11", "libcudnn.so.9")
 
 
 def _gpu_present() -> bool:
@@ -1003,6 +1041,148 @@ def _colmap_managed_platform_supported() -> bool:
     return platform.system().lower() == "linux" and platform.machine().lower() in {"x86_64", "amd64"}
 
 
+def _colmap_install_offer(*, repair: bool) -> dict[str, Any]:
+    verb = "Repair" if repair else "Install"
+    subcommand = "install" if repair else "create"
+    return {
+        "kind": "conda",
+        "action": (
+            f"{verb} the pinned COLMAP {COLMAP_VERSION} CUDA {COLMAP_CUDA_VERSION} environment and its "
+            f"checksum-verified ALIKED recovery models locally. No apt or root is used."
+        ),
+        "command": f"micromamba {subcommand} -y -p {COLMAP_ENV} -c conda-forge {' '.join(COLMAP_SPECS)}",
+        "requires_approval": True,
+        "models": [
+            {
+                "filename": str(item["filename"]),
+                "url": str(item["url"]),
+                "sha256": str(item["sha256"]),
+            }
+            for item in COLMAP_LEARNED_MODELS
+        ],
+        "storage": _install_storage("colmap"),
+    }
+
+
+def _colmap_conda_package_versions() -> dict[str, str]:
+    versions: dict[str, str] = {}
+    metadata_root = COLMAP_ENV / "conda-meta"
+    if not metadata_root.is_dir():
+        return versions
+    for path in metadata_root.glob("*.json"):
+        try:
+            metadata = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        name = metadata.get("name")
+        version = metadata.get("version")
+        if isinstance(name, str) and isinstance(version, str):
+            versions[name] = version
+    return versions
+
+
+def _colmap_learned_recovery_check() -> dict[str, Any]:
+    """Check ALIKED recovery prerequisites without downloading or modifying files."""
+
+    problems: list[str] = []
+    model_results: list[dict[str, Any]] = []
+    for artifact in COLMAP_LEARNED_MODELS:
+        path = COLMAP_MODEL_ROOT / str(artifact["filename"])
+        result: dict[str, Any] = {
+            "name": artifact["name"],
+            "path": str(path),
+            "expected_sha256": artifact["sha256"],
+        }
+        if not path.is_file():
+            result["status"] = "missing"
+            problems.append(f"{artifact['filename']} is missing")
+        else:
+            try:
+                actual = sha256_file(path)
+            except OSError as exc:
+                result.update(status="unreadable", error=str(exc))
+                problems.append(f"{artifact['filename']} cannot be read")
+            else:
+                result["actual_sha256"] = actual
+                if actual != artifact["sha256"]:
+                    result["status"] = "checksum_mismatch"
+                    problems.append(f"{artifact['filename']} failed SHA-256 verification")
+                else:
+                    result["status"] = "ok"
+        model_results.append(result)
+
+    package_versions = _colmap_conda_package_versions()
+    package_results: dict[str, dict[str, Any]] = {}
+    for name, expected in _COLMAP_LEARNED_RUNTIME_PACKAGES.items():
+        actual = package_versions.get(name)
+        ok = actual == expected
+        package_results[name] = {"expected": expected, "actual": actual, "ok": ok}
+        if not ok:
+            problems.append(f"{name} must be {expected} (found {actual or 'missing'})")
+
+    provider = COLMAP_ENV / "lib" / "libonnxruntime_providers_cuda.so"
+    runtime: dict[str, Any] = {
+        "provider": str(provider),
+        "required_sonames": list(_COLMAP_LEARNED_RUNTIME_SONAMES),
+        "packages": package_results,
+    }
+    if not provider.is_file():
+        runtime["status"] = "missing"
+        problems.append("the ONNX Runtime CUDA provider is missing")
+    else:
+        try:
+            completed = _run_probe(
+                ["ldd", str(provider)],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+                env={**os.environ, "LD_LIBRARY_PATH": str(COLMAP_ENV / "lib")},
+            )
+        except DependencyInstallCancelled:
+            raise
+        except Exception as exc:
+            runtime.update(status="probe_failed", error=str(exc))
+            problems.append(f"the ONNX Runtime CUDA provider could not be checked: {exc}")
+        else:
+            output = ((completed.stdout or "") + "\n" + (completed.stderr or "")).strip()
+            unresolved = [line.strip() for line in output.splitlines() if "not found" in line]
+            missing_sonames = [name for name in _COLMAP_LEARNED_RUNTIME_SONAMES if name not in output]
+            runtime.update(
+                status="ok" if completed.returncode == 0 and not unresolved and not missing_sonames else "broken",
+                unresolved=unresolved,
+                missing_sonames=missing_sonames,
+            )
+            if completed.returncode != 0:
+                problems.append(f"the ONNX Runtime CUDA provider dependency probe exited {completed.returncode}")
+            if unresolved:
+                problems.append("the ONNX Runtime CUDA provider has unresolved libraries: " + ", ".join(unresolved))
+            if missing_sonames:
+                problems.append("the ONNX Runtime CUDA provider is not linked to: " + ", ".join(missing_sonames))
+
+    ok = not problems
+    return {
+        "ok": ok,
+        "detail": (
+            "Pinned ALIKED feature and brute-force matcher models passed SHA-256 verification; CUDA provider linkage is complete."
+            if ok
+            else "ALIKED recovery is not ready: " + "; ".join(problems) + "."
+        ),
+        "model_root": str(COLMAP_MODEL_ROOT),
+        "models": model_results,
+        "runtime": runtime,
+    }
+
+
+def colmap_learned_recovery_readiness() -> dict[str, Any]:
+    """Return build-safe recovery readiness plus the approved repair offer."""
+
+    result = _colmap_learned_recovery_check()
+    if result.get("ok"):
+        return {**result, "install": None}
+    return {**result, "install": _colmap_install_offer(repair=True)}
+
+
 def _colmap_check() -> dict[str, Any]:
     purpose = (
         "GPU-accelerated map-build engine. Uses CUDA (feature extraction, matching, dense stereo) to reconstruct "
@@ -1016,8 +1196,7 @@ def _colmap_check() -> dict[str, Any]:
             "version": None, "purpose": purpose,
             "install": {"kind": "manual", "action": "Add an NVIDIA GPU (with driver) to enable the COLMAP GPU engine.", "command": None, "requires_approval": False},
         }
-    external_colmap = shutil.which("colmap")
-    candidate = colmap_bin if colmap_bin.exists() else Path(external_colmap) if external_colmap else None
+    candidate = colmap_bin if colmap_bin.exists() else None
     if candidate is not None and candidate.exists():
         if _INSTALL_CONTEXT is not None:
             probe = _run_hardware_probe_supervised("probe_colmap_cuda", str(candidate))
@@ -1025,14 +1204,32 @@ def _colmap_check() -> dict[str, Any]:
             from .hardware import probe_colmap_cuda
 
             probe = probe_colmap_cuda(str(candidate))
-        if probe.get("usable"):
+        learned_probe = _colmap_learned_recovery_check() if probe.get("usable") else None
+        if probe.get("usable") and learned_probe and learned_probe.get("ok"):
             return {
                 "status": "ok",
-                "detail": f"COLMAP CUDA engine verified at {candidate}; a live GPU SIFT probe completed.",
+                "detail": (
+                    f"COLMAP CUDA engine verified at {candidate}; a live GPU SIFT probe completed and the "
+                    "ALIKED models and CUDA provider linkage passed their offline readiness checks."
+                ),
                 "version": probe.get("version"),
                 "purpose": purpose,
                 "capability_probe": probe,
+                "learned_recovery_probe": learned_probe,
                 "install": None,
+            }
+        if probe.get("usable"):
+            return {
+                "status": "fixable",
+                "detail": (
+                    f"COLMAP's live CUDA SIFT probe passed at {candidate}, but safe forest recovery is unavailable. "
+                    f"{learned_probe.get('detail') if learned_probe else 'The ALIKED readiness probe did not run.'}"
+                ),
+                "version": probe.get("version"),
+                "purpose": purpose,
+                "capability_probe": probe,
+                "learned_recovery_probe": learned_probe,
+                "install": _colmap_install_offer(repair=True),
             }
         return {
             "status": "fixable",
@@ -1040,13 +1237,7 @@ def _colmap_check() -> dict[str, Any]:
             "version": probe.get("version"),
             "purpose": purpose,
             "capability_probe": probe,
-            "install": {
-                "kind": "conda",
-                "action": f"Repair the pinned COLMAP {COLMAP_VERSION} CUDA environment locally. No apt or root is used.",
-                "command": f"micromamba install -y -p {COLMAP_ENV} -c conda-forge {' '.join(COLMAP_SPECS)}",
-                "requires_approval": True,
-                "storage": _install_storage("colmap"),
-            },
+            "install": _colmap_install_offer(repair=True),
         }
     if not _colmap_managed_platform_supported():
         return {
@@ -1061,14 +1252,48 @@ def _colmap_check() -> dict[str, Any]:
         "detail": "NVIDIA GPU detected but the COLMAP GPU engine is not installed; map builds fall back to MicMac (CPU).",
         "version": None,
         "purpose": purpose,
-        "install": {
-            "kind": "conda",
-            "action": f"Install pinned COLMAP {COLMAP_VERSION} with CUDA into {COLMAP_ENV} from conda-forge. No apt or root is used.",
-            "command": f"micromamba create -y -p {COLMAP_ENV} -c conda-forge {' '.join(COLMAP_SPECS)}",
-            "requires_approval": True,
-            "storage": _install_storage("colmap"),
-        },
+        "install": _colmap_install_offer(repair=False),
     }
+
+
+def _install_colmap_learned_models(log: OperationLog) -> list[dict[str, Any]]:
+    if _INSTALL_CONTEXT is None:
+        raise RuntimeError("COLMAP recovery models may only be downloaded by an approved managed dependency install.")
+    COLMAP_MODEL_ROOT.mkdir(parents=True, exist_ok=True)
+    installed: list[dict[str, Any]] = []
+    for index, artifact in enumerate(COLMAP_LEARNED_MODELS):
+        _raise_if_install_cancelled()
+        destination = COLMAP_MODEL_ROOT / str(artifact["filename"])
+        if destination.is_file() and sha256_file(destination) == artifact["sha256"]:
+            reused = True
+        else:
+            reused = False
+            progress = 66 + round(8 * index / max(1, len(COLMAP_LEARNED_MODELS)))
+            _emit_install_progress(
+                "downloading-models",
+                progress,
+                f"Downloading and verifying {artifact['name']} from the pinned COLMAP release.",
+            )
+            _download_verified(
+                str(artifact["url"]),
+                destination,
+                str(artifact["sha256"]),
+                max_bytes=int(artifact["max_bytes"]),
+            )
+        installed.append(
+            {
+                "name": artifact["name"],
+                "path": str(destination),
+                "sha256": artifact["sha256"],
+                "reused": reused,
+            }
+        )
+        log.external_write(
+            destination,
+            f"Stored checksum-verified {artifact['name']} for offline COLMAP recovery builds.",
+            f"Delete {destination} to remove this model.",
+        )
+    return installed
 
 
 def _install_colmap_engine(log: OperationLog) -> dict[str, Any]:
@@ -1110,6 +1335,7 @@ def _install_colmap_engine(log: OperationLog) -> dict[str, Any]:
                     want.symlink_to(src.name)
                 except OSError:
                     pass
+    models = _install_colmap_learned_models(log)
     try:
         from .hardware import reset_hardware_cache
 
@@ -1118,14 +1344,18 @@ def _install_colmap_engine(log: OperationLog) -> dict[str, Any]:
         reset_hardware_cache()
         probe = _run_hardware_probe_supervised("probe_colmap_cuda", str(COLMAP_ENV / "bin" / "colmap"))
         _raise_if_install_cancelled()
-        ok = bool(probe.get("usable"))
+        learned_probe = _colmap_learned_recovery_check() if probe.get("usable") else None
+        probe["learned_recovery"] = learned_probe
+        ok = bool(probe.get("usable") and learned_probe and learned_probe.get("ok"))
     except DependencyInstallCancelled:
         raise
     except Exception as exc:
         probe = {"usable": False, "detail": str(exc)}
         ok = False
     if not ok:
-        output_tail += "\nPost-install CUDA verification failed: " + str(probe.get("detail"))
+        output_tail += "\nPost-install CUDA verification failed: " + str(
+            (probe.get("learned_recovery") or {}).get("detail") or probe.get("detail")
+        )
     if ok:
         _record_installation(
             "colmap",
@@ -1133,13 +1363,20 @@ def _install_colmap_engine(log: OperationLog) -> dict[str, Any]:
                 "version": COLMAP_VERSION,
                 "source": "conda-forge",
                 "specs": COLMAP_SPECS,
-                "paths": [str(COLMAP_ENV)],
+                "paths": [str(COLMAP_ENV), str(COLMAP_MODEL_ROOT)],
                 "capability_probe": probe,
+                "models": models,
             },
         )
     log.record("dependency-install", "COLMAP GPU engine install " + ("verified" if ok else "failed verification"),
                env=str(COLMAP_ENV), rollback=f"Delete {COLMAP_ENV} to remove the GPU engine.")
-    return {"ok": ok, "command": " ".join(command), "output": output_tail, "capability_probe": probe}
+    return {
+        "ok": ok,
+        "command": " ".join(command),
+        "output": output_tail,
+        "capability_probe": probe,
+        "models": models,
+    }
 
 
 def _odm_check() -> dict[str, Any]:
@@ -1384,6 +1621,39 @@ _REQUIRED_FOR: dict[str, list[str]] = {
     "powershell": ["dji-fly-mtp"],
 }
 
+# Extra engines contributed by dronesuit.plugins, mapped to the dependency
+# checks that gate them. Empty in a plain installation.
+_PLUGIN_ENGINE_DEPENDENCIES: dict[str, list[str]] = {}
+
+
+def register_plugin_dependency(
+    name: str,
+    label: str,
+    check: Any,
+    *,
+    required: bool = False,
+    required_for: list[str] | None = None,
+) -> None:
+    key = str(name).strip().lower()
+    if not key:
+        raise ValueError("Dependency name must not be empty.")
+    if key in _REGISTRY:
+        raise ValueError(f"Dependency name {key!r} is already registered.")
+    if not callable(check):
+        raise ValueError(f"Dependency {key!r} must provide a callable check.")
+    _REGISTRY[key] = (str(label), bool(required), check)
+    if required_for:
+        _REQUIRED_FOR[key] = [str(item) for item in required_for]
+
+
+def register_plugin_engine_dependencies(engine: str, dependencies: list[str]) -> None:
+    key = str(engine).strip().lower()
+    if not key:
+        raise ValueError("Engine name must not be empty.")
+    if key in {"micmac", "colmap", "odm"}:
+        raise ValueError(f"Engine name {key!r} is reserved for a built-in engine.")
+    _PLUGIN_ENGINE_DEPENDENCIES[key] = [str(item).strip().lower() for item in dependencies]
+
 
 def _engine_readiness(checks: list[dict[str, Any]]) -> dict[str, Any]:
     by_name = {item["name"]: item for item in checks}
@@ -1425,6 +1695,9 @@ def _engine_readiness(checks: list[dict[str, Any]]) -> dict[str, Any]:
         "colmap": engine("colmap", ["colmap", "gdal", "pdal"]),
         "odm": engine("odm", ["odm"]),
     }
+    for plugin_name, plugin_dependencies in _PLUGIN_ENGINE_DEPENDENCIES.items():
+        if plugin_name not in engines:
+            engines[plugin_name] = engine(plugin_name, list(plugin_dependencies))
     if _INSTALL_CONTEXT is not None:
         hardware_recommended = "colmap" if engines["colmap"]["usable"] else "micmac"
     else:

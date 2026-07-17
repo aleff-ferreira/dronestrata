@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 from __future__ import annotations
 
 import hashlib
@@ -155,13 +156,29 @@ class ProjectStore:
     def _recover_interrupted_runs(self) -> None:
         changed = False
         for run in self._state.get("runs", []):
+            if str(run.get("engine") or "").lower() == "colmap" and run.get("run_dir"):
+                try:
+                    from .colmap_engine import restart_support as colmap_restart_support
+
+                    recovered_support = colmap_restart_support(str(run["run_dir"]))
+                except Exception:
+                    recovered_support = None
+                if recovered_support and run.get("restart_support") != recovered_support:
+                    run["restart_support"] = recovered_support
+                    changed = True
             # Construction happens once at server startup; any persisted running
             # flag is therefore orphaned even if the OS happened to reuse a PID.
             if run.get("running"):
                 run["running"] = False
                 run["status"] = "interrupted"
                 run["product_status"] = run.get("product_status") or "not_published"
-                run["message"] = "The server stopped while this run was active. Retry starts a fresh run and preserves this evidence."
+                support = run.get("restart_support") if isinstance(run.get("restart_support"), dict) else {}
+                if support.get("supported") and support.get("mode") == "resume_post_dense":
+                    run["message"] = (
+                        "The server stopped after the dense surface was saved. Resume verifies that surface, then continues in a new run."
+                    )
+                else:
+                    run["message"] = "The server stopped before a reusable surface was saved. Rebuild starts from photos and preserves this evidence."
                 run["finished_at"] = _utc_now()
                 changed = True
         if changed:
@@ -297,8 +314,26 @@ class ProjectStore:
             "fingerprint_kind": "sha256-content-manifest" if strong else "sha256-fast-manifest",
             "image_count": len(images),
             "total_size_bytes": total,
-            "manifest": entries if len(entries) <= 200 else None,
+            # Resume and historical-run identity checks need the complete list.
+            # Even several thousand name/size records are small compared with
+            # one source image, while dropping it makes large surveys
+            # impossible to verify without rereading every photo.
+            "manifest": entries,
         }
+
+    @staticmethod
+    def _manifest_name_sizes(value: Any) -> tuple[tuple[str, int], ...] | None:
+        if not isinstance(value, list):
+            return None
+        normalized: list[tuple[str, int]] = []
+        for item in value:
+            if not isinstance(item, Mapping) or item.get("name") is None or item.get("size") is None:
+                return None
+            try:
+                normalized.append((str(item["name"]), int(item["size"])))
+            except (TypeError, ValueError):
+                return None
+        return tuple(sorted(normalized))
 
     def set_dataset(
         self,
@@ -309,12 +344,51 @@ class ProjectStore:
         strong: bool = False,
     ) -> dict[str, Any]:
         evidence = self.fingerprint_dataset(folder, strong=strong)
+        return self.set_dataset_evidence(
+            evidence,
+            inspection=inspection,
+            suggestion=suggestion,
+        )
+
+    def set_dataset_evidence(
+        self,
+        evidence: Mapping[str, Any],
+        *,
+        inspection: Mapping[str, Any] | None = None,
+        suggestion: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Atomically commit identity evidence computed before any state mutation."""
+
+        evidence = deepcopy(dict(evidence))
+        fingerprint = evidence.get("fingerprint")
+        if not isinstance(fingerprint, str) or not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
+            raise ValueError("Dataset evidence has no valid fingerprint")
+        if evidence.get("fingerprint_kind") not in {"sha256-content-manifest", "sha256-fast-manifest"}:
+            raise ValueError("Dataset evidence uses an unsupported fingerprint kind")
         evidence["inspected_at"] = _utc_now()
         if inspection is not None:
             evidence["inspection"] = dict(inspection)
         with self._lock:
             previous = self._state.get("dataset") or {}
-            changed = previous.get("fingerprint") != evidence["fingerprint"] or previous.get("path") != evidence["path"]
+            same_path = previous.get("path") == evidence["path"]
+            same_fingerprint = previous.get("fingerprint") == evidence["fingerprint"]
+            preserve_strong_identity = (
+                same_path
+                and previous.get("fingerprint_kind") == "sha256-content-manifest"
+                and evidence.get("fingerprint_kind") == "sha256-fast-manifest"
+                and self._manifest_name_sizes(previous.get("manifest")) is not None
+                and self._manifest_name_sizes(previous.get("manifest"))
+                == self._manifest_name_sizes(evidence.get("manifest"))
+            )
+            changed = not (same_path and same_fingerprint) and not preserve_strong_identity
+            if preserve_strong_identity:
+                # A UI refresh is intentionally metadata-only. Keep the
+                # byte-level identity that an earlier build established so an
+                # unchanged reinspection cannot detach its run history.
+                evidence["latest_fast_fingerprint"] = evidence["fingerprint"]
+                evidence["latest_fast_inspected_at"] = evidence["inspected_at"]
+                for key in ("fingerprint", "digest", "fingerprint_kind", "manifest"):
+                    evidence[key] = deepcopy(previous.get(key))
             self._state["dataset"] = evidence
             self._state["suggestion"] = dict(suggestion) if suggestion is not None else None
             if changed:
@@ -322,6 +396,37 @@ class ProjectStore:
                 self._state["configuration"] = {"overrides": {}, "acknowledgements": []}
             self._save()
             return deepcopy(evidence)
+
+    def compare_dataset_metadata(self, folder: str | Path, *, expected_fingerprint: str | None) -> dict[str, Any]:
+        """Compare names and sizes without hashing or changing the current project."""
+
+        with self._lock:
+            stored = deepcopy(self._state.get("dataset"))
+        if not isinstance(stored, Mapping) or stored.get("fingerprint") != expected_fingerprint:
+            return {"available": False, "matches": None}
+        expected_manifest = stored.get("manifest")
+        if not isinstance(expected_manifest, list):
+            return {"available": False, "matches": None}
+        current = self.fingerprint_dataset(folder, strong=False)
+        current_manifest = current.get("manifest")
+        if not isinstance(current_manifest, list):
+            return {"available": False, "matches": None}
+        expected = sorted(
+            (str(item.get("name")), int(item.get("size")))
+            for item in expected_manifest
+            if isinstance(item, Mapping) and item.get("name") is not None and item.get("size") is not None
+        )
+        actual = sorted(
+            (str(item.get("name")), int(item.get("size")))
+            for item in current_manifest
+            if isinstance(item, Mapping) and item.get("name") is not None and item.get("size") is not None
+        )
+        return {
+            "available": True,
+            "matches": actual == expected,
+            "expected_file_count": len(expected),
+            "actual_file_count": len(actual),
+        }
 
     def set_mission_reference(self, mission: Mapping[str, Any]) -> dict[str, Any]:
         with self._lock:
@@ -393,9 +498,21 @@ class ProjectStore:
             run = next((item for item in self._state.get("runs", []) if item.get("run_id") == run_id), None)
             if run is None:
                 return None
+            incoming_revision = updates.get("revision")
+            current_revision = run.get("revision")
+            if incoming_revision is not None and current_revision is not None:
+                try:
+                    # A revision is an immutable manager snapshot identity. An
+                    # equal revision can arrive late from another HTTP worker
+                    # after an operator has changed the durable terminal state;
+                    # accepting it would replay stale product/progress fields.
+                    if int(incoming_revision) <= int(current_revision):
+                        return deepcopy(run)
+                except (TypeError, ValueError):
+                    pass
             changed = False
             for key, value in updates.items():
-                if value is not None or key in {"qa", "finished_at", "run_dir"}:
+                if value is not None or key in {"qa", "failure", "finished_at", "run_dir"}:
                     copied = deepcopy(value)
                     if run.get(key) != copied:
                         run[key] = copied
@@ -443,27 +560,62 @@ class ProjectStore:
             self._save()
         return item
 
-    def register_artifacts(self, run_id: str, run_root: str | Path, paths: Iterable[str | Path]) -> list[dict[str, Any]]:
+    def register_artifacts(
+        self,
+        run_id: str,
+        run_root: str | Path,
+        paths: Iterable[str | Path],
+        *,
+        replace: bool = False,
+    ) -> list[dict[str, Any]]:
         root = Path(run_root).expanduser().resolve(strict=False)
         registered: list[dict[str, Any]] = []
         with self._lock:
             changed = False
+            artifact_store = self._state.setdefault("artifacts", {})
             for raw in paths:
                 path = Path(raw).expanduser().resolve(strict=False)
                 if not path.is_file() or not (path == root or root in path.parents):
                     continue
-                artifact_id = hashlib.sha256(f"{self._state['project_id']}\0{run_id}\0{path}".encode()).hexdigest()[:24]
-                current = self._state.setdefault("artifacts", {}).get(artifact_id)
+                relative_parts = path.relative_to(root).parts
+                if "orthorectify_attempts" in relative_parts:
+                    # Retry evidence remains on disk and in logs, but it must not
+                    # become a UI capability beside the canonical final bundle.
+                    continue
+                stat = path.stat()
+                current = next(
+                    (
+                        item
+                        for item in artifact_store.values()
+                        if isinstance(item, dict)
+                        and item.get("run_id") == run_id
+                        and item.get("path") == str(path)
+                    ),
+                    None,
+                )
+                # Registration is a trust transition. Re-read the bytes even
+                # when size and timestamps match; those metadata can be restored
+                # after tampering and must never preserve a stale capability.
+                content_sha256 = _sha256_file(path)
+                stat = path.stat()
+                artifact_id = hashlib.sha256(
+                    f"{self._state['project_id']}\0{run_id}\0{path}\0{content_sha256}".encode()
+                ).hexdigest()[:24]
                 record = {
                     "artifact_id": artifact_id,
                     "run_id": run_id,
                     "path": str(path),
                     "name": path.name,
-                    "size_bytes": path.stat().st_size,
+                    "size_bytes": stat.st_size,
+                    "mtime_ns": stat.st_mtime_ns,
+                    "content_sha256": content_sha256,
                     "registered_at": (current or {}).get("registered_at") or _utc_now(),
                 }
+                if isinstance(current, dict) and current.get("artifact_id") != artifact_id:
+                    artifact_store.pop(str(current.get("artifact_id") or ""), None)
+                    changed = True
                 if current != record:
-                    self._state["artifacts"][artifact_id] = record
+                    artifact_store[artifact_id] = record
                     changed = True
                 registered.append(record)
             run = next((entry for entry in self._state.get("runs", []) if entry.get("run_id") == run_id), None)
@@ -472,15 +624,33 @@ class ProjectStore:
                     run["run_dir"] = str(root)
                     changed = True
                 existing: dict[str, dict[str, Any]] = {}
-                for item in run.get("artifacts", []):
+                prior_artifacts = list(run.get("artifacts", []))
+                for item in prior_artifacts:
                     artifact_id = str(item.get("artifact_id") or "")
+                    if replace:
+                        if artifact_id:
+                            self._state.get("artifacts", {}).pop(artifact_id, None)
+                            changed = True
+                        continue
                     path = Path(str(item.get("path") or "")).expanduser().resolve(strict=False)
-                    if artifact_id and path.is_file() and root in path.parents:
+                    try:
+                        relative_parts = path.relative_to(root).parts
+                    except ValueError:
+                        relative_parts = ()
+                    if (
+                        artifact_id
+                        and path.is_file()
+                        and root in path.parents
+                        and "orthorectify_attempts" not in relative_parts
+                    ):
                         existing[artifact_id] = item
                     elif artifact_id:
                         self._state.get("artifacts", {}).pop(artifact_id, None)
                         changed = True
                 for record in registered:
+                    if self._state.setdefault("artifacts", {}).get(record["artifact_id"]) != record:
+                        self._state["artifacts"][record["artifact_id"]] = record
+                        changed = True
                     if existing.get(record["artifact_id"]) != record:
                         existing[record["artifact_id"]] = record
                         changed = True

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """True orthorectification: project source images onto a DSM and blend a mosaic.
 
 This replaces the old point-splatting product stage (which rasterized the dense
@@ -9,43 +10,64 @@ into each camera that sees it, and take the image colour — so every valid sour
 pixel contributes and the mosaic is continuous wherever any image has coverage.
 
 Pipeline (runs under the COLMAP conda env's python: numpy + GDAL):
-  1. Load the raw DSM raster (from the cleaned dense cloud) and fill ALL holes by
-     iterative neighbourhood-mean dilation -> a continuous surface (interpolated
-     Z is fine for orthorectification; it only steers the projection).
+  1. Load the raw DSM raster (from the cleaned dense cloud) and fill only small,
+     bounded holes inside registered-camera support. Unsupported regions remain
+     NoData and are never extrapolated into terrain.
   2. Parse the geo-aligned UNDISTORTED COLMAP model (PINHOLE, TXT export).
   3. Output canvas = DSM extent at the requested resolution (the DSM is built
      from all images' points, i.e. the union of warped image bounds).
   4. Per image: intersect its ground footprint with the canvas, project the
-     cells' (X, Y, Z_dsm) into the camera, bilinear-sample RGB, and accumulate
-     with a radial feather weight (centre-of-image favoured). Weighted-average
-     blending is order-independent -> no z-order seams; feathering removes hard
-     seamlines; per-image exposure gains are normalised against the global
-     median so radiometry stays consistent.
+     cells' (X, Y, Z_dsm) into the camera, and bilinear-sample RGB. Winner-take-
+     all keeps one sharp source per pixel; multiview consensus moves seamlines
+     away from disagreement without averaging parallax into the product.
   5. Export RGBA GeoTIFF: alpha=255 ONLY where at least one image truly covers
      the cell; nothing valid is masked away and white is never used as fill.
-  6. Emit debug artifacts (footprints GeoJSON, overlap-count raster, coverage
-     preview, per-image stats) and enforce validation gates (coverage within
-     the footprint union, fragmentation, dimensions) — the run FAILS loudly on
-     a patchy/implausible product instead of shipping it.
+  6. Emit debug artifacts (footprints, overlap count, relative confidence,
+     coverage preview, and per-image stats) and enforce validation gates. The
+     run fails closed on a patchy or implausible product instead of shipping it.
 
 Usage (invoked by colmap_engine via `micromamba run -p env_colmap python ...`):
   python orthorectify.py --model-dir dense/sparse_txt --images-dir dense/images \
       --dsm dsm_raw.tif --out-ortho Orthomosaic.tif --out-dsm dsm.tif \
-      --resolution 0.19 --debug-dir ortho_debug
+      --resolution 0.19 --georef-manifest QA/georeference.json \
+      --debug-dir ortho_debug
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
+import mmap
 import os
 import shutil
 import sys
+import traceback
 import uuid
+import warnings
 from pathlib import Path
 
 import numpy as np
+
+# COLMAP invokes this file directly inside its managed environment. Preserve
+# package imports without depending on the caller's current working directory.
+if __package__ in {None, ""}:
+    repository_root = str(Path(__file__).resolve().parent.parent)
+    if repository_root not in sys.path:
+        sys.path.insert(0, repository_root)
+
+from dronesuit.displacement_integrity import fixed_domain_displacement_metrics
+from dronesuit.raster_integrity import (
+    METRIC_DEFINITION_VERSION,
+    fragmentation_analysis_masks,
+    fragmentation_metrics,
+)
+
+
+_ACTIVE_CANDIDATE_DIR: Path | None = None
+_ACTIVE_OUTPUT_PARENT: Path | None = None
+_ACTIVE_ARRAY_STORE: "_ArrayStore | None" = None
 
 # ---------------------------------------------------------------------------
 # Pure-math helpers (importable without GDAL, unit-testable anywhere)
@@ -149,7 +171,7 @@ def footprint_on_plane(img: dict, cam: dict, z_plane: float, max_reach_m: float 
 
 
 def fill_holes(z: np.ndarray, nodata_mask: np.ndarray, max_iter: int = 8) -> np.ndarray:
-    """Interpolate only within ``max_iter`` cells of measured DSM support.
+    """Interpolate only within an Euclidean ``max_iter``-cell support radius.
 
     Remaining cells stay NaN and become declared DSM nodata.  Filling every hole
     with a global median made unsupported terrain look measured and allowed weak
@@ -158,24 +180,185 @@ def fill_holes(z: np.ndarray, nodata_mask: np.ndarray, max_iter: int = 8) -> np.
     z = z.astype(np.float32).copy()
     valid = ~nodata_mask
     z[~valid] = np.nan
-    for _ in range(max_iter):
+    distance = np.where(valid, 0.0, np.inf).astype(np.float32)
+    neighbor_offsets = (
+        (-1, -1, math.sqrt(2.0)), (-1, 0, 1.0), (-1, 1, math.sqrt(2.0)),
+        (0, -1, 1.0), (0, 1, 1.0),
+        (1, -1, math.sqrt(2.0)), (1, 0, 1.0), (1, 1, math.sqrt(2.0)),
+    )
+    for _ in range(max(0, int(math.ceil(max_iter)))):
         nan_mask = np.isnan(z)
         if not nan_mask.any():
             break
         zp = np.pad(z, 1, mode="edge")
-        stack = np.stack([
-            zp[0:-2, 0:-2], zp[0:-2, 1:-1], zp[0:-2, 2:],
-            zp[1:-1, 0:-2], zp[1:-1, 2:],
-            zp[2:, 0:-2], zp[2:, 1:-1], zp[2:, 2:],
-        ])
-        counts = np.isfinite(stack).sum(axis=0)
-        sums = np.nansum(stack, axis=0)
+        dp = np.pad(distance, 1, mode="constant", constant_values=np.inf)
+        counts = np.zeros(z.shape, dtype=np.uint8)
+        sums = np.zeros(z.shape, dtype=np.float32)
+        nearest_distance = np.full(z.shape, np.inf, dtype=np.float32)
+        for dy, dx, step_distance in neighbor_offsets:
+            z_neighbor = zp[1 + dy:1 + dy + z.shape[0], 1 + dx:1 + dx + z.shape[1]]
+            finite = np.isfinite(z_neighbor)
+            counts += finite
+            sums += np.where(finite, z_neighbor, 0.0)
+            d_neighbor = dp[1 + dy:1 + dy + z.shape[0], 1 + dx:1 + dx + z.shape[1]]
+            nearest_distance = np.minimum(nearest_distance, d_neighbor + step_distance)
         neigh = np.where(counts > 0, sums / np.maximum(counts, 1), np.nan)
-        newly = nan_mask & ~np.isnan(neigh)
+        newly = nan_mask & np.isfinite(neigh) & (nearest_distance <= float(max_iter) + 1e-6)
         z[newly] = neigh[newly]
+        distance[newly] = nearest_distance[newly]
         if not newly.any():
             break
     return z
+
+
+def adaptive_fill_holes(
+    z: np.ndarray,
+    nodata_mask: np.ndarray,
+    *,
+    cell_size_m: float,
+    requested_distance_m: float,
+) -> tuple[np.ndarray, float]:
+    """Keep automatic fill at 4 m; wider radii require an explicit decision."""
+    cell_size_m = max(float(cell_size_m), 1e-6)
+    if requested_distance_m > 0:
+        distance = float(requested_distance_m)
+        return fill_holes(z, nodata_mask, max_iter=int(math.ceil(distance / cell_size_m))), distance
+
+    distance = 4.0
+    return (
+        fill_holes(z, nodata_mask, max_iter=int(math.ceil(distance / cell_size_m))),
+        distance,
+    )
+
+
+def _raw_dsm_nodata_mask(
+    values: np.ndarray,
+    *,
+    nodata_value: float | None,
+    validity_mask: np.ndarray | None = None,
+) -> np.ndarray:
+    """Combine non-finite, scalar NoData, and GDAL validity-mask semantics."""
+    nodata_mask = ~np.isfinite(values)
+    if nodata_value is not None:
+        nodata_mask |= values == np.asarray(nodata_value, dtype=values.dtype)
+    if validity_mask is not None:
+        if validity_mask.shape != values.shape:
+            raise ValueError("DSM validity mask dimensions do not match the raster band")
+        nodata_mask |= np.asarray(validity_mask) == 0
+    return nodata_mask
+
+
+def _evaluate_bounded_fill_for_coverage(
+    z_raw: np.ndarray,
+    nodata_mask: np.ndarray,
+    initial_z_dsm: np.ndarray,
+    footprint_union_mask: np.ndarray,
+    *,
+    cell_size_m: float,
+    initial_fill_distance_m: float,
+    automatic_fill: bool,
+    required_coverage_fraction: float,
+) -> tuple[np.ndarray, float, dict[str, object]]:
+    """Evaluate a bounded 6 m recovery without overriding the selected fill."""
+    if z_raw.shape != initial_z_dsm.shape or z_raw.shape != footprint_union_mask.shape:
+        raise ValueError("DSM and footprint masks must have identical shapes")
+    domain = np.asarray(footprint_union_mask, dtype=bool)
+    domain_count = int(np.count_nonzero(domain))
+    if domain_count <= 0:
+        raise ValueError("Coverage preflight requires a non-empty camera-footprint domain")
+
+    def support_count_and_fraction(surface: np.ndarray) -> tuple[int, float]:
+        count = int(np.count_nonzero(np.isfinite(surface) & domain))
+        return count, count / domain_count
+
+    current_count, current_fraction = support_count_and_fraction(initial_z_dsm)
+    selected_surface = initial_z_dsm
+    selected_distance_m = float(initial_fill_distance_m)
+    recovery_count: int | None = None
+    recovery_fraction: float | None = None
+    recovery_distance_m: float | None = None
+
+    if current_fraction >= required_coverage_fraction:
+        decision = "automatic_4m_sufficient" if automatic_fill else "explicit_value_sufficient"
+        reason = (
+            f"{selected_distance_m:g} m bounded DSM support can cover at most {current_fraction:.1%}, "
+            f"meeting the {required_coverage_fraction:.0%} pre-render requirement"
+        )
+    elif not automatic_fill and selected_distance_m >= 6.0:
+        decision = "explicit_value_preserved_below_requirement"
+        reason = (
+            f"the explicit {selected_distance_m:g} m fill was preserved; its bounded DSM support can cover "
+            f"at most {current_fraction:.1%}, below the {required_coverage_fraction:.0%} requirement"
+        )
+    else:
+        recovery_distance_m = 6.0
+        recovered_surface, _ = adaptive_fill_holes(
+            z_raw,
+            nodata_mask,
+            cell_size_m=cell_size_m,
+            requested_distance_m=recovery_distance_m,
+        )
+        recovery_count, recovery_fraction = support_count_and_fraction(recovered_surface)
+        if recovery_fraction >= required_coverage_fraction:
+            if automatic_fill:
+                decision = "automatic_6m_eligible_explicit_confirmation_required"
+                reason = (
+                    f"4 m bounded DSM support can cover at most {current_fraction:.1%}; "
+                    f"a bounded 6 m retry can reach {recovery_fraction:.1%} and clear the "
+                    f"{required_coverage_fraction:.0%} pre-render requirement, but requires explicit selection "
+                    "so full QA can guard against a quality regression"
+                )
+            else:
+                decision = "explicit_value_preserved_6m_eligible"
+                reason = (
+                    f"the explicit {selected_distance_m:g} m fill was preserved at a {current_fraction:.1%} "
+                    f"coverage ceiling; a bounded explicit 6 m retry can reach {recovery_fraction:.1%} and "
+                    f"clear the {required_coverage_fraction:.0%} pre-render requirement"
+                )
+        else:
+            if automatic_fill:
+                decision = "automatic_6m_recovery_insufficient"
+                reason = (
+                    f"4 m bounded DSM support can cover at most {current_fraction:.1%}; "
+                    f"the maximum automatic 6 m recovery reaches only {recovery_fraction:.1%}, below the "
+                    f"{required_coverage_fraction:.0%} pre-render requirement"
+                )
+            else:
+                decision = "explicit_value_preserved_6m_insufficient"
+                reason = (
+                    f"the explicit {selected_distance_m:g} m fill was preserved at a {current_fraction:.1%} "
+                    f"coverage ceiling; a diagnostic 6 m fill reaches only {recovery_fraction:.1%}, below "
+                    f"the {required_coverage_fraction:.0%} pre-render requirement"
+                )
+
+    selected_count, selected_fraction = support_count_and_fraction(selected_surface)
+    return selected_surface, selected_distance_m, {
+        "method": "bounded_dsm_support_within_registered_camera_footprint_union",
+        "interpretation": "upper_bound_before_camera_projection_and_visibility_checks",
+        "footprint_union_cell_count": domain_count,
+        "required_coverage_fraction": float(required_coverage_fraction),
+        "initial_fill_distance_m": float(initial_fill_distance_m),
+        "initial_supported_cell_count": current_count,
+        "initial_max_achievable_coverage_fraction": current_fraction,
+        "recovery_fill_distance_m": recovery_distance_m,
+        "recovery_supported_cell_count": recovery_count,
+        "recovery_max_achievable_coverage_fraction": recovery_fraction,
+        "recovery_technically_eligible": bool(
+            recovery_fraction is not None and recovery_fraction >= required_coverage_fraction
+        ),
+        "recommended_explicit_fill_distance_m": (
+            recovery_distance_m
+            if recovery_fraction is not None and recovery_fraction >= required_coverage_fraction else None
+        ),
+        "maximum_automatic_fill_distance_m": 6.0,
+        "automatic_fill": bool(automatic_fill),
+        "decision": decision,
+        "reason": reason,
+        "selected_fill_distance_m": selected_distance_m,
+        "selected_supported_cell_count": selected_count,
+        "selected_max_achievable_coverage_fraction": selected_fraction,
+        "render_warranted": selected_fraction >= required_coverage_fraction,
+    }
 
 
 def smooth_dsm(z: np.ndarray) -> np.ndarray:
@@ -221,17 +404,197 @@ def estimate_working_set_bytes(
     )
 
 
+def estimate_tiled_working_set_bytes(
+    width: int,
+    height: int,
+    dsm_pixels: int,
+    *,
+    max_source_pixels: int = 0,
+    tile_rows: int = 256,
+) -> int:
+    """Peak resident-memory estimate for the disk-backed tiled renderer."""
+    if width <= 0 or height <= 0 or dsm_pixels < 0 or tile_rows <= 0:
+        raise ValueError("Raster dimensions and tile size must be positive")
+    rows = min(int(height), int(tile_rows) + 18)
+    # Projection, z-buffering and consensus use bounded row windows. Source RGB
+    # is held as float32 while it is sampled; persistent mosaic arrays live in
+    # disk-backed memmaps and are not counted as resident working storage.
+    return (
+        int(width) * rows * 112
+        + int(dsm_pixels) * 40
+        + max(0, int(max_source_pixels)) * 16
+        + 384 * 1024 * 1024
+    )
+
+
+def estimate_tiled_scratch_bytes(width: int, height: int, blend: str) -> int:
+    """Worst-case uncompressed scratch storage used by tiled accumulation."""
+    if width <= 0 or height <= 0:
+        raise ValueError("Raster dimensions must be positive")
+    # WTA consensus persistent arrays: two RGB candidates, three weights, two
+    # image ids, consensus RGB, overlap, footprint union, validity and RGB.
+    bytes_per_pixel = 70 if blend == "wta-consensus" else 44 if blend == "wta" else 26
+    return int(width) * int(height) * bytes_per_pixel
+
+
+def recommend_tiled_resolution_m(
+    resolution_m: float,
+    width: int,
+    height: int,
+    dsm_pixels: int,
+    max_source_pixels: int,
+    tile_rows: int,
+    memory_budget_bytes: int,
+) -> float | None:
+    """Find a coarser resolution whose tiled estimate has explicit headroom."""
+    if resolution_m <= 0 or width <= 0 or height <= 0 or memory_budget_bytes <= 0:
+        return None
+    target = int(memory_budget_bytes * 0.92)
+    extent_width_m = float(width) * float(resolution_m)
+    extent_height_m = float(height) * float(resolution_m)
+
+    def estimate(candidate_m: float) -> int:
+        candidate_width = max(1, int(math.ceil(extent_width_m / candidate_m)))
+        candidate_height = max(1, int(math.ceil(extent_height_m / candidate_m)))
+        return estimate_tiled_working_set_bytes(
+            candidate_width,
+            candidate_height,
+            dsm_pixels,
+            max_source_pixels=max_source_pixels,
+            tile_rows=tile_rows,
+        )
+
+    low = float(resolution_m)
+    high = low
+    for _ in range(32):
+        if estimate(high) <= target:
+            break
+        high *= 1.5
+    else:
+        return None
+    if high == low:
+        return math.ceil(high * 10_000.0) / 10_000.0
+    for _ in range(40):
+        middle = (low + high) / 2.0
+        if estimate(middle) <= target:
+            high = middle
+        else:
+            low = middle
+    return math.ceil(high * 10_000.0) / 10_000.0
+
+
+def _cgroup_memory_headroom_bytes() -> int | None:
+    """Return remaining cgroup memory, if this process has a finite limit."""
+    candidates = (
+        (Path("/sys/fs/cgroup/memory.max"), Path("/sys/fs/cgroup/memory.current")),
+        (Path("/sys/fs/cgroup/memory/memory.limit_in_bytes"), Path("/sys/fs/cgroup/memory/memory.usage_in_bytes")),
+    )
+    for limit_path, current_path in candidates:
+        try:
+            raw_limit = limit_path.read_text(encoding="ascii").strip()
+            if not raw_limit or raw_limit == "max":
+                continue
+            limit = int(raw_limit)
+            current = int(current_path.read_text(encoding="ascii").strip())
+            if limit <= 0 or limit >= (1 << 60):
+                continue
+            return max(0, limit - max(0, current))
+        except (OSError, UnicodeError, ValueError):
+            continue
+    return None
+
+
 def available_memory_bytes() -> int | None:
+    host_available: int | None = None
     try:
         for line in Path("/proc/meminfo").read_text().splitlines():
             if line.startswith("MemAvailable:"):
-                return int(line.split()[1]) * 1024
+                host_available = int(line.split()[1]) * 1024
+                break
     except (OSError, ValueError, IndexError):
         pass
-    try:
-        return int(os.sysconf("SC_AVPHYS_PAGES")) * int(os.sysconf("SC_PAGE_SIZE"))
-    except (AttributeError, OSError, ValueError):
-        return None
+    if host_available is None:
+        try:
+            host_available = int(os.sysconf("SC_AVPHYS_PAGES")) * int(os.sysconf("SC_PAGE_SIZE"))
+        except (AttributeError, OSError, ValueError):
+            host_available = None
+    cgroup_available = _cgroup_memory_headroom_bytes()
+    finite = [value for value in (host_available, cgroup_available) if value is not None]
+    return min(finite) if finite else None
+
+
+def _row_windows(height: int, rows: int, *, halo: int = 0):
+    """Yield core and halo row slices for bounded full-width operations."""
+    for start in range(0, height, rows):
+        stop = min(height, start + rows)
+        outer_start = max(0, start - halo)
+        outer_stop = min(height, stop + halo)
+        yield start, stop, outer_start, outer_stop
+
+
+def _box_mean_2d(values: np.ndarray, radius: int) -> np.ndarray:
+    """Constant-padded square mean with the same shape as ``values``."""
+    if radius <= 0:
+        return values.astype(np.float32, copy=True)
+    size = radius * 2 + 1
+    padded = np.pad(values, ((radius + 1, radius), (radius + 1, radius)))
+    integral = np.cumsum(np.cumsum(padded, axis=0), axis=1)
+    return (
+        integral[size:, size:]
+        - integral[:-size, size:]
+        - integral[size:, :-size]
+        + integral[:-size, :-size]
+    ) / float(size * size)
+
+
+class _ArrayStore:
+    """Allocate full-canvas state in RAM or run-scoped disk-backed arrays."""
+
+    def __init__(self, root: Path, *, disk_backed: bool):
+        self.root = root
+        self.disk_backed = disk_backed
+        self.arrays: list[np.ndarray] = []
+        if disk_backed:
+            root.mkdir(parents=True, exist_ok=False)
+
+    def allocate(self, name: str, shape: tuple[int, ...], dtype, fill=0):
+        if self.disk_backed:
+            array = np.memmap(self.root / f"{name}.dat", mode="w+", shape=shape, dtype=dtype)
+        else:
+            array = np.empty(shape, dtype=dtype)
+        array[...] = fill
+        self.arrays.append(array)
+        if isinstance(array, np.memmap):
+            array.flush()
+            mapped = getattr(array, "_mmap", None)
+            advice = getattr(mmap, "MADV_DONTNEED", None)
+            if mapped is not None and hasattr(mapped, "madvise") and advice is not None:
+                mapped.madvise(advice)
+        return array
+
+    def flush(self, *, release: bool = False) -> None:
+        for array in self.arrays:
+            if not isinstance(array, np.memmap):
+                continue
+            array.flush()
+            mapped = getattr(array, "_mmap", None)
+            advice = getattr(mmap, "MADV_DONTNEED", None)
+            if release and mapped is not None and hasattr(mapped, "madvise") and advice is not None:
+                mapped.madvise(advice)
+
+    def close(self) -> None:
+        for array in self.arrays:
+            if isinstance(array, np.memmap):
+                array.flush()
+                mapped = getattr(array, "_mmap", None)
+                if mapped is not None:
+                    try:
+                        mapped.close()
+                    except (BufferError, OSError):
+                        pass
+        self.arrays.clear()
+        if self.disk_backed:
+            shutil.rmtree(self.root, ignore_errors=True)
 
 
 def camera_visibility_mask(
@@ -291,18 +654,288 @@ def _quarantine_candidate_dir(candidate_dir: Path, output_parent: Path, reason: 
     return destination
 
 
+def _load_georef_manifest(path: str | Path | None) -> dict | None:
+    """Load the accepted global-frame contract used only at publication time."""
+
+    if path is None:
+        return None
+    manifest_path = Path(path).expanduser().resolve()
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Cannot read georeference manifest: {exc}") from exc
+    if not isinstance(manifest, dict):
+        raise ValueError("Georeference manifest must be a JSON object")
+    if manifest.get("schema") != "dronesuit.georeference/v1":
+        raise ValueError("Unsupported georeference manifest schema")
+    if manifest.get("status") != "accepted" or manifest.get("ok") is not True:
+        raise ValueError("Georeference manifest has not passed its control-fit validation")
+    try:
+        epsg = int(manifest["epsg"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("Georeference manifest has no valid EPSG code") from exc
+    if not (32601 <= epsg <= 32660 or 32701 <= epsg <= 32760):
+        raise ValueError(f"Georeference manifest EPSG:{epsg} is not WGS84 UTM")
+    wkt = manifest.get("wkt")
+    if not isinstance(wkt, str) or not wkt.strip():
+        raise ValueError("Georeference manifest has no authoritative CRS WKT")
+    anchor = manifest.get("anchor")
+    if not isinstance(anchor, dict):
+        raise ValueError("Georeference manifest has no working-frame anchor")
+    try:
+        anchor_xyz = tuple(float(anchor[key]) for key in ("x", "y", "z"))
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("Georeference anchor must contain numeric x, y, and z") from exc
+    if not all(math.isfinite(value) for value in anchor_xyz):
+        raise ValueError("Georeference anchor contains a non-finite coordinate")
+    footprint = manifest.get("projected_gps_footprint")
+    if not isinstance(footprint, list) or len(footprint) != 4:
+        raise ValueError("Georeference manifest has no projected GPS footprint extent")
+    try:
+        footprint_extent = [float(value) for value in footprint]
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Projected GPS footprint must contain four numeric coordinates") from exc
+    if (
+        not all(math.isfinite(value) for value in footprint_extent)
+        or footprint_extent[2] <= footprint_extent[0]
+        or footprint_extent[3] <= footprint_extent[1]
+    ):
+        raise ValueError("Projected GPS footprint extent is non-finite or degenerate")
+    try:
+        expected_accuracy = float(manifest["expected_horizontal_accuracy_m"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("Georeference manifest has no expected horizontal accuracy") from exc
+    if not math.isfinite(expected_accuracy) or expected_accuracy <= 0:
+        raise ValueError("Expected horizontal accuracy must be a positive finite number")
+    result = dict(manifest)
+    result["epsg"] = epsg
+    result["wkt"] = wkt.strip()
+    result["anchor"] = {key: value for key, value in zip(("x", "y", "z"), anchor_xyz)}
+    result["projected_gps_footprint"] = footprint_extent
+    result["expected_horizontal_accuracy_m"] = expected_accuracy
+    result["manifest_path"] = str(manifest_path)
+    return result
+
+
+def _global_geotransform(
+    transform: tuple[float, ...] | list[float],
+    georef_manifest: dict | None,
+) -> tuple[float, float, float, float, float, float]:
+    values = tuple(float(value) for value in transform)
+    if len(values) != 6:
+        raise ValueError("GDAL geotransform must contain six values")
+    if georef_manifest is None:
+        return values
+    anchor = georef_manifest["anchor"]
+    return (
+        values[0] + float(anchor["x"]),
+        values[1],
+        values[2],
+        values[3] + float(anchor["y"]),
+        values[4],
+        values[5],
+    )
+
+
+def _global_footprint_quad(quad: list[list[float]], georef_manifest: dict | None) -> list[list[float]]:
+    if georef_manifest is None:
+        return [[float(x), float(y)] for x, y in quad]
+    anchor = georef_manifest["anchor"]
+    return [
+        [float(x) + float(anchor["x"]), float(y) + float(anchor["y"])]
+        for x, y in quad
+    ]
+
+
+def _validate_published_footprint(extent: list[float], georef_manifest: dict | None) -> dict:
+    if georef_manifest is None:
+        return {"status": "not_applicable", "reason": "No accepted global georeference manifest"}
+    xmin, ymin, xmax, ymax = (float(value) for value in extent)
+    gx0, gy0, gx1, gy1 = georef_manifest["projected_gps_footprint"]
+    buffer_m = max(1.0, float(georef_manifest["expected_horizontal_accuracy_m"]) * 3.0)
+    buffered = [gx0 - buffer_m, gy0 - buffer_m, gx1 + buffer_m, gy1 + buffer_m]
+    overlap_x = max(0.0, min(xmax, buffered[2]) - max(xmin, buffered[0]))
+    overlap_y = max(0.0, min(ymax, buffered[3]) - max(ymin, buffered[1]))
+    overlaps = overlap_x > 0.0 and overlap_y > 0.0
+    return {
+        "status": "passed" if overlaps else "failed",
+        "output_extent": [xmin, ymin, xmax, ymax],
+        "gps_footprint": [gx0, gy0, gx1, gy1],
+        "gps_buffer_m": buffer_m,
+        "buffered_gps_footprint": buffered,
+        "overlaps_expected_gps_footprint": overlaps,
+        "intersection_area_m2": overlap_x * overlap_y,
+    }
+
+
+def _publish_raster_pair(
+    candidate_ortho: Path,
+    candidate_dsm: Path,
+    requested_ortho: Path,
+    requested_dsm: Path,
+) -> None:
+    """Publish both candidates or roll the first rename back if the second fails."""
+
+    if requested_ortho == requested_dsm:
+        raise ValueError("Orthomosaic and DSM outputs must use different paths")
+    requested_ortho.parent.mkdir(parents=True, exist_ok=True)
+    requested_dsm.parent.mkdir(parents=True, exist_ok=True)
+    first_moved = False
+    try:
+        os.replace(candidate_ortho, requested_ortho)
+        first_moved = True
+        os.replace(candidate_dsm, requested_dsm)
+    except Exception:
+        if first_moved and requested_ortho.exists() and not candidate_ortho.exists():
+            try:
+                os.replace(requested_ortho, candidate_ortho)
+            except OSError as rollback_error:
+                raise RuntimeError(
+                    "DSM publication failed and orthomosaic publication could not be rolled back"
+                ) from rollback_error
+        raise
+
+
+def _json_scalar(value: object) -> object:
+    """Normalize numeric-library scalars without hiding unsupported structures."""
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, Path):
+        return str(value)
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
+
 def _write_json_atomic(path: Path, value: object) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     try:
         with temporary.open("w", encoding="utf-8") as handle:
-            json.dump(value, handle, indent=2, allow_nan=False)
+            json.dump(value, handle, indent=2, allow_nan=False, default=_json_scalar)
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def _write_stage_result(
+    debug_dir: Path | None,
+    *,
+    status: str,
+    code: str,
+    summary: str,
+    category: str,
+    exit_code: int,
+    evidence: dict | None = None,
+    retryable: bool = False,
+    overrideable: bool = False,
+    actions: list[dict] | None = None,
+) -> dict:
+    result = {
+        "schema": "dronesuit.stage-result/v1",
+        "component": "orthorectify",
+        "stage": "build_orthomosaic",
+        "status": status,
+        "code": code,
+        "category": category,
+        "summary": summary,
+        "exit_code": int(exit_code),
+        "retryable": bool(retryable),
+        "overrideable": bool(overrideable),
+        "evidence": dict(evidence or {}),
+        "actions": list(actions or []),
+    }
+    if debug_dir is not None:
+        _write_json_atomic(debug_dir / "stage_result.json", result)
+    return result
+
+
+def _write_debug_raster_atomic(
+    driver,
+    path: Path,
+    array: np.ndarray,
+    data_type: int,
+    transform: tuple[float, ...],
+    projection: str,
+    *,
+    nodata: float | None = None,
+    description: str = "",
+    metadata: dict[str, str] | None = None,
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp.tif")
+    dataset = None
+    try:
+        dataset = driver.Create(
+            str(temporary),
+            int(array.shape[1]),
+            int(array.shape[0]),
+            1,
+            data_type,
+            options=["COMPRESS=LZW", "TILED=YES"],
+        )
+        if dataset is None:
+            raise RuntimeError(f"GDAL could not create debug raster: {path}")
+        dataset.SetGeoTransform(transform)
+        if projection:
+            dataset.SetProjection(projection)
+        dataset.SetMetadataItem("AREA_OR_POINT", "Area")
+        for key, value in (metadata or {}).items():
+            dataset.SetMetadataItem(str(key), str(value))
+        band = dataset.GetRasterBand(1)
+        band.WriteArray(array)
+        if nodata is not None:
+            band.SetNoDataValue(float(nodata))
+        if description:
+            band.SetDescription(description)
+        dataset.FlushCache()
+        dataset = None
+        os.replace(temporary, path)
+    finally:
+        dataset = None
+        temporary.unlink(missing_ok=True)
+
+
+def relative_evidence_confidence(
+    valid: np.ndarray,
+    overlap: np.ndarray,
+    raw_surface_support: np.ndarray,
+    bounded_surface_support: np.ndarray,
+    *,
+    best_view_weight: np.ndarray | None = None,
+    multiview_difference: np.ndarray | None = None,
+) -> np.ndarray:
+    """Return a 0..100 evidence score, not a positional-accuracy claim.
+
+    Zero is NoData. A single source view and bounded DSM fill remain visibly
+    lower-confidence even when they are valid enough to publish. Independent
+    overlap raises confidence; measured disagreement lowers it.
+    """
+
+    arrays = (valid, overlap, raw_surface_support, bounded_surface_support)
+    if any(array.shape != valid.shape for array in arrays):
+        raise ValueError("Confidence inputs must share one raster shape.")
+    count = np.asarray(overlap, dtype=np.uint16)
+    score = np.where(
+        count >= 5,
+        90.0,
+        np.where(count >= 3, 84.0, np.where(count == 2, 70.0, np.where(count == 1, 48.0, 0.0))),
+    ).astype(np.float32)
+    if best_view_weight is not None:
+        if best_view_weight.shape != valid.shape:
+            raise ValueError("Best-view confidence input must match the validity raster.")
+        score += np.clip(np.asarray(best_view_weight, dtype=np.float32), 0.0, 1.0) * 8.0
+    if multiview_difference is not None:
+        if multiview_difference.shape != valid.shape:
+            raise ValueError("Multiview difference input must match the validity raster.")
+        disagreement_penalty = np.clip(np.asarray(multiview_difference, dtype=np.float32) / 80.0, 0.0, 1.0) * 30.0
+        score -= np.where(count >= 2, disagreement_penalty, 0.0)
+    # A bounded interpolation can support orthorectification across a small
+    # validated gap, but it must never look as certain as measured DSM support.
+    score = np.where(raw_surface_support, score, np.minimum(score, 55.0))
+    usable = np.asarray(valid, dtype=bool) & np.asarray(bounded_surface_support, dtype=bool) & (count > 0)
+    return np.where(usable, np.clip(np.rint(score), 1, 100), 0).astype(np.uint8)
 
 
 def laplacian_variance(gray: np.ndarray, valid: np.ndarray) -> float:
@@ -312,6 +945,68 @@ def laplacian_variance(gray: np.ndarray, valid: np.ndarray) -> float:
            + np.roll(gray, 1, 1) + np.roll(gray, -1, 1))
     core = valid & np.roll(valid, 1, 0) & np.roll(valid, -1, 0) & np.roll(valid, 1, 1) & np.roll(valid, -1, 1)
     return float(lap[core].var()) if core.any() else 0.0
+
+
+def tiled_image_metrics(
+    rgb: np.ndarray,
+    valid: np.ndarray,
+    overlap: np.ndarray,
+    footprint_union: np.ndarray,
+    *,
+    tile_rows: int = 256,
+) -> dict:
+    """Compute full-resolution product metrics without full-canvas temporaries."""
+    height, width = valid.shape
+    valid_count = union_count = covered_union_count = 0
+    overlap_sum = 0.0
+    color_sum = np.zeros(3, dtype=np.float64)
+    color_sq_sum = np.zeros(3, dtype=np.float64)
+    lap_sum = lap_sq_sum = 0.0
+    lap_count = 0
+    for row0, row1, _, _ in _row_windows(height, tile_rows):
+        valid_tile = np.asarray(valid[row0:row1], dtype=bool)
+        union_tile = np.asarray(footprint_union[row0:row1], dtype=bool)
+        count = int(valid_tile.sum())
+        valid_count += count
+        union_count += int(union_tile.sum())
+        covered_union_count += int((valid_tile & union_tile).sum())
+        if count:
+            overlap_sum += float(np.asarray(overlap[row0:row1])[valid_tile].sum(dtype=np.float64))
+            rgb_tile = np.asarray(rgb[row0:row1], dtype=np.float64)
+            values = rgb_tile[valid_tile]
+            color_sum += values.sum(axis=0, dtype=np.float64)
+            color_sq_sum += np.square(values).sum(axis=0, dtype=np.float64)
+
+        row_indices = np.mod(np.arange(row0 - 1, row1 + 1), height)
+        gray_ext = np.asarray(rgb[row_indices], dtype=np.float32).mean(axis=2)
+        valid_ext = np.asarray(valid[row_indices], dtype=bool)
+        gray_center = gray_ext[1:-1]
+        valid_center = valid_ext[1:-1]
+        lap = (
+            -4.0 * gray_center + gray_ext[:-2] + gray_ext[2:]
+            + np.roll(gray_center, 1, axis=1) + np.roll(gray_center, -1, axis=1)
+        )
+        core = (
+            valid_center & valid_ext[:-2] & valid_ext[2:]
+            & np.roll(valid_center, 1, axis=1) & np.roll(valid_center, -1, axis=1)
+        )
+        if core.any():
+            lap_values = lap[core].astype(np.float64)
+            lap_sum += float(lap_values.sum(dtype=np.float64))
+            lap_sq_sum += float(np.square(lap_values).sum(dtype=np.float64))
+            lap_count += int(lap_values.size)
+    color_mean = color_sum / valid_count if valid_count else None
+    color_variance = np.maximum(color_sq_sum / valid_count - np.square(color_mean), 0.0) if valid_count else None
+    lap_variance = max(0.0, lap_sq_sum / lap_count - (lap_sum / lap_count) ** 2) if lap_count else 0.0
+    return {
+        "valid_count": valid_count,
+        "coverage_within_footprint_union": covered_union_count / max(1, union_count),
+        "coverage_of_canvas": valid_count / max(1, width * height),
+        "mean_overlap_where_valid": overlap_sum / valid_count if valid_count else 0.0,
+        "sharpness_laplacian_var": lap_variance,
+        "color_mean_rgb": color_mean.tolist() if color_mean is not None else None,
+        "color_std_rgb": np.sqrt(color_variance).tolist() if color_variance is not None else None,
+    }
 
 
 def bilinear(arr: np.ndarray, px: np.ndarray, py: np.ndarray) -> np.ndarray:
@@ -334,23 +1029,41 @@ def bilinear(arr: np.ndarray, px: np.ndarray, py: np.ndarray) -> np.ndarray:
     return out
 
 
-def rasterize_quad(mask: np.ndarray, quad_px: np.ndarray) -> None:
-    """OR a convex quad (pixel coords, 4x2 as x,y) into a boolean mask."""
+def rasterize_quad(
+    mask: np.ndarray,
+    quad_px: np.ndarray,
+    *,
+    row_chunk: int = 512,
+    count_mask: np.ndarray | None = None,
+) -> None:
+    """Rasterize a convex quad into its union and optional overlap count."""
     h, w = mask.shape
+    if count_mask is not None and count_mask.shape != mask.shape:
+        raise ValueError("Footprint union and count rasters must share one grid")
     xmin = max(0, int(np.floor(quad_px[:, 0].min())))
     xmax = min(w - 1, int(np.ceil(quad_px[:, 0].max())))
     ymin = max(0, int(np.floor(quad_px[:, 1].min())))
     ymax = min(h - 1, int(np.ceil(quad_px[:, 1].max())))
     if xmin > xmax or ymin > ymax:
         return
-    ys, xs = np.mgrid[ymin:ymax + 1, xmin:xmax + 1]
-    inside = np.ones(xs.shape, dtype=bool)
-    for i in range(4):
-        x1, y1 = quad_px[i]
-        x2, y2 = quad_px[(i + 1) % 4]
-        cross = (x2 - x1) * (ys - y1) - (y2 - y1) * (xs - x1)
-        inside &= (cross <= 0) if _quad_is_cw(quad_px) else (cross >= 0)
-    mask[ymin:ymax + 1, xmin:xmax + 1] |= inside
+    clockwise = _quad_is_cw(quad_px)
+    xs = np.arange(xmin, xmax + 1, dtype=np.float32)[None, :]
+    for row0 in range(ymin, ymax + 1, max(1, row_chunk)):
+        row1 = min(ymax + 1, row0 + max(1, row_chunk))
+        ys = np.arange(row0, row1, dtype=np.float32)[:, None]
+        inside = np.ones((row1 - row0, xmax - xmin + 1), dtype=bool)
+        for i in range(4):
+            x1, y1 = quad_px[i]
+            x2, y2 = quad_px[(i + 1) % 4]
+            cross = (x2 - x1) * (ys - y1) - (y2 - y1) * (xs - x1)
+            inside &= (cross <= 0) if clockwise else (cross >= 0)
+        mask[row0:row1, xmin:xmax + 1] |= inside
+        if count_mask is not None:
+            window = count_mask[row0:row1, xmin:xmax + 1]
+            count_mask[row0:row1, xmin:xmax + 1] = np.minimum(
+                window.astype(np.uint16) + inside.astype(np.uint16),
+                255,
+            ).astype(np.uint8)
 
 
 def _quad_is_cw(quad: np.ndarray) -> bool:
@@ -360,6 +1073,163 @@ def _quad_is_cw(quad: np.ndarray) -> bool:
         x2, y2 = quad[(i + 1) % 4]
         s += (x2 - x1) * (y2 + y1)
     return s > 0
+
+
+def _registered_camera_footprint_union_mask(
+    images: list[dict],
+    cameras: dict[int, dict],
+    *,
+    z_plane: float,
+    geotransform: tuple[float, ...],
+    shape: tuple[int, int],
+    diagnostics: dict[str, object] | None = None,
+) -> tuple[np.ndarray, int]:
+    """Rasterize registered camera footprints on the DSM grid."""
+    if len(shape) != 2 or shape[0] <= 0 or shape[1] <= 0:
+        raise ValueError("DSM support-mask shape must be two positive dimensions")
+    if len(geotransform) != 6:
+        raise ValueError("DSM support-mask geotransform must contain six values")
+    if abs(float(geotransform[2])) > 1e-9 or abs(float(geotransform[4])) > 1e-9:
+        raise ValueError("DSM support-mask geotransform must be north-up")
+    pixel_width = float(geotransform[1])
+    pixel_height = float(geotransform[5])
+    if pixel_width <= 0 or pixel_height >= 0:
+        raise ValueError("DSM support-mask pixel sizes must be positive X and negative Y")
+
+    mask = np.zeros(shape, dtype=bool)
+    usable_footprints = 0
+    clipped_names: list[str] = []
+    unusable: list[dict[str, str]] = []
+    for image in images:
+        image_name = str(image.get("name") or f"image-{image.get('camera_id', 'unknown')}")
+        camera = cameras.get(int(image["camera_id"]))
+        if camera is None:
+            unusable.append({"name": image_name, "reason": "missing_camera_model"})
+            continue
+        quad = footprint_on_plane(image, camera, float(z_plane))
+        if quad is None or not np.isfinite(quad).all():
+            unusable.append({"name": image_name, "reason": "degenerate_or_behind_surface_plane"})
+            continue
+        quad_px = np.stack([
+            (quad[:, 0] - float(geotransform[0])) / pixel_width - 0.5,
+            (quad[:, 1] - float(geotransform[3])) / pixel_height - 0.5,
+        ], axis=1)
+        area_px = 0.5 * abs(
+            float(np.dot(quad_px[:, 0], np.roll(quad_px[:, 1], -1)))
+            - float(np.dot(quad_px[:, 1], np.roll(quad_px[:, 0], -1)))
+        )
+        if area_px <= 1e-6:
+            unusable.append({"name": image_name, "reason": "degenerate_pixel_footprint"})
+            continue
+        if (
+            float(quad_px[:, 0].max()) < 0.0
+            or float(quad_px[:, 0].min()) > shape[1] - 1
+            or float(quad_px[:, 1].max()) < 0.0
+            or float(quad_px[:, 1].min()) > shape[0] - 1
+        ):
+            unusable.append({"name": image_name, "reason": "outside_dsm_grid"})
+            continue
+        if (
+            float(quad_px[:, 0].min()) < 0.0
+            or float(quad_px[:, 0].max()) > shape[1] - 1
+            or float(quad_px[:, 1].min()) < 0.0
+            or float(quad_px[:, 1].max()) > shape[0] - 1
+        ):
+            clipped_names.append(image_name)
+        rasterize_quad(mask, quad_px)
+        usable_footprints += 1
+    if diagnostics is not None:
+        diagnostics.clear()
+        diagnostics.update({
+            "registered_camera_count": len(images),
+            "usable_camera_footprint_count": usable_footprints,
+            "unusable_camera_footprint_count": len(unusable),
+            "unusable_camera_footprints": unusable,
+            "clipped_camera_footprint_count": len(clipped_names),
+            "clipped_camera_footprint_names": clipped_names,
+            "all_registered_camera_footprints_usable": usable_footprints == len(images),
+        })
+    return mask, usable_footprints
+
+
+def _dsm_support_metrics(
+    raw_support: np.ndarray,
+    bounded_support: np.ndarray,
+    footprint_union_mask: np.ndarray,
+    *,
+    geotransform: tuple[float, ...] | None = None,
+) -> dict[str, object]:
+    """Measure DSM support in the camera domain and retain canvas diagnostics."""
+    if raw_support.shape != bounded_support.shape or raw_support.shape != footprint_union_mask.shape:
+        raise ValueError("DSM support and footprint-union masks must have identical shapes")
+    if raw_support.ndim != 2 or raw_support.size == 0:
+        raise ValueError("DSM support masks must be non-empty two-dimensional arrays")
+
+    raw = np.asarray(raw_support, dtype=bool)
+    bounded = np.asarray(bounded_support, dtype=bool)
+    domain = np.asarray(footprint_union_mask, dtype=bool)
+    full_extent_cell_count = int(raw.size)
+    footprint_union_cell_count = int(np.count_nonzero(domain))
+    raw_full_count = int(np.count_nonzero(raw))
+    bounded_full_count = int(np.count_nonzero(bounded))
+    raw_domain_count = int(np.count_nonzero(raw & domain))
+    bounded_domain_count = int(np.count_nonzero(bounded & domain))
+    unsupported = domain & ~bounded
+    unsupported_count = footprint_union_cell_count - bounded_domain_count
+    unsupported_bbox_pixel: list[int] | None = None
+    unsupported_bbox_local_map: list[float] | None = None
+    row_has_unsupported = np.any(unsupported, axis=1)
+    col_has_unsupported = np.any(unsupported, axis=0)
+    if row_has_unsupported.any() and col_has_unsupported.any():
+        rows = np.flatnonzero(row_has_unsupported)
+        cols = np.flatnonzero(col_has_unsupported)
+        col0, col1 = int(cols[0]), int(cols[-1]) + 1
+        row0, row1 = int(rows[0]), int(rows[-1]) + 1
+        unsupported_bbox_pixel = [col0, row0, col1, row1]
+        if geotransform is not None:
+            if len(geotransform) != 6:
+                raise ValueError("DSM support geotransform must contain six values")
+            gt = tuple(float(value) for value in geotransform)
+            if abs(gt[2]) > 1e-9 or abs(gt[4]) > 1e-9 or gt[1] <= 0 or gt[5] >= 0:
+                raise ValueError("DSM support geotransform must be north-up")
+            unsupported_bbox_local_map = [
+                gt[0] + col0 * gt[1],
+                gt[3] + row1 * gt[5],
+                gt[0] + col1 * gt[1],
+                gt[3] + row0 * gt[5],
+            ]
+    component_target_max = 256
+    component_downsample_factor = max(1, int(np.ceil(max(raw.shape) / component_target_max)))
+
+    return {
+        "support_denominator": "registered_camera_footprint_union_cells",
+        "support_mask": "registered_camera_footprint_union_at_dsm_resolution",
+        "footprint_union_cell_count": footprint_union_cell_count,
+        "full_extent_cell_count": full_extent_cell_count,
+        "raw_supported_cell_count_within_footprint_union": raw_domain_count,
+        "bounded_supported_cell_count_within_footprint_union": bounded_domain_count,
+        "raw_supported_cell_count_full_extent": raw_full_count,
+        "bounded_supported_cell_count_full_extent": bounded_full_count,
+        "unsupported_within_footprint_cell_count": unsupported_count,
+        "unsupported_within_footprint_fraction": (
+            unsupported_count / footprint_union_cell_count if footprint_union_cell_count else 0.0
+        ),
+        "unsupported_bbox_pixel": unsupported_bbox_pixel,
+        "unsupported_bbox_pixel_convention": "[column_min,row_min,column_max_exclusive,row_max_exclusive]",
+        "unsupported_bbox_local_map_xy": unsupported_bbox_local_map,
+        "unsupported_bbox_local_map_convention": "[x_min,y_min,x_max,y_max] at DSM cell edges",
+        "largest_unsupported_component_fraction_of_unsupported_cells_downsampled": (
+            largest_fragment_fraction(unsupported, target_max=component_target_max) if unsupported_count else 0.0
+        ),
+        "unsupported_component_downsample_factor": component_downsample_factor,
+        "unsupported_component_connectivity": 4,
+        "raw_support_fraction": raw_domain_count / footprint_union_cell_count if footprint_union_cell_count else 0.0,
+        "bounded_support_fraction": (
+            bounded_domain_count / footprint_union_cell_count if footprint_union_cell_count else 0.0
+        ),
+        "raw_support_fraction_full_extent": raw_full_count / full_extent_cell_count,
+        "bounded_support_fraction_full_extent": bounded_full_count / full_extent_cell_count,
+    }
 
 
 def largest_fragment_fraction(valid: np.ndarray, target_max: int = 512) -> float:
@@ -398,7 +1268,8 @@ def largest_fragment_fraction(valid: np.ndarray, target_max: int = 512) -> float
 # ---------------------------------------------------------------------------
 
 
-def main() -> int:
+def _main() -> int:
+    global _ACTIVE_ARRAY_STORE, _ACTIVE_CANDIDATE_DIR, _ACTIVE_OUTPUT_PARENT
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--model-dir", required=True, help="COLMAP TXT model dir (undistorted, geo-aligned)")
     ap.add_argument("--images-dir", required=True, help="Undistorted images dir")
@@ -426,14 +1297,19 @@ def main() -> int:
                          "3=median3+mean5x3 (~1.5m sigma; flattens cliffs that cause local texture stretch)")
     ap.add_argument("--source-manifest", default=None,
                     help="JSON manifest of every source photo; registration/coverage gates use this denominator")
+    ap.add_argument("--georef-manifest", default=None,
+                    help="Accepted dronesuit.georeference/v1 manifest for global UTM publication")
     ap.add_argument("--min-registration", type=float, default=0.8,
                     help="Minimum fraction of source-manifest photos present in the selected COLMAP model")
+    ap.add_argument("--min-dsm-raw-support", type=float, default=0.2,
+                    help="Minimum fraction of source DSM cells supported before DroneSuit's bounded fill")
     ap.add_argument("--min-dsm-support", type=float, default=0.6,
-                    help="Minimum fraction of DSM cells directly observed by dense reconstruction")
-    ap.add_argument("--dsm-fill-distance-m", type=float, default=4.0,
-                    help="Maximum distance from measured DSM support that may be interpolated")
+                    help="Minimum fraction of DSM cells supported after distance-bounded interpolation")
+    ap.add_argument("--dsm-fill-distance-m", type=float, default=0.0,
+                    help="Maximum distance from measured DSM support; omitted uses a conservative 4 metre "
+                         "radius, while any wider radius must be explicitly selected")
     ap.add_argument("--max-memory-gb", type=float, default=0.0,
-                    help="Hard working-set limit; 0 uses 65% of currently available RAM")
+                    help="Hard working-set limit; 0 uses 65%% of currently available RAM")
     ap.add_argument("--qa-overrides", default="",
                     help="Explicit JSON object of operator-approved QA override codes")
     ap.add_argument("--visibility-bin", type=int, default=2,
@@ -441,7 +1317,18 @@ def main() -> int:
     ap.add_argument("--visibility-tolerance-m", type=float, default=1.0,
                     help="Depth tolerance for DSM visibility filtering")
     args = ap.parse_args()
+    fill_option_was_supplied = any(
+        token == "--dsm-fill-distance-m" or token.startswith("--dsm-fill-distance-m=")
+        for token in sys.argv[1:]
+    )
+    if (
+        not math.isfinite(args.dsm_fill_distance_m)
+        or args.dsm_fill_distance_m > 50.0
+        or (fill_option_was_supplied and args.dsm_fill_distance_m < 0.1)
+    ):
+        ap.error("--dsm-fill-distance-m must be automatic (omitted) or between 0.1 and 50 metres")
     overrides = _parse_overrides(args.qa_overrides)
+    georef_manifest = _load_georef_manifest(args.georef_manifest)
 
     requested_ortho = Path(args.out_ortho).expanduser().resolve()
     requested_dsm = Path(args.out_dsm).expanduser().resolve()
@@ -449,12 +1336,41 @@ def main() -> int:
         raise FileExistsError("Orthorectification output already exists; use a unique run/staging path")
     candidate_dir = requested_ortho.parent / f".orthorectify-stage-{uuid.uuid4().hex}"
     candidate_dir.mkdir(parents=True, exist_ok=False)
+    _ACTIVE_CANDIDATE_DIR = candidate_dir
+    _ACTIVE_OUTPUT_PARENT = requested_ortho.parent
     candidate_ortho = candidate_dir / "Orthomosaic.tif"
     candidate_dsm = candidate_dir / "DSM.tif"
 
-    from osgeo import gdal
+    environment_root = Path(sys.executable).resolve().parent.parent
+    proj_data = environment_root / "share" / "proj"
+    gdal_data = environment_root / "share" / "gdal"
+    if (proj_data / "proj.db").is_file():
+        os.environ.setdefault("PROJ_DATA", str(proj_data))
+        os.environ.setdefault("PROJ_LIB", str(proj_data))
+    if gdal_data.is_dir():
+        os.environ.setdefault("GDAL_DATA", str(gdal_data))
+
+    from osgeo import gdal, osr
 
     gdal.UseExceptions()
+
+    output_projection = ""
+    if georef_manifest is not None:
+        spatial_ref = osr.SpatialReference()
+        if spatial_ref.ImportFromWkt(georef_manifest["wkt"]) != 0:
+            raise ValueError("Georeference manifest CRS WKT cannot be parsed by GDAL")
+        spatial_ref.AutoIdentifyEPSG()
+        authority = spatial_ref.GetAuthorityCode("PROJCS") or spatial_ref.GetAuthorityCode(None)
+        if authority is not None and int(authority) != georef_manifest["epsg"]:
+            raise ValueError(
+                f"Georeference WKT identifies EPSG:{authority}, expected EPSG:{georef_manifest['epsg']}"
+            )
+        expected_ref = osr.SpatialReference()
+        if expected_ref.ImportFromEPSG(georef_manifest["epsg"]) != 0 or not spatial_ref.IsSame(expected_ref):
+            raise ValueError(f"Georeference WKT is not equivalent to EPSG:{georef_manifest['epsg']}")
+        if not spatial_ref.IsProjected() or not math.isclose(spatial_ref.GetLinearUnits(), 1.0, rel_tol=0, abs_tol=1e-9):
+            raise ValueError("Georeference CRS must be a projected metre-based coordinate system")
+        output_projection = spatial_ref.ExportToWkt()
 
     model_dir = Path(args.model_dir)
     images_dir = Path(args.images_dir)
@@ -462,61 +1378,29 @@ def main() -> int:
     if debug_dir:
         debug_dir.mkdir(parents=True, exist_ok=True)
 
-    # -- 1. DSM: bounded interpolation, preserving unsupported cells as nodata --
+    # -- 1. Cheap structural and resource preflight ---------------------------
     ds = gdal.Open(args.dsm)
     if ds is None:
         raise RuntimeError(f"Cannot open raw DSM: {args.dsm}")
     gt = ds.GetGeoTransform()
     projection = ds.GetProjection()
+    if ds.RasterCount < 1 or ds.RasterXSize <= 0 or ds.RasterYSize <= 0:
+        raise ValueError("Raw DSM has no usable raster band")
+    if not all(math.isfinite(float(value)) for value in gt):
+        raise ValueError("Raw DSM transform contains a non-finite value")
+    if abs(float(gt[2])) > 1e-9 or abs(float(gt[4])) > 1e-9 or gt[1] <= 0 or gt[5] >= 0:
+        raise ValueError("Raw DSM must be a north-up metric raster with positive X and negative Y pixel size")
+    dsm_output_gt = _global_geotransform(gt, georef_manifest)
+    if georef_manifest is None:
+        output_projection = projection
     band = ds.GetRasterBand(1)
-    z_raw = band.ReadAsArray().astype(np.float32)
-    nodata = band.GetNoDataValue()
-    nodata_mask = ~np.isfinite(z_raw) if nodata is None else (~np.isfinite(z_raw) | (z_raw == np.float32(nodata)))
-    dsm_fill_frac = 1.0 - float(nodata_mask.mean())
-    dsm_cell_m = max(abs(float(gt[1])), abs(float(gt[5])), 1e-6)
-    fill_iterations = max(0, int(math.ceil(max(0.0, args.dsm_fill_distance_m) / dsm_cell_m)))
-    z_dsm = fill_holes(z_raw, nodata_mask, max_iter=fill_iterations)
-    bounded_support = np.isfinite(z_dsm)
-    level = 0 if args.no_dsm_smooth else args.dsm_smooth_level
-    if level >= 1:
-        zp = np.pad(z_dsm, 1, mode="edge")
-        stack = np.stack([zp[dy:dy + z_dsm.shape[0], dx:dx + z_dsm.shape[1]] for dy in range(3) for dx in range(3)])
-        with np.errstate(all="ignore"):
-            z_dsm = np.nanmedian(stack, axis=0).astype(np.float32)
-        z_dsm[~bounded_support] = np.nan
-    for _ in range(0 if level < 2 else (1 if level == 2 else 3)):
-        zp2 = np.pad(z_dsm, 2, mode="edge")
-        acc = np.zeros_like(z_dsm, dtype=np.float32)
-        counts = np.zeros_like(z_dsm, dtype=np.float32)
-        for dy in range(5):
-            for dx in range(5):
-                sample = zp2[dy:dy + z_dsm.shape[0], dx:dx + z_dsm.shape[1]]
-                finite = np.isfinite(sample)
-                acc += np.where(finite, sample, 0.0)
-                counts += finite
-        z_dsm = np.where(counts > 0, acc / np.maximum(counts, 1), np.nan).astype(np.float32)
-        z_dsm[~bounded_support] = np.nan
-    print(
-        f"[ortho] DSM {z_dsm.shape[1]}x{z_dsm.shape[0]} @ {gt[1]:g}m, "
-        f"raw support {dsm_fill_frac:.1%}, bounded support {bounded_support.mean():.1%} "
-        f"({args.dsm_fill_distance_m:g}m interpolation, smooth level {level})"
-    )
-
-    drv = gdal.GetDriverByName("GTiff")
-    out_dsm = drv.Create(str(candidate_dsm), z_dsm.shape[1], z_dsm.shape[0], 1, gdal.GDT_Float32,
-                         options=["COMPRESS=LZW", "TILED=YES"])
-    out_dsm.SetGeoTransform(gt)
-    if projection:
-        out_dsm.SetProjection(projection)
-    dsm_band = out_dsm.GetRasterBand(1)
-    dsm_band.SetNoDataValue(-9999.0)
-    dsm_band.WriteArray(np.where(np.isfinite(z_dsm), z_dsm, -9999.0).astype(np.float32))
-    out_dsm.FlushCache()
-    out_dsm = None
-
-    # -- 2. Model --------------------------------------------------------------
     cams = parse_cameras_txt(model_dir / "cameras.txt")
     images = parse_images_txt(model_dir / "images.txt")
+    if not cams or not images:
+        raise ValueError("COLMAP model has no registered cameras or images")
+    missing_camera_ids = sorted({int(image["camera_id"]) for image in images} - set(cams))
+    if missing_camera_ids:
+        raise ValueError(f"COLMAP images reference missing camera ids: {missing_camera_ids}")
     registered_names = {image["name"] for image in images}
     source_names = sorted(registered_names)
     dataset_fingerprint = None
@@ -534,24 +1418,27 @@ def main() -> int:
         f"{len(cams)} camera(s)"
     )
 
-    # -- 3. Canvas = DSM extent (built from ALL images' points) ---------------
     res = float(args.resolution)
     if not math.isfinite(res) or res <= 0:
         raise ValueError("Orthomosaic resolution must be a positive finite number")
-    xmin = gt[0]
-    ymax = gt[3]
-    xmax = gt[0] + gt[1] * z_dsm.shape[1]
-    ymin = gt[3] + gt[5] * z_dsm.shape[0]
+    xmin = float(gt[0])
+    ymax = float(gt[3])
+    xmax = xmin + float(gt[1]) * ds.RasterXSize
+    ymin = ymax + float(gt[5]) * ds.RasterYSize
     W = int(math.ceil((xmax - xmin) / res))
     H = int(math.ceil((ymax - ymin) / res))
+    if W <= 0 or H <= 0:
+        raise ValueError("Orthomosaic canvas has invalid dimensions")
     ortho_gt = (xmin, res, 0.0, ymax, 0.0, -res)
+    ortho_output_gt = _global_geotransform(ortho_gt, georef_manifest)
     print(f"[ortho] canvas {W}x{H} px @ {res:g} m ({xmax - xmin:.0f}x{ymax - ymin:.0f} m)")
 
     max_source_pixels = max((int(cam["w"]) * int(cam["h"]) for cam in cams.values()), default=0)
-    memory_estimate = estimate_working_set_bytes(
+    dsm_pixels = int(ds.RasterXSize) * int(ds.RasterYSize)
+    monolithic_estimate = estimate_working_set_bytes(
         W,
         H,
-        int(z_dsm.size),
+        dsm_pixels,
         args.blend,
         max_source_pixels=max_source_pixels,
     )
@@ -559,94 +1446,624 @@ def main() -> int:
     memory_budget = int(args.max_memory_gb * (1024 ** 3)) if args.max_memory_gb > 0 else (
         int(available * 0.65) if available else 8 * 1024 ** 3
     )
+    tile_rows = 256
+    tiled_estimate = estimate_tiled_working_set_bytes(
+        W, H, dsm_pixels, max_source_pixels=max_source_pixels, tile_rows=tile_rows,
+    )
+    while tiled_estimate > memory_budget and tile_rows > 32:
+        tile_rows //= 2
+        tiled_estimate = estimate_tiled_working_set_bytes(
+            W, H, dsm_pixels, max_source_pixels=max_source_pixels, tile_rows=tile_rows,
+        )
+    disk_backed = monolithic_estimate > memory_budget
+    memory_estimate = tiled_estimate if disk_backed else monolithic_estimate
     memory_preflight = {
         "estimated_bytes": memory_estimate,
+        "monolithic_estimated_bytes": monolithic_estimate,
+        "tiled_estimated_bytes": tiled_estimate,
         "budget_bytes": memory_budget,
         "available_bytes": available,
-        "overridden": _override_enabled(overrides, "memory_preflight"),
+        "renderer": "disk_backed_tiled" if disk_backed else "in_memory",
+        "tile_rows": tile_rows,
+        "quality_preserving": True,
+        "overridden": False,
     }
     if memory_estimate > memory_budget:
-        memory_preflight["recommended_resolution_m"] = round(
-            res * math.sqrt(memory_estimate / max(memory_budget, 1)) * 1.08,
-            4,
+        recommended = recommend_tiled_resolution_m(
+            res,
+            W,
+            H,
+            dsm_pixels,
+            max_source_pixels,
+            tile_rows,
+            memory_budget,
         )
-    if memory_estimate > memory_budget and not memory_preflight["overridden"]:
+        if recommended is not None:
+            memory_preflight["recommended_resolution_m"] = recommended
+        summary = (
+            f"Rendering at {res:g} m/px needs about {memory_estimate / 1024**3:.1f} GiB even with bounded tiles; "
+            f"the safe budget is {memory_budget / 1024**3:.1f} GiB"
+        )
+        failure = {
+            "code": "ortho.memory_budget",
+            "message": summary,
+            "overrideable": False,
+            "category": "resource_preflight",
+            "evidence": memory_preflight,
+        }
         if debug_dir:
             _write_json_atomic(debug_dir / "stats.json", {
                 "schema": "dronesuit.ortho-stats/v2",
                 "dataset_fingerprint": dataset_fingerprint,
                 "canvas_px": [W, H],
                 "memory_preflight": memory_preflight,
-                "validation_failures": [{
-                    "code": "memory_preflight",
-                    "message": f"Estimated {memory_estimate / 1024**3:.1f} GiB exceeds {memory_budget / 1024**3:.1f} GiB budget",
-                    "overrideable": True,
-                }],
+                "validation_failures": [failure],
             })
-        _quarantine_candidate_dir(candidate_dir, requested_ortho.parent, "memory_preflight")
-        print(
-            f"[ortho] MEMORY PREFLIGHT FAILED: estimated {memory_estimate / 1024**3:.1f} GiB, "
-            f"budget {memory_budget / 1024**3:.1f} GiB; try at least "
-            f"{memory_preflight['recommended_resolution_m']:.3f} m/px or explicitly override memory_preflight"
+        _write_stage_result(
+            debug_dir, status="action_required", code="ortho.memory_budget", summary=summary,
+            category="resource_preflight", exit_code=3, evidence=memory_preflight, retryable=True,
+            actions=[
+                {"code": "free_memory", "label": "Free memory and retry"},
+                *(
+                    [{"code": "change_resolution", "label": f"Use {recommended:g} m/px", "resolution_m": recommended}]
+                    if recommended is not None else []
+                ),
+            ],
         )
+        _quarantine_candidate_dir(candidate_dir, requested_ortho.parent, "memory_preflight")
+        alternative = f"; safe alternative {recommended:g} m/px" if recommended is not None else ""
+        print(f"[ortho] MEMORY PREFLIGHT: {summary}{alternative}")
         return 3
 
-    # Worst-case uncompressed output plus temporary GTiff blocks. Compression is
-    # not credited because noisy canopy imagery can be close to incompressible.
-    disk_required = int(W) * int(H) * 6 + int(z_dsm.size) * 8 + 256 * 1024 * 1024
+    scratch_required = estimate_tiled_scratch_bytes(W, H, args.blend) if disk_backed else 0
+    # Compression is not credited because noisy canopy imagery can be close to
+    # incompressible. Disk-backed state is temporary and removed before publish.
+    disk_required = int(W) * int(H) * 6 + dsm_pixels * 8 + scratch_required + 256 * 1024 * 1024
     disk_free = shutil.disk_usage(candidate_dir).free
     disk_preflight = {
         "required_bytes": disk_required,
+        "scratch_bytes": scratch_required,
         "free_bytes": disk_free,
-        "overridden": _override_enabled(overrides, "disk_preflight"),
+        "overridden": False,
     }
     memory_preflight["disk"] = disk_preflight
-    if disk_free < disk_required and not disk_preflight["overridden"]:
+    if disk_free < disk_required:
+        summary = (
+            f"Rendering needs about {disk_required / 1024**3:.1f} GiB of temporary space; "
+            f"{disk_free / 1024**3:.1f} GiB is available"
+        )
+        failure = {
+            "code": "ortho.disk_budget", "message": summary, "overrideable": False,
+            "category": "resource_preflight", "evidence": disk_preflight,
+        }
         if debug_dir:
             _write_json_atomic(debug_dir / "stats.json", {
                 "schema": "dronesuit.ortho-stats/v2",
                 "dataset_fingerprint": dataset_fingerprint,
                 "canvas_px": [W, H],
                 "memory_preflight": memory_preflight,
-                "validation_failures": [{
-                    "code": "disk_preflight",
-                    "message": f"Product needs about {disk_required / 1024**3:.1f} GiB but only {disk_free / 1024**3:.1f} GiB is free",
-                    "overrideable": True,
-                }],
+                "validation_failures": [failure],
             })
-        _quarantine_candidate_dir(candidate_dir, requested_ortho.parent, "disk_preflight")
-        print(
-            f"[ortho] DISK PREFLIGHT FAILED: need {disk_required / 1024**3:.1f} GiB, "
-            f"only {disk_free / 1024**3:.1f} GiB is free"
+        _write_stage_result(
+            debug_dir, status="action_required", code="ortho.disk_budget", summary=summary,
+            category="resource_preflight", exit_code=3, evidence=disk_preflight, retryable=True,
+            actions=[{"code": "free_disk", "label": "Free storage and retry"}],
         )
+        _quarantine_candidate_dir(candidate_dir, requested_ortho.parent, "disk_preflight")
+        print(f"[ortho] DISK PREFLIGHT: {summary}")
         return 3
+    print(
+        f"[ortho] renderer {memory_preflight['renderer']} with {tile_rows}-row windows; "
+        f"estimated RAM {memory_estimate / 1024**3:.1f} GiB / {memory_budget / 1024**3:.1f} GiB budget, "
+        f"temporary disk {disk_required / 1024**3:.1f} GiB"
+    )
 
-    wta = args.blend in ("wta", "wta-consensus")
-    consensus = args.blend == "wta-consensus"
-    if wta:
-        # Winner-take-all: track the best (most-nadir) view's colour per cell and
-        # the runner-up for seam/misregistration diagnostics — never average views.
-        best_rgb = np.zeros((H, W, 3), dtype=np.float32)
-        best_w = np.zeros((H, W), dtype=np.float32)
-        best_id = np.full((H, W), -1, dtype=np.int16)
-        second_rgb = np.zeros((H, W, 3), dtype=np.float32)
-        second_w = np.zeros((H, W), dtype=np.float32)
-        second_id = np.full((H, W), -1, dtype=np.int16)
-        if consensus:
-            # Feathered multi-view mean, used ONLY as a consensus reference for
-            # seam placement — never as output colour (that would smear).
-            cons_rgb = np.zeros((H, W, 3), dtype=np.float32)
-            cons_w = np.zeros((H, W), dtype=np.float32)
+    # -- 2. DSM: bounded interpolation, preserving unsupported cells as nodata --
+    z_raw_value = band.ReadAsArray()
+    if z_raw_value is None:
+        raise RuntimeError("GDAL could not read the raw DSM band")
+    z_raw = z_raw_value.astype(np.float32)
+    nodata = band.GetNoDataValue()
+    mask_flags = int(band.GetMaskFlags())
+    validity_mask_value = None
+    if not (mask_flags & int(gdal.GMF_ALL_VALID)):
+        validity_mask_value = band.GetMaskBand().ReadAsArray()
+        if validity_mask_value is None:
+            raise RuntimeError("GDAL could not read the raw DSM validity mask")
+    nodata_mask = _raw_dsm_nodata_mask(
+        z_raw,
+        nodata_value=nodata,
+        validity_mask=validity_mask_value,
+    )
+    raw_support = ~nodata_mask
+    invalid_by_gdal_mask_count = (
+        int(np.count_nonzero(np.asarray(validity_mask_value) == 0))
+        if validity_mask_value is not None else 0
+    )
+    dsm_cell_m = max(abs(float(gt[1])), abs(float(gt[5])), 1e-6)
+    z_dsm, selected_fill_distance_m = adaptive_fill_holes(
+        z_raw,
+        nodata_mask,
+        cell_size_m=dsm_cell_m,
+        requested_distance_m=args.dsm_fill_distance_m,
+    )
+    finite_raw_elevations = z_raw[raw_support]
+    if finite_raw_elevations.size:
+        support_plane_z = float(np.median(finite_raw_elevations))
     else:
-        sum_rgb = np.zeros((H, W, 3), dtype=np.float32)
-        sum_w = np.zeros((H, W), dtype=np.float32)
-    overlap = np.zeros((H, W), dtype=np.uint8)
-    union_mask = np.zeros((H, W), dtype=bool)
-
+        camera_elevations = [float(image["center"][2]) for image in images if np.isfinite(image["center"][2])]
+        support_plane_z = float(np.median(camera_elevations)) - 1.0 if camera_elevations else 0.0
+    footprint_diagnostics: dict[str, object] = {}
+    support_domain, usable_support_footprints = _registered_camera_footprint_union_mask(
+        images,
+        cams,
+        z_plane=support_plane_z,
+        geotransform=tuple(float(value) for value in gt),
+        shape=z_raw.shape,
+        diagnostics=footprint_diagnostics,
+    )
+    support_domain_cell_count = int(np.count_nonzero(support_domain))
+    footprint_evidence = {
+        "support_denominator": "registered_camera_footprint_union_cells",
+        "support_mask": "registered_camera_footprint_union_at_dsm_resolution",
+        "footprint_union_cell_count": support_domain_cell_count,
+        "full_extent_cell_count": int(z_raw.size),
+        "raw_supported_cell_count_full_extent": int(np.count_nonzero(raw_support)),
+        "support_plane_z_m": support_plane_z,
+        "gdal_mask_flags": mask_flags,
+        "gdal_validity_mask_applied": validity_mask_value is not None,
+        "gdal_mask_invalid_cell_count": invalid_by_gdal_mask_count,
+        **footprint_diagnostics,
+    }
+    if usable_support_footprints != len(images):
+        summary = (
+            f"Only {usable_support_footprints}/{len(images)} registered camera footprints are usable; "
+            "support coverage would otherwise use an incomplete denominator"
+        )
+        failure = {
+            "code": "camera_footprint_incomplete",
+            "message": summary,
+            "overrideable": False,
+        }
+        if debug_dir:
+            _write_json_atomic(debug_dir / "stats.json", {
+                "schema": "dronesuit.ortho-stats/v2", "dataset_fingerprint": dataset_fingerprint,
+                "canvas_px": [W, H], "memory_preflight": memory_preflight,
+                "dsm_support_measurement": footprint_evidence,
+                "validation_failures": [failure],
+            })
+        _write_stage_result(
+            debug_dir, status="rejected", code="ortho.camera_footprint_incomplete", summary=summary,
+            category="structural_validation", exit_code=2, evidence=footprint_evidence,
+            retryable=True, overrideable=False,
+            actions=[{"code": "fresh_rebuild", "label": "Rebuild camera geometry from photos"}],
+        )
+        _quarantine_candidate_dir(candidate_dir, requested_ortho.parent, "camera_footprint_incomplete")
+        print(f"[ortho] VALIDATION FAILED: {summary}")
+        return 2
+    if support_domain_cell_count == 0:
+        summary = "DSM support cannot be validated because registered camera footprints do not overlap its grid"
+        failure = {
+            "code": "dsm_support_domain",
+            "message": summary,
+            "overrideable": False,
+        }
+        if debug_dir:
+            _write_json_atomic(debug_dir / "stats.json", {
+                "schema": "dronesuit.ortho-stats/v2", "dataset_fingerprint": dataset_fingerprint,
+                "canvas_px": [W, H], "memory_preflight": memory_preflight,
+                "dsm_support_measurement": footprint_evidence,
+                "validation_failures": [failure],
+            })
+        _write_stage_result(
+            debug_dir, status="rejected", code="ortho.dsm_support_domain", summary=summary,
+            category="structural_validation", exit_code=2, evidence=footprint_evidence,
+            retryable=True, overrideable=False,
+            actions=[{"code": "fresh_rebuild", "label": "Rebuild camera geometry from photos"}],
+        )
+        _quarantine_candidate_dir(candidate_dir, requested_ortho.parent, "dsm_support_domain")
+        print(f"[ortho] VALIDATION FAILED: {summary}")
+        return 2
+    z_dsm, selected_fill_distance_m, coverage_preflight = _evaluate_bounded_fill_for_coverage(
+        z_raw,
+        nodata_mask,
+        z_dsm,
+        support_domain,
+        cell_size_m=dsm_cell_m,
+        initial_fill_distance_m=selected_fill_distance_m,
+        automatic_fill=not fill_option_was_supplied,
+        required_coverage_fraction=float(args.min_coverage),
+    )
+    bounded_support = np.isfinite(z_dsm)
+    support_measurement = _dsm_support_metrics(
+        raw_support,
+        bounded_support,
+        support_domain,
+        geotransform=tuple(float(value) for value in gt),
+    )
+    support_measurement.update({
+        **footprint_evidence,
+        "coverage_preflight": coverage_preflight,
+    })
+    dsm_fill_frac = float(support_measurement["raw_support_fraction"])
+    bounded_support_frac = float(support_measurement["bounded_support_fraction"])
+    raw_support_full_extent_frac = float(support_measurement["raw_support_fraction_full_extent"])
+    bounded_support_full_extent_frac = float(support_measurement["bounded_support_fraction_full_extent"])
+    surface_integrity = fragmentation_metrics(
+        bounded_support,
+        support_domain,
+        pixel_size_m=dsm_cell_m,
+    )
+    support_measurement["bounded_surface_integrity"] = surface_integrity
+    support_measurement["metric_definition_version"] = METRIC_DEFINITION_VERSION
+    recovery_surface_integrity: dict[str, object] | None = None
+    recovery_fill_distance_m: float | None = None
+    recovery_bounded_support: np.ndarray | None = None
+    if (
+        not fill_option_was_supplied
+        and selected_fill_distance_m < 6.0
+        and (
+            surface_integrity["status"] == "fragmented"
+            or coverage_preflight.get("recovery_fill_distance_m") is not None
+        )
+    ):
+        recovery_surface, recovery_fill_distance_m = adaptive_fill_holes(
+            z_raw,
+            nodata_mask,
+            cell_size_m=dsm_cell_m,
+            requested_distance_m=6.0,
+        )
+        recovery_bounded_support = np.isfinite(recovery_surface)
+        recovery_surface_integrity = fragmentation_metrics(
+            recovery_bounded_support,
+            support_domain,
+            pixel_size_m=dsm_cell_m,
+        )
+        support_measurement["maximum_automatic_fill_surface_integrity"] = recovery_surface_integrity
+        del recovery_surface
+    if debug_dir:
+        support_driver = gdal.GetDriverByName("GTiff")
+        if support_driver is None:
+            raise RuntimeError("GDAL GTiff driver is unavailable for support diagnostics")
+        support_metadata = {
+            "DRONESUIT_MASK_SEMANTICS": "DIRECT_DENSE_RECONSTRUCTION_SUPPORT",
+            "DRONESUIT_METRIC_DEFINITION_VERSION": METRIC_DEFINITION_VERSION,
+        }
+        _write_debug_raster_atomic(
+            support_driver,
+            debug_dir / "dsm_expected_footprint.tif",
+            np.where(support_domain, 1, 0).astype(np.uint8),
+            gdal.GDT_Byte,
+            dsm_output_gt,
+            output_projection,
+            nodata=0,
+            description="Registered-camera projected footprint used as the DSM support denominator",
+            metadata={
+                "DRONESUIT_MASK_SEMANTICS": "REGISTERED_CAMERA_FOOTPRINT_UNION",
+                "DRONESUIT_METRIC_DEFINITION_VERSION": METRIC_DEFINITION_VERSION,
+            },
+        )
+        _write_debug_raster_atomic(
+            support_driver,
+            debug_dir / "dsm_raw_support.tif",
+            np.where(raw_support, 1, 0).astype(np.uint8),
+            gdal.GDT_Byte,
+            dsm_output_gt,
+            output_projection,
+            nodata=0,
+            description="Direct dense-reconstruction DSM support: 1=supported, 0=unsupported",
+            metadata=support_metadata,
+        )
+        _write_debug_raster_atomic(
+            support_driver,
+            debug_dir / "dsm_bounded_support.tif",
+            np.where(bounded_support, 1, 0).astype(np.uint8),
+            gdal.GDT_Byte,
+            dsm_output_gt,
+            output_projection,
+            nodata=0,
+            description="Bounded DSM support: 1=direct or distance-bounded interpolation, 0=unsupported",
+            metadata={
+                "DRONESUIT_MASK_SEMANTICS": "BOUNDED_DSM_SUPPORT",
+                "DRONESUIT_FILL_DISTANCE_M": f"{selected_fill_distance_m:g}",
+                "DRONESUIT_METRIC_DEFINITION_VERSION": METRIC_DEFINITION_VERSION,
+            },
+        )
+        if recovery_bounded_support is not None and recovery_fill_distance_m is not None:
+            _write_debug_raster_atomic(
+                support_driver,
+                debug_dir / "dsm_bounded_support_automatic_max.tif",
+                np.where(recovery_bounded_support, 1, 0).astype(np.uint8),
+                gdal.GDT_Byte,
+                dsm_output_gt,
+                output_projection,
+                nodata=0,
+                description="Maximum automatic bounded DSM support diagnostic",
+                metadata={
+                    "DRONESUIT_MASK_SEMANTICS": "BOUNDED_DSM_SUPPORT_DIAGNOSTIC",
+                    "DRONESUIT_FILL_DISTANCE_M": f"{recovery_fill_distance_m:g}",
+                    "DRONESUIT_METRIC_DEFINITION_VERSION": METRIC_DEFINITION_VERSION,
+                },
+            )
+        _write_debug_raster_atomic(
+            support_driver,
+            debug_dir / "dsm_support_origin.tif",
+            np.where(raw_support, 1, np.where(bounded_support, 2, 0)).astype(np.uint8),
+            gdal.GDT_Byte,
+            dsm_output_gt,
+            output_projection,
+            nodata=0,
+            description="DSM support origin: 1=direct reconstruction, 2=bounded interpolation, 0=unsupported",
+            metadata={
+                "DRONESUIT_MASK_SEMANTICS": "DSM_SUPPORT_ORIGIN",
+                "DRONESUIT_CLASS_1": "DIRECT_RECONSTRUCTION",
+                "DRONESUIT_CLASS_2": "BOUNDED_INTERPOLATION",
+                "DRONESUIT_METRIC_DEFINITION_VERSION": METRIC_DEFINITION_VERSION,
+            },
+        )
+    if coverage_preflight["decision"] == "automatic_6m_eligible_explicit_confirmation_required":
+        print(f"[ortho] COVERAGE RECOVERY AVAILABLE: {coverage_preflight['reason']}")
+    support_failures: list[dict] = []
+    if dsm_fill_frac < args.min_dsm_raw_support and not _override_enabled(overrides, "dsm_raw_support"):
+        support_failures.append({
+            "code": "dsm_raw_support",
+            "message": (
+                "source DSM support within the registered-camera footprint union "
+                f"{dsm_fill_frac:.1%} < required {args.min_dsm_raw_support:.0%}"
+            ),
+            "overrideable": True,
+        })
+    if bounded_support_frac < args.min_dsm_support and not _override_enabled(overrides, "dsm_support"):
+        support_failures.append({
+            "code": "dsm_support",
+            "message": (
+                "bounded DSM support within the registered-camera footprint union "
+                f"{bounded_support_frac:.1%} < required {args.min_dsm_support:.0%}"
+            ),
+            "overrideable": True,
+        })
+    surface_fragmentation_overridden = _override_enabled(overrides, "dsm_support_fragmentation")
+    if surface_integrity["status"] == "fragmented" and not surface_fragmentation_overridden:
+        support_failures.append({
+            "code": "dsm_support_fragmentation",
+            "message": (
+                "bounded DSM support remains spatially fragmented: "
+                f"{float(surface_integrity['internal_nodata_fraction']):.1%} internal NoData, "
+                f"largest internal unsupported area "
+                f"{float(surface_integrity['largest_internal_hole_area_m2']):,.1f} m2"
+            ),
+            "overrideable": True,
+            "evidence": surface_integrity,
+        })
+    if support_failures:
+        continuity_recovery_available = bool(
+            len(support_failures) == 1
+            and support_failures[0].get("code") == "dsm_support_fragmentation"
+            and recovery_surface_integrity is not None
+            and recovery_surface_integrity.get("status") == "passed"
+            and recovery_fill_distance_m is not None
+        )
+        summary = "Dense surface support is insufficient: " + "; ".join(
+            failure["message"] for failure in support_failures
+        )
+        evidence = {
+            "raw_support_fraction": dsm_fill_frac,
+            "required_raw_support_fraction": args.min_dsm_raw_support,
+            "bounded_support_fraction": bounded_support_frac,
+            "required_bounded_support_fraction": args.min_dsm_support,
+            "fill_distance_m": selected_fill_distance_m,
+            "fill_distance_mode": "explicit" if args.dsm_fill_distance_m > 0 else "automatic",
+            "dsm_px": [ds.RasterXSize, ds.RasterYSize],
+            "failures": support_failures,
+            "surface_integrity": surface_integrity,
+            "maximum_automatic_fill_surface_integrity": recovery_surface_integrity,
+            **support_measurement,
+        }
+        if debug_dir:
+            _write_json_atomic(debug_dir / "stats.json", {
+                "schema": "dronesuit.ortho-stats/v2", "dataset_fingerprint": dataset_fingerprint,
+                "canvas_px": [W, H], "memory_preflight": memory_preflight,
+                "dsm_raw_fill_fraction": round(dsm_fill_frac, 4),
+                "dsm_bounded_support_fraction": round(bounded_support_frac, 4),
+                "dsm_raw_fill_fraction_full_extent": round(raw_support_full_extent_frac, 4),
+                "dsm_bounded_support_fraction_full_extent": round(bounded_support_full_extent_frac, 4),
+                "dsm_fill_distance_m": selected_fill_distance_m,
+                "dsm_fill_distance_mode": "explicit" if fill_option_was_supplied else "automatic",
+                "dsm_support_measurement": support_measurement,
+                "dsm_coverage_preflight": coverage_preflight,
+                "validation_failures": support_failures,
+            })
+        _write_stage_result(
+            debug_dir,
+            status="action_required" if continuity_recovery_available else "rejected",
+            code=(
+                "ortho.surface_continuity_recovery_available"
+                if continuity_recovery_available else "ortho.dsm_support"
+            ),
+            summary=summary,
+            category="operator_action" if continuity_recovery_available else "quality_preflight",
+            exit_code=3 if continuity_recovery_available else 2,
+            evidence=evidence,
+            retryable=True,
+            overrideable=True,
+            actions=[
+                {"code": "review_dense_surface", "label": "Review dense surface evidence"},
+                *(
+                    [{
+                        "code": "retry_with_dsm_fill_distance",
+                        "label": f"Resume raster stages with {recovery_fill_distance_m:g} m DSM fill",
+                        "dsm_fill_distance_m": recovery_fill_distance_m,
+                        "resume_mode": "resume_post_dense",
+                    }]
+                    if continuity_recovery_available else []
+                ),
+                {"code": "fresh_rebuild", "label": "Rebuild dense surface from photos"},
+            ],
+        )
+        _quarantine_candidate_dir(candidate_dir, requested_ortho.parent, "dsm_support")
+        print(f"[ortho] QUALITY PREFLIGHT: {summary}")
+        return 3 if continuity_recovery_available else 2
+    if not bool(coverage_preflight["render_warranted"]):
+        coverage_preflight["overridden"] = _override_enabled(overrides, "coverage")
+        if not coverage_preflight["overridden"]:
+            summary = "Rendering skipped because DSM support cannot meet the coverage gate: " + str(
+                coverage_preflight["reason"]
+            )
+            failure = {
+                "code": "coverage",
+                "message": summary,
+                "overrideable": True,
+                "overridden": False,
+            }
+            evidence = {
+                **support_measurement,
+                "required_coverage_fraction": float(args.min_coverage),
+                "fill_distance_m": selected_fill_distance_m,
+                "fill_distance_mode": "explicit" if fill_option_was_supplied else "automatic",
+                "failures": [failure],
+            }
+            if debug_dir:
+                _write_json_atomic(debug_dir / "stats.json", {
+                    "schema": "dronesuit.ortho-stats/v2",
+                    "dataset_fingerprint": dataset_fingerprint,
+                    "canvas_px": [W, H],
+                    "memory_preflight": memory_preflight,
+                    "required_coverage_fraction": round(float(args.min_coverage), 4),
+                    "dsm_raw_fill_fraction": round(dsm_fill_frac, 4),
+                    "dsm_bounded_support_fraction": round(bounded_support_frac, 4),
+                    "dsm_raw_fill_fraction_full_extent": round(raw_support_full_extent_frac, 4),
+                    "dsm_bounded_support_fraction_full_extent": round(bounded_support_full_extent_frac, 4),
+                    "dsm_fill_distance_m": selected_fill_distance_m,
+                    "dsm_fill_distance_mode": "explicit" if fill_option_was_supplied else "automatic",
+                    "dsm_support_measurement": support_measurement,
+                    "dsm_coverage_preflight": coverage_preflight,
+                    "validation_failures": [failure],
+                })
+            recovery_available = bool(coverage_preflight.get("recovery_technically_eligible"))
+            actions = [{"code": "review_dense_surface", "label": "Review unsupported surface area"}]
+            if recovery_available:
+                actions.append({
+                    "code": "retry_with_dsm_fill_distance",
+                    "label": "Resume raster stages with 6 m DSM fill",
+                    "dsm_fill_distance_m": 6.0,
+                    "resume_mode": "resume_post_dense",
+                })
+            elif fill_option_was_supplied:
+                actions.insert(1, {
+                    "code": "adjust_dsm_fill_distance",
+                    "label": "Choose another DSM fill distance and retry",
+                })
+            actions.append({"code": "fresh_rebuild", "label": "Rebuild dense surface from photos"})
+            coverage_exit_code = 3 if recovery_available else 2
+            _write_stage_result(
+                debug_dir,
+                status="action_required" if recovery_available else "rejected",
+                code="ortho.coverage_recovery_available" if recovery_available else "ortho.coverage_unachievable",
+                summary=summary,
+                category="operator_action" if recovery_available else "quality_preflight",
+                exit_code=coverage_exit_code,
+                evidence=evidence,
+                retryable=True,
+                overrideable=True, actions=actions,
+            )
+            _quarantine_candidate_dir(candidate_dir, requested_ortho.parent, "coverage_unachievable")
+            print(f"[ortho] COVERAGE PREFLIGHT: {summary}")
+            return coverage_exit_code
+        print(
+            "[ortho] COVERAGE PREFLIGHT OVERRIDE: proceeding despite upper bound "
+            f"{float(coverage_preflight['selected_max_achievable_coverage_fraction']):.1%} below "
+            f"{float(args.min_coverage):.0%}"
+        )
+    level = 0 if args.no_dsm_smooth else args.dsm_smooth_level
+    if level >= 1:
+        zp = np.pad(z_dsm, 1, mode="edge")
+        stack = np.stack([zp[dy:dy + z_dsm.shape[0], dx:dx + z_dsm.shape[1]] for dy in range(3) for dx in range(3)])
+        with warnings.catch_warnings(), np.errstate(all="ignore"):
+            warnings.simplefilter("ignore", category=RuntimeWarning)
+            z_dsm = np.nanmedian(stack, axis=0).astype(np.float32)
+        z_dsm[~bounded_support] = np.nan
+    for _ in range(0 if level < 2 else (1 if level == 2 else 3)):
+        zp2 = np.pad(z_dsm, 2, mode="edge")
+        acc = np.zeros_like(z_dsm, dtype=np.float32)
+        counts = np.zeros_like(z_dsm, dtype=np.float32)
+        for dy in range(5):
+            for dx in range(5):
+                sample = zp2[dy:dy + z_dsm.shape[0], dx:dx + z_dsm.shape[1]]
+                finite = np.isfinite(sample)
+                acc += np.where(finite, sample, 0.0)
+                counts += finite
+        z_dsm = np.where(counts > 0, acc / np.maximum(counts, 1), np.nan).astype(np.float32)
+        z_dsm[~bounded_support] = np.nan
+    print(
+        f"[ortho] DSM {z_dsm.shape[1]}x{z_dsm.shape[0]} @ {gt[1]:g}m, "
+        f"footprint-domain raw support {dsm_fill_frac:.1%}, bounded support {bounded_support_frac:.1%}; "
+        f"full-extent raw support {raw_support_full_extent_frac:.1%}, "
+        f"bounded support {bounded_support_full_extent_frac:.1%} "
+        f"({selected_fill_distance_m:g}m interpolation, "
+        f"{'explicit' if args.dsm_fill_distance_m > 0 else 'automatic'}, smooth level {level})"
+    )
     if not np.isfinite(z_dsm).any():
+        _write_stage_result(
+            debug_dir, status="rejected", code="ortho.dsm_no_support",
+            summary="DSM contains no measured or bounded-interpolation support",
+            category="structural_validation", exit_code=2,
+        )
         _quarantine_candidate_dir(candidate_dir, requested_ortho.parent, "dsm_no_support")
         print("[ortho] VALIDATION FAILED: DSM contains no measured or bounded-interpolation support")
         return 2
+
+    drv = gdal.GetDriverByName("GTiff")
+    if drv is None:
+        raise RuntimeError("GDAL GTiff driver is unavailable")
+    out_dsm = drv.Create(str(candidate_dsm), z_dsm.shape[1], z_dsm.shape[0], 1, gdal.GDT_Float32,
+                         options=["COMPRESS=LZW", "TILED=YES"])
+    if out_dsm is None:
+        raise RuntimeError("GDAL could not create the candidate DSM")
+    out_dsm.SetGeoTransform(dsm_output_gt)
+    if output_projection:
+        out_dsm.SetProjection(output_projection)
+    out_dsm.SetMetadataItem("AREA_OR_POINT", "Area")
+    if georef_manifest is not None:
+        out_dsm.SetMetadataItem("DRONESUIT_GEOREFERENCE_SCHEMA", georef_manifest["schema"])
+        out_dsm.SetMetadataItem("DRONESUIT_EPSG", str(georef_manifest["epsg"]))
+        out_dsm.SetMetadataItem("DRONESUIT_VERTICAL_OFFSET_M", f"{georef_manifest['anchor']['z']:.12g}")
+    dsm_band = out_dsm.GetRasterBand(1)
+    dsm_band.SetNoDataValue(-9999.0)
+    dsm_band.SetUnitType("m")
+    dsm_band.SetDescription("DSM elevation")
+    vertical_offset = float(georef_manifest["anchor"]["z"]) if georef_manifest is not None else 0.0
+    finite_dsm = np.isfinite(z_dsm)
+    published_dsm = np.full(z_dsm.shape, -9999.0, dtype=np.float32)
+    published_dsm[finite_dsm] = z_dsm[finite_dsm] + vertical_offset
+    dsm_band.WriteArray(published_dsm)
+    out_dsm.FlushCache()
+    out_dsm = None
+    del published_dsm, finite_dsm, z_raw_value, z_raw
+
+    wta = args.blend in ("wta", "wta-consensus")
+    consensus = args.blend == "wta-consensus"
+    store = _ArrayStore(candidate_dir / "render-scratch", disk_backed=disk_backed)
+    _ACTIVE_ARRAY_STORE = store
+    if wta:
+        # Winner-take-all: track the best (most-nadir) view's colour per cell and
+        # the runner-up for seam/misregistration diagnostics — never average views.
+        best_rgb = store.allocate("best_rgb", (H, W, 3), np.float32)
+        best_w = store.allocate("best_w", (H, W), np.float32)
+        best_id = store.allocate("best_id", (H, W), np.int16, -1)
+        second_rgb = store.allocate("second_rgb", (H, W, 3), np.float32)
+        second_w = store.allocate("second_w", (H, W), np.float32)
+        second_id = store.allocate("second_id", (H, W), np.int16, -1)
+        if consensus:
+            # Feathered multi-view mean, used ONLY as a consensus reference for
+            # seam placement — never as output colour (that would smear).
+            cons_rgb = store.allocate("cons_rgb", (H, W, 3), np.float32)
+            cons_w = store.allocate("cons_w", (H, W), np.float32)
+    else:
+        sum_rgb = store.allocate("sum_rgb", (H, W, 3), np.float32)
+        sum_w = store.allocate("sum_w", (H, W), np.float32)
+    overlap = store.allocate("overlap", (H, W), np.uint8)
+    union_mask = store.allocate("union_mask", (H, W), np.bool_)
+    footprint_overlap = store.allocate("footprint_overlap", (H, W), np.uint8)
     z_med = float(np.nanmedian(z_dsm))
 
     # -- 4a. Exposure pre-pass: per-image gain vs global median ---------------
@@ -677,8 +2094,11 @@ def main() -> int:
             stats_images.append({"name": img["name"], "sampled_px": 0, "note": "degenerate footprint"})
             continue
         footprints.append({"name": img["name"], "quad": quad.tolist()})
-        quad_px = np.stack([(quad[:, 0] - xmin) / res, (ymax - quad[:, 1]) / res], axis=1)
-        rasterize_quad(union_mask, quad_px)
+        quad_px = np.stack([
+            (quad[:, 0] - xmin) / res - 0.5,
+            (ymax - quad[:, 1]) / res - 0.5,
+        ], axis=1)
+        rasterize_quad(union_mask, quad_px, count_mask=footprint_overlap)
 
         pad = 10.0  # metres beyond the flat-plane footprint (terrain relief)
         c0 = max(0, int((quad[:, 0].min() - pad - xmin) / res))
@@ -689,127 +2109,157 @@ def main() -> int:
             stats_images.append({"name": img["name"], "sampled_px": 0, "note": "footprint outside canvas"})
             continue
 
-        cols = np.arange(c0, c1, dtype=np.float32)
-        rows = np.arange(r0, r1, dtype=np.float32)
-        Xg = xmin + (cols + 0.5) * res
-        Yg = ymax - (rows + 0.5) * res
-        XX, YY = np.meshgrid(Xg, Yg)
-        # Z from the continuous DSM (bilinear in DSM pixel space)
-        dsm_px = (XX - gt[0]) / gt[1]
-        dsm_py = (YY - gt[3]) / gt[5]
-        ZZ = bilinear(z_dsm, dsm_px, dsm_py)
-
         R, t = img["R"], img["t"]
-        Pc_x = R[0, 0] * XX + R[0, 1] * YY + R[0, 2] * ZZ + t[0]
-        Pc_y = R[1, 0] * XX + R[1, 1] * YY + R[1, 2] * ZZ + t[1]
-        Pc_z = R[2, 0] * XX + R[2, 1] * YY + R[2, 2] * ZZ + t[2]
-        in_front = np.isfinite(ZZ) & np.isfinite(Pc_z) & (Pc_z > 0.1)
-        with np.errstate(divide="ignore", invalid="ignore"):
-            xn = Pc_x / Pc_z
-            yn = Pc_y / Pc_z
-            # Forward radial distortion (SIMPLE_RADIAL/RADIAL) so the ORIGINAL
-            # full-resolution photos can be sampled directly — texture is
-            # resampled exactly once, at final export resolution.
-            if cam["k1"] != 0.0 or cam["k2"] != 0.0:
-                r2 = xn * xn + yn * yn
-                factor = 1.0 + cam["k1"] * r2 + cam["k2"] * r2 * r2
-                xn = xn * factor
-                yn = yn * factor
-            u = cam["fx"] * xn + cam["cx"]
-            v = cam["fy"] * yn + cam["cy"]
-        inside_projected = in_front & (u >= 0) & (u <= cam["w"] - 1) & (v >= 0) & (v <= cam["h"] - 1)
-        inside = camera_visibility_mask(
-            u,
-            v,
-            Pc_z,
-            inside_projected,
-            cam["w"],
-            cam["h"],
-            bin_size=max(1, args.visibility_bin),
-            tolerance_m=max(0.0, args.visibility_tolerance_m),
-        )
-        n_sampled = int(inside.sum())
-        if n_sampled == 0:
+        cols = np.arange(c0, c1, dtype=np.float32)
+        Xg = xmin + (cols + 0.5) * res
+
+        def project_rows(row_start: int, row_stop: int):
+            rows = np.arange(row_start, row_stop, dtype=np.float32)
+            Yg = ymax - (rows + 0.5) * res
+            XX, YY = np.meshgrid(Xg, Yg)
+            dsm_px = (XX - gt[0]) / gt[1]
+            dsm_py = (YY - gt[3]) / gt[5]
+            ZZ = bilinear(z_dsm, dsm_px, dsm_py)
+            Pc_x = R[0, 0] * XX + R[0, 1] * YY + R[0, 2] * ZZ + t[0]
+            Pc_y = R[1, 0] * XX + R[1, 1] * YY + R[1, 2] * ZZ + t[1]
+            Pc_z = R[2, 0] * XX + R[2, 1] * YY + R[2, 2] * ZZ + t[2]
+            in_front = np.isfinite(ZZ) & np.isfinite(Pc_z) & (Pc_z > 0.1)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                xn = Pc_x / Pc_z
+                yn = Pc_y / Pc_z
+                if cam["k1"] != 0.0 or cam["k2"] != 0.0:
+                    radial2 = xn * xn + yn * yn
+                    factor = 1.0 + cam["k1"] * radial2 + cam["k2"] * radial2 * radial2
+                    xn = xn * factor
+                    yn = yn * factor
+                u = cam["fx"] * xn + cam["cx"]
+                v = cam["fy"] * yn + cam["cy"]
+            projected = in_front & (u >= 0) & (u <= cam["w"] - 1) & (v >= 0) & (v <= cam["h"] - 1)
+            return XX, YY, ZZ, u, v, Pc_z, projected
+
+        # First pass builds one source-image z-buffer across every output tile.
+        # This keeps the original visibility semantics while bounding RAM.
+        visibility_bin = max(1, args.visibility_bin)
+        grid_w = max(1, int(math.ceil(cam["w"] / visibility_bin)))
+        grid_h = max(1, int(math.ceil(cam["h"] / visibility_bin)))
+        z_buffer = np.full(grid_w * grid_h, np.inf, dtype=np.float32)
+        projected_total = 0
+        for rr0 in range(r0, r1, tile_rows):
+            rr1 = min(r1, rr0 + tile_rows)
+            _, _, _, u, v, Pc_z, projected = project_rows(rr0, rr1)
+            projected_total += int(projected.sum())
+            if projected.any():
+                ix = np.clip((u[projected] / visibility_bin).astype(np.int64), 0, grid_w - 1)
+                iy = np.clip((v[projected] / visibility_bin).astype(np.int64), 0, grid_h - 1)
+                np.minimum.at(z_buffer, iy * grid_w + ix, Pc_z[projected].astype(np.float32))
+        if projected_total == 0:
             stats_images.append({"name": img["name"], "sampled_px": 0, "note": "no cells project inside frame"})
             continue
 
         d = gdal.Open(str(path))
-        rgb = np.transpose(d.ReadAsArray()[:3], (1, 2, 0)).astype(np.float32)
+        if d is None:
+            stats_images.append({"name": img["name"], "sampled_px": 0, "note": "image unreadable by GDAL"})
+            continue
+        source = d.ReadAsArray()
+        if source is None or source.ndim != 3 or source.shape[0] < 3:
+            stats_images.append({"name": img["name"], "sampled_px": 0, "note": "image has fewer than three readable bands"})
+            continue
+        rgb = np.transpose(source[:3], (1, 2, 0)).astype(np.float32)
+        del source
         gain = 1.0
         if img["name"] in means and means[img["name"]] > 1:
             gain = float(np.clip(global_med / means[img["name"]], 0.8, 1.25))
-
-        uu = np.where(inside, u, 0).astype(np.float32)
-        vv = np.where(inside, v, 0).astype(np.float32)
-        colors = bilinear(rgb, uu, vv) * gain
-        # Geometry/quality weight: incidence angle plus distance from the source
-        # image edge. Hidden DSM cells were already removed by the z-buffer above.
         C = img["center"]
-        view_distance = np.sqrt((XX - C[0]) ** 2 + (YY - C[1]) ** 2 + (ZZ - C[2]) ** 2)
-        cos_incidence = np.clip(np.abs(C[2] - ZZ) / np.maximum(view_distance, 1e-3), 0.0, 1.0)
-        edge_x = 1.0 - np.abs((u - cam["cx"]) / max(cam["w"] * 0.5, 1.0))
-        edge_y = 1.0 - np.abs((v - cam["cy"]) / max(cam["h"] * 0.5, 1.0))
-        edge_quality = np.clip(np.minimum(edge_x, edge_y), 0.0, 1.0)
-        quality = cos_incidence ** 4 * (0.15 + 0.85 * edge_quality ** 2)
-        wgt = np.where(inside, quality, 0.0).astype(np.float32)
-
-        sl = (slice(r0, r1), slice(c0, c1))
-        if wta:
-            b_w = best_w[sl]
-            b_rgb = best_rgb[sl]
-            s_w = second_w[sl]
-            s_rgb = second_rgb[sl]
-            bid = best_id[sl]
-            sid = second_id[sl]
-            better = wgt > b_w
-            demoted = better & (b_w > 0)
-            s_rgb[demoted] = b_rgb[demoted]
-            s_w[demoted] = b_w[demoted]
-            sid[demoted] = bid[demoted]
-            sec_better = ~better & (wgt > s_w) & (wgt > 0)
-            s_rgb[sec_better] = colors[sec_better]
-            s_w[sec_better] = wgt[sec_better]
-            sid[sec_better] = idx
-            b_rgb[better] = colors[better]
-            b_w[better] = wgt[better]
-            bid[better] = idx
-            best_id[sl] = bid
-            second_id[sl] = sid
-            best_rgb[sl] = b_rgb
-            best_w[sl] = b_w
-            second_rgb[sl] = s_rgb
-            second_w[sl] = s_w
-            if consensus:
-                cons_rgb[sl] += colors * wgt[..., None]
-                cons_w[sl] += wgt
-        else:
-            w_feather = wgt
-            sum_rgb[sl] += colors * w_feather[..., None]
-            sum_w[sl] += w_feather
-        overlap[sl] = np.minimum(
-            overlap[sl].astype(np.uint16) + inside.astype(np.uint16),
-            255,
-        ).astype(np.uint8)
+        sampled_total = 0
+        occluded_total = 0
+        tolerance = max(0.0, args.visibility_tolerance_m)
+        for rr0 in range(r0, r1, tile_rows):
+            rr1 = min(r1, rr0 + tile_rows)
+            XX, YY, ZZ, u, v, Pc_z, projected = project_rows(rr0, rr1)
+            inside = np.zeros_like(projected, dtype=bool)
+            if projected.any():
+                ix = np.clip((u[projected] / visibility_bin).astype(np.int64), 0, grid_w - 1)
+                iy = np.clip((v[projected] / visibility_bin).astype(np.int64), 0, grid_h - 1)
+                accepted = Pc_z[projected] <= z_buffer[iy * grid_w + ix] + tolerance
+                indices = np.flatnonzero(projected)
+                inside.flat[indices[accepted]] = True
+            sampled_total += int(inside.sum())
+            occluded_total += int((projected & ~inside).sum())
+            if not inside.any():
+                continue
+            uu = np.where(inside, u, 0).astype(np.float32)
+            vv = np.where(inside, v, 0).astype(np.float32)
+            colors = bilinear(rgb, uu, vv) * gain
+            view_distance = np.sqrt((XX - C[0]) ** 2 + (YY - C[1]) ** 2 + (ZZ - C[2]) ** 2)
+            cos_incidence = np.clip(np.abs(C[2] - ZZ) / np.maximum(view_distance, 1e-3), 0.0, 1.0)
+            edge_x = 1.0 - np.abs((u - cam["cx"]) / max(cam["w"] * 0.5, 1.0))
+            edge_y = 1.0 - np.abs((v - cam["cy"]) / max(cam["h"] * 0.5, 1.0))
+            edge_quality = np.clip(np.minimum(edge_x, edge_y), 0.0, 1.0)
+            quality = cos_incidence ** 4 * (0.15 + 0.85 * edge_quality ** 2)
+            wgt = np.where(inside, quality, 0.0).astype(np.float32)
+            sl = (slice(rr0, rr1), slice(c0, c1))
+            if wta:
+                b_w = best_w[sl]
+                b_rgb = best_rgb[sl]
+                s_w = second_w[sl]
+                s_rgb = second_rgb[sl]
+                bid = best_id[sl]
+                sid = second_id[sl]
+                better = wgt > b_w
+                demoted = better & (b_w > 0)
+                s_rgb[demoted] = b_rgb[demoted]
+                s_w[demoted] = b_w[demoted]
+                sid[demoted] = bid[demoted]
+                sec_better = ~better & (wgt > s_w) & (wgt > 0)
+                s_rgb[sec_better] = colors[sec_better]
+                s_w[sec_better] = wgt[sec_better]
+                sid[sec_better] = idx
+                b_rgb[better] = colors[better]
+                b_w[better] = wgt[better]
+                bid[better] = idx
+                best_id[sl] = bid
+                second_id[sl] = sid
+                best_rgb[sl] = b_rgb
+                best_w[sl] = b_w
+                second_rgb[sl] = s_rgb
+                second_w[sl] = s_w
+                if consensus:
+                    cons_rgb[sl] += colors * wgt[..., None]
+                    cons_w[sl] += wgt
+            else:
+                sum_rgb[sl] += colors * wgt[..., None]
+                sum_w[sl] += wgt
+            overlap[sl] = np.minimum(
+                overlap[sl].astype(np.uint16) + inside.astype(np.uint16), 255,
+            ).astype(np.uint8)
+        del rgb, z_buffer
         stats_images.append({
             "name": img["name"],
-            "projected_px": int(inside_projected.sum()),
-            "sampled_px": n_sampled,
-            "occluded_px": int((inside_projected & ~inside).sum()),
+            "projected_px": projected_total,
+            "sampled_px": sampled_total,
+            "occluded_px": occluded_total,
             "gain": round(gain, 3),
         })
-        if idx % 20 == 0 or idx == len(images):
-            print(f"[ortho] warped {idx}/{len(images)} images")
+        if disk_backed and (idx % 5 == 0 or idx == len(images)):
+            store.flush(release=True)
+        print(f"[ortho] warped {idx}/{len(images)} images; current={img['name']}")
 
     # -- 5. Compose + export ------------------------------------------------------
     seam_stats: dict = {}
+    valid = store.allocate("valid", (H, W), np.bool_)
+    rgb8 = store.allocate("rgb8", (H, W, 3), np.uint8)
     if wta:
-        valid = best_w > 0
-        both_pre = valid & (second_w > 0)
-        if consensus and both_pre.any():
+        for row0, row1, _, _ in _row_windows(H, tile_rows):
+            valid[row0:row1] = best_w[row0:row1] > 0
+        both_count = sum(
+            int((valid[row0:row1] & (second_w[row0:row1] > 0)).sum())
+            for row0, row1, _, _ in _row_windows(H, tile_rows)
+        )
+        if consensus and both_count:
             # Parallax risk (Zhang 2018): relief above the broadly-smoothed surface
             # predicts relief displacement; combined below with the measured
             # misregistration to gate WHERE reselection is allowed to act harder.
-            relief = None
+            relief_dsm = None
             if args.consensus_risk_adapt:
                 zb = z_dsm.copy()
                 for _ in range(6):  # ~ heavy box smooth of the 0.5 m DSM
@@ -820,143 +2270,303 @@ def main() -> int:
                             acc3 += zp3[dy:dy + zb.shape[0], dx:dx + zb.shape[1]]
                     zb = acc3 / 25.0
                 relief_dsm = z_dsm - zb
-                gy, gx = np.mgrid[0:H, 0:W]
-                rpx = (xmin + (gx + 0.5) * res - gt[0]) / gt[1]
-                rpy = (ymax - (gy + 0.5) * res - gt[3]) / gt[5]
-                relief = bilinear(relief_dsm, rpx.astype(np.float32), rpy.astype(np.float32))
-                del gy, gx, rpx, rpy
             # Consensus reselection: where the nadir-winner's content disagrees
             # with the multi-view mean but the runner-up agrees, EXCHANGE them —
             # in spatially coherent regions only (box-blurred decision field, no
             # per-pixel speckle). Seams migrate into well-aligned content; output
             # colour still comes from a single view, so sharpness is untouched.
-            with np.errstate(divide="ignore", invalid="ignore"):
-                mean_ref = cons_rgb / np.maximum(cons_w, 1e-6)[..., None]
-            d_best = np.abs(best_rgb - mean_ref).mean(axis=2)
-            d_sec = np.abs(second_rgb - mean_ref).mean(axis=2)
-            if relief is not None:
-                # Risky = tall local relief OR strong measured view disagreement.
-                risk = (relief > 2.0) | (np.abs(best_rgb - second_rgb).mean(axis=2) > 30.0)
-                elig_ratio = np.where(risk, 0.20, 0.35).astype(np.float32)
-                swap_thresh = np.where(risk, 3.0, 6.0).astype(np.float32)
-            else:
-                elig_ratio, swap_thresh = 0.35, 6.0
-            eligible = both_pre & (second_w > elig_ratio * best_w)
-            S = np.where(eligible, d_best - d_sec, 0.0).astype(np.float32)
             k = 4  # ~1 m coherence radius at 0.12 m cells
-            csum = np.cumsum(np.cumsum(np.pad(S, ((k + 1, k), (k + 1, k))), axis=0), axis=1)
-            n = 2 * k + 1
-            S_blur = (csum[n:, n:] - csum[:-n, n:] - csum[n:, :-n] + csum[:-n, :-n]) / (n * n)
-            swap = eligible & (S_blur > swap_thresh)
-            if swap.any():
-                for arr_a, arr_b in ((best_rgb, second_rgb),):
-                    tmp = arr_a[swap].copy()
-                    arr_a[swap] = arr_b[swap]
-                    arr_b[swap] = tmp
-                tw = best_w[swap].copy(); best_w[swap] = second_w[swap]; second_w[swap] = tw
-                ti = best_id[swap].copy(); best_id[swap] = second_id[swap]; second_id[swap] = ti
-            seam_stats["consensus_swapped_fraction"] = round(float(swap.mean()), 4)
-        rgb8 = np.clip(best_rgb, 0, 255).astype(np.uint8)
-        rgb8[~valid] = 0
+            score = store.allocate("consensus_score", (H, W), np.float32)
+            eligible_map = store.allocate("consensus_eligible", (H, W), np.bool_)
+            threshold_map = store.allocate("consensus_threshold", (H, W), np.float32, 6.0)
+            full_cols = np.arange(W, dtype=np.float32)
+            relief_px = (xmin + (full_cols + 0.5) * res - gt[0]) / gt[1]
+            score_windows = list(_row_windows(H, tile_rows))
+            print(f"[ortho] optimizing seam consensus in {len(score_windows)} bounded windows")
+            for window_index, (row0, row1, _, _) in enumerate(score_windows, 1):
+                sl = slice(row0, row1)
+                both_tile = valid[sl] & (second_w[sl] > 0)
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    mean_ref = cons_rgb[sl] / np.maximum(cons_w[sl], 1e-6)[..., None]
+                d_best = np.abs(best_rgb[sl] - mean_ref).mean(axis=2)
+                d_sec = np.abs(second_rgb[sl] - mean_ref).mean(axis=2)
+                if relief_dsm is not None:
+                    rows = np.arange(row0, row1, dtype=np.float32)
+                    relief_py = (ymax - (rows + 0.5) * res - gt[3]) / gt[5]
+                    px_grid, py_grid = np.meshgrid(relief_px, relief_py)
+                    relief = bilinear(relief_dsm, px_grid, py_grid)
+                    risk = (relief > 2.0) | (np.abs(best_rgb[sl] - second_rgb[sl]).mean(axis=2) > 30.0)
+                    elig_ratio = np.where(risk, 0.20, 0.35).astype(np.float32)
+                    threshold_map[sl] = np.where(risk, 3.0, 6.0).astype(np.float32)
+                else:
+                    elig_ratio = 0.35
+                eligible_tile = both_tile & (second_w[sl] > elig_ratio * best_w[sl])
+                eligible_map[sl] = eligible_tile
+                score[sl] = np.where(eligible_tile, d_best - d_sec, 0.0).astype(np.float32)
+                print(
+                    f"[ortho] seam evidence {window_index}/{len(score_windows)} windows; "
+                    f"rows={row0 + 1}-{row1}"
+                )
+            if disk_backed:
+                store.flush(release=True)
+            swap_count = 0
+            swap_windows = list(_row_windows(H, tile_rows, halo=k))
+            for window_index, (row0, row1, outer0, outer1) in enumerate(swap_windows, 1):
+                blurred = _box_mean_2d(np.asarray(score[outer0:outer1]), k)
+                local0, local1 = row0 - outer0, row1 - outer0
+                swap = eligible_map[row0:row1] & (blurred[local0:local1] > threshold_map[row0:row1])
+                count = int(swap.sum())
+                if count:
+                    for arr_a, arr_b in ((best_rgb, second_rgb),):
+                        a = arr_a[row0:row1]
+                        b = arr_b[row0:row1]
+                        tmp = a[swap].copy()
+                        a[swap] = b[swap]
+                        b[swap] = tmp
+                    bw = best_w[row0:row1]
+                    sw = second_w[row0:row1]
+                    tmp_w = bw[swap].copy(); bw[swap] = sw[swap]; sw[swap] = tmp_w
+                    bid = best_id[row0:row1]
+                    sid = second_id[row0:row1]
+                    tmp_id = bid[swap].copy(); bid[swap] = sid[swap]; sid[swap] = tmp_id
+                swap_count += count
+                print(
+                    f"[ortho] seam selection {window_index}/{len(swap_windows)} windows; "
+                    f"rows={row0 + 1}-{row1}"
+                )
+            seam_stats["consensus_swapped_fraction"] = round(swap_count / max(1, W * H), 4)
+            if disk_backed:
+                store.flush(release=True)
+            del score, eligible_map, threshold_map
+        for row0, row1, _, _ in _row_windows(H, tile_rows):
+            tile_valid = valid[row0:row1]
+            tile_rgb = np.clip(best_rgb[row0:row1], 0, 255).astype(np.uint8)
+            tile_rgb[~tile_valid] = 0
+            rgb8[row0:row1] = tile_rgb
         # Misregistration diagnostic: where a runner-up view exists, the colour
         # difference best-vs-second measures the ghosting that AVERAGING would
         # have produced (a proxy for local parallax displacement).
-        both = valid & (second_w > 0)
-        if both.any():
-            diff = np.abs(best_rgb - second_rgb).mean(axis=2)
-            vals = diff[both]
+        diff_hist = np.zeros(2551, dtype=np.int64)
+        diff_sum = 0.0
+        diff_count = 0
+        interior_sum = boundary_sum = 0.0
+        interior_count = boundary_count = 0
+        for row0, row1, _, _ in _row_windows(H, tile_rows):
+            both_tile = valid[row0:row1] & (second_w[row0:row1] > 0)
+            diff_tile = np.abs(best_rgb[row0:row1] - second_rgb[row0:row1]).mean(axis=2)
+            values = diff_tile[both_tile]
+            if values.size:
+                diff_hist += np.histogram(values, bins=2551, range=(0.0, 255.1))[0]
+                diff_sum += float(values.sum(dtype=np.float64))
+                diff_count += int(values.size)
+            gray_tile = rgb8[row0:row1].astype(np.float32).mean(axis=2)
+            valid_tile = valid[row0:row1]
+            ids = best_id[row0:row1]
+            same = (ids[:, :-1] == ids[:, 1:]) & valid_tile[:, :-1] & valid_tile[:, 1:]
+            seam = (ids[:, :-1] != ids[:, 1:]) & valid_tile[:, :-1] & valid_tile[:, 1:] & (ids[:, :-1] >= 0) & (ids[:, 1:] >= 0)
+            gradients = np.abs(gray_tile[:, :-1] - gray_tile[:, 1:])
+            interior_sum += float(gradients[same].sum(dtype=np.float64))
+            boundary_sum += float(gradients[seam].sum(dtype=np.float64))
+            interior_count += int(same.sum())
+            boundary_count += int(seam.sum())
+
+        def diff_quantile(fraction: float) -> float:
+            if diff_count <= 0:
+                return 0.0
+            index = int(np.searchsorted(np.cumsum(diff_hist), math.ceil(diff_count * fraction)))
+            return min(255.0, index * 255.1 / 2551)
+
+        if diff_count:
             seam_stats.update({
-                "overlap_color_diff_mean": round(float(vals.mean()), 2),
-                "overlap_color_diff_median": round(float(np.median(vals)), 2),
-                "overlap_color_diff_p90": round(float(np.percentile(vals, 90)), 2),
+                "overlap_color_diff_mean": round(diff_sum / diff_count, 2),
+                "overlap_color_diff_median": round(diff_quantile(0.5), 2),
+                "overlap_color_diff_p90": round(diff_quantile(0.9), 2),
             })
         # Seam visibility: colour step across winner boundaries vs the interior
         # texture gradient. ~1.0 = seams as invisible as normal texture.
-        gray_f = rgb8.astype(np.float32).mean(axis=2)
-        same_r = (best_id[:, :-1] == best_id[:, 1:]) & valid[:, :-1] & valid[:, 1:]
-        seam_r = (best_id[:, :-1] != best_id[:, 1:]) & valid[:, :-1] & valid[:, 1:] & (best_id[:, :-1] >= 0) & (best_id[:, 1:] >= 0)
-        grad_r = np.abs(gray_f[:, :-1] - gray_f[:, 1:])
-        interior_grad = float(grad_r[same_r].mean()) if same_r.any() else 0.0
-        boundary_grad = float(grad_r[seam_r].mean()) if seam_r.any() else 0.0
+        interior_grad = interior_sum / interior_count if interior_count else 0.0
+        boundary_grad = boundary_sum / boundary_count if boundary_count else 0.0
         seam_stats["seam_boundary_gradient"] = round(boundary_grad, 2)
         seam_stats["interior_gradient"] = round(interior_grad, 2)
         seam_stats["seam_visibility_ratio"] = round(boundary_grad / interior_grad, 3) if interior_grad > 0 else None
-        # Local displacement vectors: FFT cross-correlate best-vs-runner-up
-        # patches at the highest-disagreement seam windows -> the actual local
-        # misregistration (px and metres) between overlapping views.
-        disp_vectors = []
-        if both.any():
-            gb_ = best_rgb.mean(axis=2)
-            gs_ = second_rgb.mean(axis=2)
-            ys, xs = np.nonzero(both & (diff > np.percentile(vals, 85)))
-            if len(ys):
-                order = np.random.default_rng(7).permutation(len(ys))
-                half = 32
-                # ~150 windows: p90 of a heavy-tailed displacement distribution is
-                # far too noisy at small n to gate on (run-to-run quantile jitter).
-                for j in order[:5000]:
-                    y, x = int(ys[j]), int(xs[j])
-                    if len(disp_vectors) >= 150 or y < half or x < half or y >= H - half or x >= W - half:
-                        continue
-                    if any(abs(v["y_px"] - y) < 80 and abs(v["x_px"] - x) < 80 for v in disp_vectors):
-                        continue
-                    a = gb_[y - half:y + half, x - half:x + half]
-                    b = gs_[y - half:y + half, x - half:x + half]
-                    if a.std() < 3 or b.std() < 3:
-                        continue
-                    fa = np.fft.fft2(a - a.mean())
-                    fb = np.fft.fft2(b - b.mean())
-                    cc = np.abs(np.fft.ifft2(fa * np.conj(fb)))
-                    py_, px_ = np.unravel_index(int(np.argmax(cc)), cc.shape)
-                    dy_ = py_ if py_ <= half else py_ - 2 * half
-                    dx_ = px_ if px_ <= half else px_ - 2 * half
-                    confidence = float(cc[py_, px_] / max(float(np.mean(cc)), 1e-6))
-                    severe = abs(dy_) > 24 or abs(dx_) > 24
-                    disp_vectors.append({
-                        "x_px": x, "y_px": y,
-                        "dx_px": int(dx_), "dy_px": int(dy_),
-                        "mag_m": round(float(np.hypot(dx_, dy_)) * res, 2),
-                        "winner": int(best_id[y, x]),
-                        "confidence": round(confidence, 2),
-                        "severe": severe,
-                    })
-        if disp_vectors:
-            reliable = [v for v in disp_vectors if float(v.get("confidence", 0)) >= 5.0]
-            mags = [v["mag_m"] for v in reliable]
-            if mags:
-                seam_stats["local_displacement_median_m"] = round(float(np.median(mags)), 2)
-                seam_stats["local_displacement_p90_m"] = round(float(np.percentile(mags, 90)), 2)
-            seam_stats["local_displacement_samples"] = len(mags)
-            seam_stats["local_displacement_candidate_samples"] = len(disp_vectors)
-            seam_stats["local_displacement_severe_samples"] = sum(bool(v.get("severe")) for v in reliable)
-            seam_stats["local_displacement_low_confidence_samples"] = sum(float(v.get("confidence", 0)) < 5 for v in disp_vectors)
-            seam_stats["displacement_vectors"] = disp_vectors[:60]
+        # Fixed source-footprint-overlap grid. Measurement locations do not
+        # disappear when a candidate drops difficult RGB or runner-up pixels.
+        displacement = fixed_domain_displacement_metrics(
+            best_rgb,
+            second_rgb,
+            valid,
+            second_w > 0,
+            footprint_overlap >= 2,
+            pixel_size_m=res,
+        )
+        seam_stats["fixed_domain_displacement"] = displacement
+        displacement_quantiles = displacement["quantiles"]
+        for source_name, target_name in (
+            ("median_m", "local_displacement_median_m"),
+            ("p75_m", "local_displacement_p75_m"),
+            ("p90_m", "local_displacement_p90_m"),
+            ("p95_m", "local_displacement_p95_m"),
+            ("maximum_m", "local_displacement_maximum_m"),
+        ):
+            value = displacement_quantiles.get(source_name)
+            if isinstance(value, (int, float)) and math.isfinite(value):
+                seam_stats[target_name] = round(float(value), 3)
+        seam_stats["local_displacement_samples"] = int(displacement["measured_window_count"])
+        seam_stats["local_displacement_candidate_samples"] = int(displacement["planned_window_count"])
+        seam_stats["local_displacement_measurable_fraction"] = round(
+            float(displacement["measurable_fraction"]), 4
+        )
+        seam_stats["local_displacement_coverage_penalized_p90_m"] = displacement.get(
+            "coverage_penalized_p90_m"
+        )
+        measured_windows = [
+            item for item in displacement["windows"] if item.get("status") == "measured"
+        ]
+        seam_stats["local_displacement_severe_samples"] = sum(
+            float(item.get("magnitude_px") or 0.0) > 24.0 for item in measured_windows
+        )
+        seam_stats["local_displacement_low_confidence_samples"] = sum(
+            count
+            for reason, count in displacement["rejection_counts"].items()
+            if reason in {"weak_correlation", "ambiguous_repeated_texture"}
+        )
+        seam_stats["displacement_vectors"] = displacement["windows"]
     else:
-        valid = sum_w > 0
-        rgb8 = np.zeros((H, W, 3), dtype=np.uint8)
-        if valid.any():
-            blended = sum_rgb[valid] / sum_w[valid][:, None]
-            rgb8[valid] = np.clip(blended, 0, 255).astype(np.uint8)
-    alpha = np.where(valid, 255, 0).astype(np.uint8)
+        for row0, row1, _, _ in _row_windows(H, tile_rows):
+            tile_valid = sum_w[row0:row1] > 0
+            valid[row0:row1] = tile_valid
+            tile_rgb = np.zeros((row1 - row0, W, 3), dtype=np.uint8)
+            if tile_valid.any():
+                weights = sum_w[row0:row1]
+                blended = sum_rgb[row0:row1][tile_valid] / weights[tile_valid][:, None]
+                tile_rgb[tile_valid] = np.clip(blended, 0, 255).astype(np.uint8)
+            rgb8[row0:row1] = tile_rgb
+
+    confidence = None
+    confidence_summary: dict[str, object] = {
+        "status": "not_generated",
+        "meaning": "relative reconstruction evidence; not absolute positional accuracy",
+    }
+    if debug_dir:
+        confidence = store.allocate("relative_confidence", (H, W), np.uint8)
+        confidence_histogram = np.zeros(101, dtype=np.int64)
+        confidence_sum = 0
+        confidence_count = 0
+        low_confidence_count = 0
+        measured_surface_count = 0
+        bounded_fill_count = 0
+        x_coordinates = xmin + (np.arange(W, dtype=np.float64) + 0.5) * res
+        dsm_x = np.floor((x_coordinates - gt[0]) / gt[1]).astype(np.int64)
+        dsm_x_ok = (dsm_x >= 0) & (dsm_x < raw_support.shape[1])
+        dsm_x_safe = np.clip(dsm_x, 0, raw_support.shape[1] - 1)
+        confidence_windows = list(_row_windows(H, tile_rows))
+        for window_index, (row0, row1, _, _) in enumerate(confidence_windows, 1):
+            y_coordinates = ymax - (np.arange(row0, row1, dtype=np.float64) + 0.5) * res
+            dsm_y = np.floor((y_coordinates - gt[3]) / gt[5]).astype(np.int64)
+            dsm_y_ok = (dsm_y >= 0) & (dsm_y < raw_support.shape[0])
+            dsm_y_safe = np.clip(dsm_y, 0, raw_support.shape[0] - 1)
+            in_surface = dsm_y_ok[:, None] & dsm_x_ok[None, :]
+            raw_tile = raw_support[dsm_y_safe[:, None], dsm_x_safe[None, :]] & in_surface
+            bounded_tile = bounded_support[dsm_y_safe[:, None], dsm_x_safe[None, :]] & in_surface
+            difference = (
+                np.abs(best_rgb[row0:row1] - second_rgb[row0:row1]).mean(axis=2)
+                if wta else None
+            )
+            tile = relative_evidence_confidence(
+                valid[row0:row1],
+                overlap[row0:row1],
+                raw_tile,
+                bounded_tile,
+                best_view_weight=best_w[row0:row1] if wta else None,
+                multiview_difference=difference,
+            )
+            confidence[row0:row1] = tile
+            values = tile[tile > 0]
+            if values.size:
+                confidence_histogram += np.bincount(values, minlength=101)[:101]
+                confidence_sum += int(values.sum(dtype=np.int64))
+                confidence_count += int(values.size)
+                low_confidence_count += int((values < 50).sum())
+            valid_tile = valid[row0:row1]
+            measured_surface_count += int((valid_tile & raw_tile).sum())
+            bounded_fill_count += int((valid_tile & bounded_tile & ~raw_tile).sum())
+            print(
+                f"[ortho] confidence evidence {window_index}/{len(confidence_windows)} windows; "
+                f"rows={row0 + 1}-{row1}"
+            )
+
+        def confidence_quantile(fraction: float) -> int | None:
+            if confidence_count <= 0:
+                return None
+            return int(np.searchsorted(np.cumsum(confidence_histogram), math.ceil(confidence_count * fraction)))
+
+        confidence_summary = {
+            "status": "generated",
+            "artifact": "confidence.tif",
+            "scale": "1-100; 0=NoData",
+            "meaning": "relative reconstruction evidence; not absolute positional accuracy",
+            "valid_pixel_count": confidence_count,
+            "mean": round(confidence_sum / confidence_count, 2) if confidence_count else None,
+            "p10": confidence_quantile(0.10),
+            "median": confidence_quantile(0.50),
+            "low_confidence_fraction": round(low_confidence_count / confidence_count, 4) if confidence_count else None,
+            "measured_dsm_fraction": round(measured_surface_count / confidence_count, 4) if confidence_count else None,
+            "bounded_fill_fraction": round(bounded_fill_count / confidence_count, 4) if confidence_count else None,
+            "inputs": ["source_view_count", "view_incidence", "multiview_appearance_disagreement", "dsm_support_origin"],
+        }
 
     out = drv.Create(str(candidate_ortho), W, H, 4, gdal.GDT_Byte,
-                     options=["COMPRESS=LZW", "TILED=YES", "ALPHA=YES"])
-    out.SetGeoTransform(ortho_gt)
-    if projection:
-        out.SetProjection(projection)
-    for ch in range(3):
-        out.GetRasterBand(ch + 1).WriteArray(rgb8[:, :, ch])
+                     options=["COMPRESS=LZW", "TILED=YES", "PHOTOMETRIC=RGB", "ALPHA=YES"])
+    if out is None:
+        raise RuntimeError("GDAL could not create the candidate orthomosaic")
+    out.SetGeoTransform(ortho_output_gt)
+    if output_projection:
+        out.SetProjection(output_projection)
+    out.SetMetadataItem("AREA_OR_POINT", "Area")
+    out.SetMetadataItem("DRONESUIT_NODATA_MODE", "ALPHA")
+    out.SetMetadataItem("DRONESUIT_ALPHA_NODATA_VALUE", "0")
+    if georef_manifest is not None:
+        out.SetMetadataItem("DRONESUIT_GEOREFERENCE_SCHEMA", georef_manifest["schema"])
+        out.SetMetadataItem("DRONESUIT_EPSG", str(georef_manifest["epsg"]))
+    color_interpretations = (gdal.GCI_RedBand, gdal.GCI_GreenBand, gdal.GCI_BlueBand)
+    color_bands = [out.GetRasterBand(ch + 1) for ch in range(3)]
+    for ch, color_band in enumerate(color_bands):
+        color_band.SetColorInterpretation(color_interpretations[ch])
     ab = out.GetRasterBand(4)
-    ab.WriteArray(alpha)
     ab.SetColorInterpretation(gdal.GCI_AlphaBand)
+    ab.SetDescription("Validity alpha: 0=nodata, 255=valid")
+    ab.SetMetadataItem("DRONESUIT_NODATA_ROLE", "TRANSPARENCY")
+    output_windows = list(_row_windows(H, tile_rows))
+    for window_index, (row0, row1, _, _) in enumerate(output_windows, 1):
+        for ch, color_band in enumerate(color_bands):
+            color_band.WriteArray(rgb8[row0:row1, :, ch], 0, row0)
+        ab.WriteArray(np.where(valid[row0:row1], 255, 0).astype(np.uint8), 0, row0)
+        print(
+            f"[ortho] writing output {window_index}/{len(output_windows)} windows; "
+            f"rows={row0 + 1}-{row1}"
+        )
     out.FlushCache()
     out = None
 
     # -- 6. Debug artifacts ------------------------------------------------------
-    cov_in_union = float((valid & union_mask).sum() / max(1, union_mask.sum()))
+    image_metrics = tiled_image_metrics(rgb8, valid, overlap, union_mask, tile_rows=tile_rows)
+    cov_in_union = float(image_metrics["coverage_within_footprint_union"])
     frag = largest_fragment_fraction(valid)
+    raster_integrity = fragmentation_metrics(
+        valid,
+        union_mask,
+        pixel_size_m=res,
+        supporting_masks={
+            "winner": (best_id >= 0) if wta else valid,
+            "projected_source_overlap": footprint_overlap >= 2,
+        },
+    )
+    integrity_masks = fragmentation_analysis_masks(
+        valid,
+        union_mask,
+        pixel_size_m=res,
+    )
     imgs_ok = sum(1 for s in stats_images if s.get("sampled_px", 0) > 0)
-    gray = rgb8.astype(np.float32).mean(axis=2)
     # Fixed-coordinate hotspot checks: local sharpness and best-vs-second colour
     # difference in named windows, so regression gating can hold KNOWN artifact
     # sites to account (a candidate cannot pass on global averages alone).
@@ -973,10 +2583,15 @@ def main() -> int:
             slc = (slice(y - half_c, y + half_c), slice(x - half_c, x + half_c))
             v_ok = valid[slc]
             entry = {"nx": round(nx, 4), "ny": round(ny, 4)}
-            entry["lapvar"] = round(laplacian_variance(gray[slc], v_ok), 1)
+            crop_gray = rgb8[slc].astype(np.float32).mean(axis=2)
+            entry["lapvar"] = round(laplacian_variance(crop_gray, v_ok), 1)
             b2 = v_ok & (second_w[slc] > 0)
             entry["seam_diff"] = round(float(np.abs(best_rgb[slc] - second_rgb[slc]).mean(axis=2)[b2].mean()), 2) if b2.any() else None
             crop_checks.append(entry)
+    anchor_x = float(georef_manifest["anchor"]["x"]) if georef_manifest is not None else 0.0
+    anchor_y = float(georef_manifest["anchor"]["y"]) if georef_manifest is not None else 0.0
+    global_extent = [xmin + anchor_x, ymin + anchor_y, xmax + anchor_x, ymax + anchor_y]
+    published_footprint_validation = _validate_published_footprint(global_extent, georef_manifest)
     stats = {
         "schema": "dronesuit.ortho-stats/v2",
         "schema_version": 2,
@@ -985,8 +2600,18 @@ def main() -> int:
         "canvas_px": [W, H],
         "resolution_m": res,
         "extent_m": [round(xmax - xmin, 1), round(ymax - ymin, 1)],
-        "extent": [xmin, ymin, xmax, ymax],
-        "geo_transform": list(ortho_gt),
+        "extent": global_extent,
+        "geo_transform": list(ortho_output_gt),
+        "coordinate_frame": "global_utm" if georef_manifest is not None else "local_reconstruction",
+        "crs": (
+            {
+                "epsg": georef_manifest["epsg"],
+                "wkt": output_projection,
+                "units": "metre",
+            }
+            if georef_manifest is not None else None
+        ),
+        "working_frame_anchor": dict(georef_manifest["anchor"]) if georef_manifest is not None else None,
         "blend_mode": args.blend,
         "source_image_px": [next(iter(cams.values()))["w"], next(iter(cams.values()))["h"]],
         "images_total": expected_count,
@@ -995,33 +2620,95 @@ def main() -> int:
         "unregistered_images": sorted(set(source_names) - registered_names),
         "images_contributing": imgs_ok,
         "coverage_within_footprint_union": round(cov_in_union, 4),
-        "coverage_of_canvas": round(float(valid.mean()), 4),
+        "required_coverage_fraction": round(float(args.min_coverage), 4),
+        "coverage_of_canvas": round(float(image_metrics["coverage_of_canvas"]), 4),
         "largest_fragment_fraction": round(frag, 4),
+        "raster_integrity": raster_integrity,
+        "metric_definition_version": METRIC_DEFINITION_VERSION,
+        "valid_rgb_fraction_within_expected_footprint": round(
+            float(raster_integrity["valid_rgb_fraction_within_expected_footprint"]), 6
+        ),
+        "internal_nodata_fraction": round(float(raster_integrity["internal_nodata_fraction"]), 6),
+        "low_valid_density_fraction": round(float(raster_integrity["low_density_fraction"]), 6),
+        "largest_internal_hole_area_m2": round(
+            float(raster_integrity["largest_internal_hole_area_m2"]), 3
+        ),
         "dsm_raw_fill_fraction": round(dsm_fill_frac, 4),
-        "dsm_bounded_support_fraction": round(float(bounded_support.mean()), 4),
-        "dsm_fill_distance_m": args.dsm_fill_distance_m,
+        "dsm_bounded_support_fraction": round(bounded_support_frac, 4),
+        "dsm_raw_fill_fraction_full_extent": round(raw_support_full_extent_frac, 4),
+        "dsm_bounded_support_fraction_full_extent": round(bounded_support_full_extent_frac, 4),
+        "dsm_support_measurement": support_measurement,
+        "dsm_coverage_preflight": coverage_preflight,
+        "dsm_fill_distance_m": selected_fill_distance_m,
+        "dsm_fill_distance_mode": "explicit" if fill_option_was_supplied else "automatic",
+        "relative_confidence": confidence_summary,
         "memory_preflight": memory_preflight,
         "occlusion_rejected_px": sum(int(item.get("occluded_px", 0)) for item in stats_images),
-        "mean_overlap_where_valid": round(float(overlap[valid].mean()) if valid.any() else 0.0, 2),
-        "sharpness_laplacian_var": round(laplacian_variance(gray, valid), 1),
-        "color_mean_rgb": [round(float(rgb8[..., ch][valid].mean()), 2) for ch in range(3)] if valid.any() else None,
-        "color_std_rgb": [round(float(rgb8[..., ch][valid].std()), 2) for ch in range(3)] if valid.any() else None,
+        "mean_overlap_where_valid": round(float(image_metrics["mean_overlap_where_valid"]), 2),
+        "sharpness_laplacian_var": round(float(image_metrics["sharpness_laplacian_var"]), 1),
+        "color_mean_rgb": [round(float(value), 2) for value in image_metrics["color_mean_rgb"]] if image_metrics["color_mean_rgb"] else None,
+        "color_std_rgb": [round(float(value), 2) for value in image_metrics["color_std_rgb"]] if image_metrics["color_std_rgb"] else None,
         **seam_stats,
         "per_image": stats_images,
     }
+    if georef_manifest is not None:
+        georeference_validation = dict(georef_manifest.get("validation") or {})
+        georeference_validation["gps_footprint_overlap"] = published_footprint_validation
+        stats["georeference"] = {
+            "schema": georef_manifest["schema"],
+            "manifest_path": georef_manifest["manifest_path"],
+            "epsg": georef_manifest["epsg"],
+            "anchor": dict(georef_manifest["anchor"]),
+            "expected_horizontal_accuracy_m": georef_manifest.get("expected_horizontal_accuracy_m"),
+            "projected_gps_footprint": georef_manifest.get("projected_gps_footprint"),
+            "residuals": georef_manifest.get("residuals"),
+            "validation": georeference_validation,
+            "basemap_verification": georef_manifest.get("basemap_verification"),
+        }
     metric_evidence = {
         "coverage_within_footprint_union": {"status": "measured", "method": "projected source-camera footprint union"},
         "coverage_of_canvas": {"status": "measured", "method": "orthomosaic alpha"},
         "largest_fragment_fraction": {"status": "measured", "method": "4-connected orthomosaic alpha"},
+        "valid_rgb_fraction_within_expected_footprint": {
+            "status": "measured",
+            "method": "orthomosaic alpha inside the projected source-camera footprint union",
+            "metric_definition_version": METRIC_DEFINITION_VERSION,
+        },
+        "internal_nodata_fraction": {
+            "status": "measured",
+            "method": "orthomosaic alpha inside the edge-eroded projected source-camera footprint union",
+            "metric_definition_version": METRIC_DEFINITION_VERSION,
+        },
+        "low_valid_density_fraction": {
+            "status": "measured",
+            "method": "block-valid density inside the edge-eroded projected source-camera footprint union",
+            "metric_definition_version": METRIC_DEFINITION_VERSION,
+        },
+        "largest_internal_hole_area_m2": {
+            "status": "measured",
+            "method": "four-connected fully missing cells inside the edge-eroded expected footprint",
+            "metric_definition_version": METRIC_DEFINITION_VERSION,
+        },
         "images_contributing": {"status": "measured", "method": "source-camera projection contributions"},
         "sharpness_laplacian_var": {"status": "measured", "method": "valid-pixel full-resolution Laplacian variance"},
         "color_mean_rgb": {"status": "measured", "method": "valid orthomosaic pixels"},
         "color_std_rgb": {"status": "measured", "method": "valid orthomosaic pixels"},
+        "relative_confidence": {
+            "status": "measured" if confidence_summary.get("status") == "generated" else "not_observable",
+            "method": "source count, view incidence, multiview disagreement, and DSM support origin",
+            "limitation": "Relative evidence score only; not a probability or absolute-accuracy estimate",
+        },
     }
     optional_methods = {
         "seam_visibility_ratio": "winner-boundary gradient versus interior texture",
-        "local_displacement_p90_m": "phase correlation of reliable winner/runner-up overlap windows",
-        "overlap_color_diff_mean": "winner/runner-up overlap color difference",
+        "local_displacement_p90_m": (
+            "Hann-windowed normalized phase correlation on a deterministic 150-window grid over "
+            "projected two-view source-footprint overlap"
+        ),
+        "overlap_color_diff_mean": (
+            "winner/runner-up appearance disagreement; diagnostic includes canopy parallax and is not "
+            "used alone as a radiometry rejection"
+        ),
     }
     for metric, method in optional_methods.items():
         value = stats.get(metric)
@@ -1034,25 +2721,156 @@ def main() -> int:
         }
     stats["metric_evidence"] = metric_evidence
     if debug_dir:
+        mask_metadata = {
+            "DRONESUIT_METRIC_DEFINITION_VERSION": METRIC_DEFINITION_VERSION,
+        }
+        _write_debug_raster_atomic(
+            drv,
+            debug_dir / "expected_footprint.tif",
+            np.where(union_mask, 1, 0).astype(np.uint8),
+            gdal.GDT_Byte,
+            ortho_output_gt,
+            output_projection,
+            nodata=0,
+            description="Expected projected registered-source footprint: 1=inside, 0=outside",
+            metadata={
+                **mask_metadata,
+                "DRONESUIT_MASK_SEMANTICS": "EXPECTED_REGISTERED_SOURCE_FOOTPRINT_UNION",
+            },
+        )
+        _write_debug_raster_atomic(
+            drv,
+            debug_dir / "rgb_validity.tif",
+            np.where(valid, 1, 0).astype(np.uint8),
+            gdal.GDT_Byte,
+            ortho_output_gt,
+            output_projection,
+            nodata=0,
+            description="Final orthomosaic RGB validity: 1=rendered source imagery, 0=NoData",
+            metadata={
+                **mask_metadata,
+                "DRONESUIT_MASK_SEMANTICS": "ORTHOMOSAIC_RGB_VALIDITY",
+            },
+        )
+        analysis_factor = int(integrity_masks["analysis_downsample_factor"])
+        analysis_transform = (
+            ortho_output_gt[0],
+            ortho_output_gt[1] * analysis_factor,
+            ortho_output_gt[2],
+            ortho_output_gt[3],
+            ortho_output_gt[4],
+            ortho_output_gt[5] * analysis_factor,
+        )
+        _write_debug_raster_atomic(
+            drv,
+            debug_dir / "valid_density.tif",
+            np.asarray(integrity_masks["valid_density"], dtype=np.uint8),
+            gdal.GDT_Byte,
+            analysis_transform,
+            output_projection,
+            nodata=0,
+            description="Valid RGB density within expected footprint blocks: 0-100 percent",
+            metadata={
+                **mask_metadata,
+                "DRONESUIT_MASK_SEMANTICS": "LOCAL_RGB_VALID_DENSITY_PERCENT",
+                "DRONESUIT_ANALYSIS_DOWNSAMPLE_FACTOR": str(analysis_factor),
+            },
+        )
+        _write_debug_raster_atomic(
+            drv,
+            debug_dir / "internal_nodata.tif",
+            np.asarray(integrity_masks["internal_nodata"], dtype=np.uint8),
+            gdal.GDT_Byte,
+            analysis_transform,
+            output_projection,
+            nodata=0,
+            description="Internal fully missing orthomosaic blocks: 1=internal hole, 0=not a hole",
+            metadata={
+                **mask_metadata,
+                "DRONESUIT_MASK_SEMANTICS": "EDGE_DISTANCE_AWARE_INTERNAL_NODATA",
+                "DRONESUIT_ANALYSIS_DOWNSAMPLE_FACTOR": str(analysis_factor),
+            },
+        )
+        global_footprints = [
+            {"name": footprint["name"], "quad": _global_footprint_quad(footprint["quad"], georef_manifest)}
+            for footprint in footprints
+        ]
         _write_json_atomic(debug_dir / "footprints.geojson", {
             "type": "FeatureCollection",
-            "note": "local reconstruction frame; product publication records and applies the camera/GPS UTM control fit",
+            "note": (
+                f"global WGS84 / UTM EPSG:{georef_manifest['epsg']}"
+                if georef_manifest is not None else "local reconstruction frame"
+            ),
+            **(
+                {
+                    "crs": {
+                        "type": "name",
+                        "properties": {"name": f"EPSG:{georef_manifest['epsg']}"},
+                    }
+                }
+                if georef_manifest is not None else {}
+            ),
             "features": [{
                 "type": "Feature", "properties": {"image": f["name"]},
                 "geometry": {"type": "Polygon", "coordinates": [f["quad"] + [f["quad"][0]]]},
-            } for f in footprints],
+            } for f in global_footprints],
         })
-        cov_ds = drv.Create(str(debug_dir / "overlap_count.tif"), W, H, 1, gdal.GDT_Byte, options=["COMPRESS=LZW"])
-        cov_ds.SetGeoTransform(ortho_gt)
-        cov_ds.GetRasterBand(1).WriteArray(overlap)
-        cov_ds.FlushCache(); cov_ds = None
+        if georef_manifest is not None:
+            _write_json_atomic(debug_dir / "georeference_publication.json", stats["georeference"])
+        _write_debug_raster_atomic(
+            drv,
+            debug_dir / "overlap_count.tif",
+            overlap,
+            gdal.GDT_Byte,
+            ortho_output_gt,
+            output_projection,
+            description="Number of contributing source images",
+        )
+        _write_debug_raster_atomic(
+            drv,
+            debug_dir / "source_footprint_overlap.tif",
+            footprint_overlap,
+            gdal.GDT_Byte,
+            ortho_output_gt,
+            output_projection,
+            nodata=0,
+            description="Projected flat-surface source-footprint count independent of rendered RGB",
+            metadata={
+                "DRONESUIT_MASK_SEMANTICS": "PROJECTED_SOURCE_FOOTPRINT_COUNT",
+                "DRONESUIT_METRIC_DEFINITION_VERSION": METRIC_DEFINITION_VERSION,
+            },
+        )
+        if confidence is not None:
+            _write_debug_raster_atomic(
+                drv,
+                debug_dir / "confidence.tif",
+                confidence,
+                gdal.GDT_Byte,
+                ortho_output_gt,
+                output_projection,
+                nodata=0,
+                description="Relative reconstruction evidence: 1=weak, 100=strong, 0=NoData",
+                metadata={
+                    "DRONESUIT_CONFIDENCE_ROLE": "RELATIVE_RECONSTRUCTION_EVIDENCE",
+                    "DRONESUIT_CONFIDENCE_SCALE": "1-100",
+                    "DRONESUIT_CONFIDENCE_NODATA": "0",
+                    "DRONESUIT_CONFIDENCE_IS_ABSOLUTE_ACCURACY": "NO",
+                    "DRONESUIT_CONFIDENCE_INPUTS": "SOURCE_COUNT,VIEW_INCIDENCE,MULTIVIEW_DISAGREEMENT,DSM_SUPPORT_ORIGIN",
+                },
+            )
         if wta:
             # Full-resolution winner map (georeferenced) so any defect in the
             # mosaic can be mapped back to its contributing source image.
-            wid_ds = drv.Create(str(debug_dir / "winner_id.tif"), W, H, 1, gdal.GDT_Int16, options=["COMPRESS=LZW"])
-            wid_ds.SetGeoTransform(ortho_gt)
-            wid_ds.GetRasterBand(1).WriteArray(best_id)
-            wid_ds.FlushCache(); wid_ds = None
+            _write_debug_raster_atomic(
+                drv,
+                debug_dir / "winner_id.tif",
+                best_id,
+                gdal.GDT_Int16,
+                ortho_output_gt,
+                output_projection,
+                nodata=-1,
+                description="Winning source image identifier",
+            )
             # Seamline map: which image won each cell (colour-hashed), plus the
             # best-vs-second colour-difference raster (misregistration proxy).
             ds_prev2 = max(1, int(np.ceil(max(H, W) / 1600)))
@@ -1063,24 +2881,71 @@ def main() -> int:
             for ch in range(3):
                 mem_w.GetRasterBand(ch + 1).WriteArray(wm_rgb[:, :, ch])
             gdal.GetDriverByName("PNG").CreateCopy(str(debug_dir / "seamlines.png"), mem_w)
-            both_mask = (best_w > 0) & (second_w > 0)
-            diff_full = np.zeros((H, W), dtype=np.float32)
-            diff_full[both_mask] = np.abs(best_rgb - second_rgb).mean(axis=2)[both_mask]
-            dprev = np.clip(diff_full[::ds_prev2, ::ds_prev2] * 3, 0, 255).astype(np.uint8)
+            best_preview = best_rgb[::ds_prev2, ::ds_prev2]
+            second_preview = second_rgb[::ds_prev2, ::ds_prev2]
+            both_preview = (best_w[::ds_prev2, ::ds_prev2] > 0) & (second_w[::ds_prev2, ::ds_prev2] > 0)
+            diff_preview = np.zeros(both_preview.shape, dtype=np.float32)
+            diff_preview[both_preview] = np.abs(best_preview - second_preview).mean(axis=2)[both_preview]
+            dprev = np.clip(diff_preview * 3, 0, 255).astype(np.uint8)
             mem_d = gdal.GetDriverByName("MEM").Create("", dprev.shape[1], dprev.shape[0], 1, gdal.GDT_Byte)
             mem_d.GetRasterBand(1).WriteArray(dprev)
             gdal.GetDriverByName("PNG").CreateCopy(str(debug_dir / "overlap_misregistration.png"), mem_d)
-        # Preview: valid pixels over neutral grey (white is NEVER data fill).
+        # Canonical preview preserves straight alpha. Explicit composites make
+        # black RGB, transparency, and a UI background independently visible.
         ds_prev = max(1, int(np.ceil(max(H, W) / 1600)))
-        prev = np.full((len(range(0, H, ds_prev)), len(range(0, W, ds_prev)), 3), 72, dtype=np.uint8)
         vprev = valid[::ds_prev, ::ds_prev]
-        prev[vprev] = rgb8[::ds_prev, ::ds_prev][vprev]
-        mem = gdal.GetDriverByName("MEM").Create("", prev.shape[1], prev.shape[0], 3, gdal.GDT_Byte)
-        for ch in range(3):
-            mem.GetRasterBand(ch + 1).WriteArray(prev[:, :, ch])
+        sampled_rgb = np.asarray(rgb8[::ds_prev, ::ds_prev], dtype=np.uint8)
+        preview_rgba = np.zeros((*vprev.shape, 4), dtype=np.uint8)
+        preview_rgba[:, :, :3][vprev] = sampled_rgb[vprev]
+        preview_rgba[:, :, 3] = np.where(vprev, 255, 0).astype(np.uint8)
+        mem = gdal.GetDriverByName("MEM").Create("", vprev.shape[1], vprev.shape[0], 4, gdal.GDT_Byte)
+        for ch, interpretation in enumerate(
+            (gdal.GCI_RedBand, gdal.GCI_GreenBand, gdal.GCI_BlueBand, gdal.GCI_AlphaBand)
+        ):
+            band = mem.GetRasterBand(ch + 1)
+            band.WriteArray(preview_rgba[:, :, ch])
+            band.SetColorInterpretation(interpretation)
         gdal.GetDriverByName("PNG").CreateCopy(str(debug_dir / "ortho_preview.png"), mem)
+        checker_size = 16
+        checker_rows, checker_cols = np.indices(vprev.shape)
+        checker = ((checker_rows // checker_size + checker_cols // checker_size) % 2) != 0
+        preview_backgrounds = {
+            "checkerboard": np.where(checker[:, :, None], 210, 142).astype(np.uint8),
+            "black": np.zeros((*vprev.shape, 1), dtype=np.uint8),
+            "white": np.full((*vprev.shape, 1), 255, dtype=np.uint8),
+        }
+        for label, background_channel in preview_backgrounds.items():
+            background = np.repeat(background_channel, 3, axis=2)
+            composite = background.copy()
+            composite[vprev] = sampled_rgb[vprev]
+            composite_mem = gdal.GetDriverByName("MEM").Create(
+                "", composite.shape[1], composite.shape[0], 3, gdal.GDT_Byte
+            )
+            for ch, interpretation in enumerate(
+                (gdal.GCI_RedBand, gdal.GCI_GreenBand, gdal.GCI_BlueBand)
+            ):
+                band = composite_mem.GetRasterBand(ch + 1)
+                band.WriteArray(composite[:, :, ch])
+                band.SetColorInterpretation(interpretation)
+            gdal.GetDriverByName("PNG").CreateCopy(
+                str(debug_dir / f"ortho_preview_{label}.png"), composite_mem
+            )
+        stats["preview"] = {
+            "schema": "dronesuit.raster-preview/v1",
+            "source": "final_orthomosaic_rgb_and_alpha",
+            "sampling": "nearest_pixel_at_fixed_stride",
+            "downsample_factor": ds_prev,
+            "dimensions_px": [int(vprev.shape[1]), int(vprev.shape[0])],
+            "alpha": "straight_unpremultiplied_0_or_255",
+            "pixel_encoding": "row-major-rgba8",
+            "rgba_pixel_sha256": hashlib.sha256(preview_rgba.tobytes(order="C")).hexdigest(),
+            "diagnostic_backgrounds": ["checkerboard", "black", "white"],
+        }
         _write_json_atomic(debug_dir / "stats.json", stats)
-    print("[ortho] stats: " + json.dumps({k: v for k, v in stats.items() if k != "per_image"}))
+    print(
+        "[ortho] stats: "
+        + json.dumps({k: v for k, v in stats.items() if k != "per_image"}, default=_json_scalar)
+    )
 
     # -- 7. Validation gates ------------------------------------------------------
     failures: list[dict] = []
@@ -1093,20 +2958,54 @@ def main() -> int:
             "overridden": bool(overrideable and _override_enabled(overrides, code)),
         })
 
+    if published_footprint_validation.get("status") == "failed":
+        fail(
+            "georeference_footprint",
+            "Published raster does not overlap the GPS footprint within the expected positioning accuracy",
+            overrideable=False,
+        )
+
     if cov_in_union < args.min_coverage:
         fail("coverage", f"coverage within footprint union {cov_in_union:.1%} < required {args.min_coverage:.0%}")
     if frag < args.min_fragment:
         fail("fragmentation", f"largest connected fragment {frag:.1%} of valid pixels < required {args.min_fragment:.0%}")
+    if raster_integrity["status"] == "fragmented":
+        fail(
+            "fragmented_product",
+            "orthomosaic contains unexplained internal NoData: "
+            f"{float(raster_integrity['internal_nodata_fraction']):.1%} of the interior domain; "
+            f"largest hole {float(raster_integrity['largest_internal_hole_area_m2']):,.1f} m2",
+        )
+        failures[-1]["evidence"] = raster_integrity
     if registration_ratio < args.min_registration:
         fail("partial_registration", f"only {registered_from_source}/{expected_count} source photos registered ({registration_ratio:.1%})")
     if imgs_ok < max(2, int(0.9 * expected_count)):
         fail("image_contribution", f"only {imgs_ok}/{expected_count} source images contributed pixels")
-    if dsm_fill_frac < args.min_dsm_support:
-        fail("dsm_support", f"measured DSM support {dsm_fill_frac:.1%} < required {args.min_dsm_support:.0%}")
+    if dsm_fill_frac < args.min_dsm_raw_support:
+        fail(
+            "dsm_raw_support",
+            "source DSM support within the registered-camera footprint union "
+            f"{dsm_fill_frac:.1%} < required {args.min_dsm_raw_support:.0%}",
+        )
+    if bounded_support_frac < args.min_dsm_support:
+        fail(
+            "dsm_support",
+            "bounded DSM support within the registered-camera footprint union "
+            f"{bounded_support_frac:.1%} < required {args.min_dsm_support:.0%}",
+        )
     if W <= 0 or H <= 0 or abs(W - (xmax - xmin) / res) > 2 or abs(H - (ymax - ymin) / res) > 2:
         fail("canvas_invalid", "canvas dimensions inconsistent with extent/resolution", overrideable=False)
     severe_samples = int(stats.get("local_displacement_severe_samples") or 0)
     displacement_samples = int(stats.get("local_displacement_samples") or 0)
+    displacement_candidates = int(stats.get("local_displacement_candidate_samples") or 0)
+    displacement_measurable_fraction = float(stats.get("local_displacement_measurable_fraction") or 0.0)
+    if displacement_candidates >= 30 and displacement_measurable_fraction < 0.5:
+        fail(
+            "misregistration_evidence_incomplete",
+            "only "
+            f"{displacement_samples}/{displacement_candidates} fixed-domain displacement windows were measurable; "
+            "missing RGB, runner-up views, or ambiguous repetitive texture cannot be silently excluded",
+        )
     if displacement_samples and severe_samples / displacement_samples > 0.1:
         fail(
             "local_misregistration",
@@ -1119,12 +3018,25 @@ def main() -> int:
                 "local_misregistration",
                 f"90th-percentile local displacement is {displacement_p90:.2f} m",
             )
+    penalized_displacement_p90 = stats.get("local_displacement_coverage_penalized_p90_m")
+    if (
+        isinstance(penalized_displacement_p90, (int, float))
+        and penalized_displacement_p90 > max(1.5, 12.0 * res)
+        and not any(item["code"] == "local_misregistration" for item in failures)
+    ):
+        fail(
+            "local_misregistration",
+            "coverage-penalized fixed-domain displacement p90 "
+            f"{penalized_displacement_p90:.2f} m exceeds tolerance; rejected windows remain in the score",
+        )
     seam_ratio = stats.get("seam_visibility_ratio")
     if isinstance(seam_ratio, (int, float)) and seam_ratio > 2.5:
         fail("seam_visibility", f"seam boundary contrast is {seam_ratio:.2f}x interior texture")
-    overlap_difference = stats.get("overlap_color_diff_mean")
-    if isinstance(overlap_difference, (int, float)) and overlap_difference > 60.0:
-        fail("overlap_radiometry", f"mean overlap color difference is {overlap_difference:.1f}/255")
+    # Raw winner/runner disagreement is deliberately not an acceptance gate.
+    # In tall canopy it includes real parallax between different leaves even
+    # when the selected WTA mosaic has invisible seams and registered texture.
+    # Seam visibility and phase-correlation displacement are the output-quality
+    # gates; this metric remains available for baseline regression diagnostics.
     stats["validation_failures"] = failures
     stats["validation_status"] = (
         "failed" if any(not failure["overridden"] for failure in failures)
@@ -1135,13 +3047,32 @@ def main() -> int:
     active_failures = [failure for failure in failures if not failure["overridden"]]
     structural_failures = [failure for failure in active_failures if not failure["overrideable"]]
     if structural_failures:
-        print("[ortho] VALIDATION FAILED: " + "; ".join(failure["message"] for failure in structural_failures))
+        summary = "; ".join(failure["message"] for failure in structural_failures)
+        _write_stage_result(
+            debug_dir, status="rejected", code="ortho.structural_validation",
+            summary=summary, category="structural_validation", exit_code=2,
+            evidence={"failures": structural_failures}, retryable=True,
+        )
+        store.close()
+        print("[ortho] VALIDATION FAILED: " + summary)
         _quarantine_candidate_dir(candidate_dir, requested_ortho.parent, "qa_rejected")
         return 2
-    requested_ortho.parent.mkdir(parents=True, exist_ok=True)
-    requested_dsm.parent.mkdir(parents=True, exist_ok=True)
-    os.replace(candidate_ortho, requested_ortho)
-    os.replace(candidate_dsm, requested_dsm)
+    _write_stage_result(
+        debug_dir,
+        status="candidate" if active_failures else "passed",
+        code="ortho.qa_candidate" if active_failures else "ortho.passed",
+        summary=(
+            "; ".join(failure["message"] for failure in active_failures)
+            if active_failures else "Orthomosaic rendering and validation completed"
+        ),
+        category="quality_validation" if active_failures else "success",
+        exit_code=0,
+        evidence={"failures": active_failures, "renderer": memory_preflight["renderer"]},
+        retryable=bool(active_failures),
+        overrideable=bool(active_failures),
+    )
+    store.close()
+    _publish_raster_pair(candidate_ortho, candidate_dsm, requested_ortho, requested_dsm)
     try:
         candidate_dir.rmdir()
     except OSError:
@@ -1157,6 +3088,58 @@ def main() -> int:
             f"largest fragment {frag:.1%}, raw DSM support {dsm_fill_frac:.1%}"
         )
     return 0
+
+
+def main() -> int:
+    """Run the stage with machine-readable evidence and bounded cleanup."""
+    global _ACTIVE_ARRAY_STORE, _ACTIVE_CANDIDATE_DIR, _ACTIVE_OUTPUT_PARENT
+    try:
+        return _main()
+    except Exception as exc:  # noqa: BLE001 - subprocess boundary must serialize every failure
+        traceback_lines = traceback.format_exc().splitlines()
+        debug_dir = None
+        try:
+            index = sys.argv.index("--debug-dir")
+            debug_dir = Path(sys.argv[index + 1]).expanduser().resolve()
+        except (ValueError, IndexError):
+            pass
+        summary = f"Orthomosaic rendering stopped unexpectedly: {exc}"
+        _write_stage_result(
+            debug_dir,
+            status="failed",
+            code="ortho.unexpected_failure",
+            summary=summary,
+            category="unexpected",
+            exit_code=1,
+            evidence={
+                "exception_type": type(exc).__name__,
+                "exception_message": str(exc),
+                "traceback_tail": traceback_lines[-40:],
+            },
+            retryable=True,
+            actions=[{"code": "retry", "label": "Retry build"}],
+        )
+        if _ACTIVE_ARRAY_STORE is not None:
+            try:
+                _ACTIVE_ARRAY_STORE.close()
+            except Exception:
+                pass
+        if (
+            _ACTIVE_CANDIDATE_DIR is not None
+            and _ACTIVE_CANDIDATE_DIR.exists()
+            and _ACTIVE_OUTPUT_PARENT is not None
+        ):
+            try:
+                _quarantine_candidate_dir(_ACTIVE_CANDIDATE_DIR, _ACTIVE_OUTPUT_PARENT, "unexpected_failure")
+            except Exception:
+                pass
+        print(f"[ortho] UNEXPECTED FAILURE [{type(exc).__name__}]: {exc}", file=sys.stderr)
+        print("\n".join(traceback_lines), file=sys.stderr)
+        return 1
+    finally:
+        _ACTIVE_ARRAY_STORE = None
+        _ACTIVE_CANDIDATE_DIR = None
+        _ACTIVE_OUTPUT_PARENT = None
 
 
 if __name__ == "__main__":

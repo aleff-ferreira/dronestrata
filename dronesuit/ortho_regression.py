@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """Fail-closed QA regression gate for orthomosaic product contracts.
 
 Both schema-versioned product/QA documents and the original flat ``stats.json``

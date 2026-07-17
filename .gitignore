@@ -23,6 +23,10 @@ drone_mission_gen_codex/frontend/node_modules/
 # Editor / OS noise
 *.swp
 *Zone.Identifier
+ChatGPT Image*
+
+# Icon master lives in dronesuit/web/media/ and frontend/src/assets/ only
+/dronesuit_icon.png
 
 # Private survey data and local reference material (never publish)
 references/

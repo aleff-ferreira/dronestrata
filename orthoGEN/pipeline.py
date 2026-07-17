@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 import json
 import math
 import os
@@ -8,7 +9,7 @@ import threading
 import time
 import uuid
 import xml.etree.ElementTree as ET
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from pathlib import Path
 from typing import Dict, Generator, List, Optional, Tuple
 
@@ -21,7 +22,9 @@ try:  # Installed package
         StopRequested, build_pattern, check_mm3d_available, cleanup_intermediates,
         copy_or_symlink_images, detect_mm3d_version, detect_use_gpu_support,
         ensure_dir, list_images, resolve_mm3d_path, mm3d_ready, normalize_path,
-        guarded_popen, terminate_process_tree, timestamp, write_json,
+        MEMORY_GUARD_EXIT_CODE, ProcessMemorySafetyStop,
+        external_process_memory_guard_kwargs, guarded_popen,
+        terminate_process_tree, timestamp, write_json,
     )
 except ImportError:  # Legacy direct import after adding orthoGEN/ to sys.path
     from neighbors import build_neighbor_graph, chunk_images, neighbors_for_chunk, read_exif_gps, write_mm3d_rel, write_neighbor_xml
@@ -32,7 +35,9 @@ except ImportError:  # Legacy direct import after adding orthoGEN/ to sys.path
         StopRequested, build_pattern, check_mm3d_available, cleanup_intermediates,
         copy_or_symlink_images, detect_mm3d_version, detect_use_gpu_support,
         ensure_dir, list_images, resolve_mm3d_path, mm3d_ready, normalize_path,
-        guarded_popen, terminate_process_tree, timestamp, write_json,
+        MEMORY_GUARD_EXIT_CODE, ProcessMemorySafetyStop,
+        external_process_memory_guard_kwargs, guarded_popen,
+        terminate_process_tree, timestamp, write_json,
     )
 
 RESTART_SUPPORT = {
@@ -40,6 +45,19 @@ RESTART_SUPPORT = {
     "mode": "retry_new_run",
     "reason": "MicMac intermediates are not content-addressed checkpoints; retry creates a new run and preserves prior evidence.",
 }
+
+CANONICAL_PROGRESS_STAGES = frozenset({
+    "prepare_dataset",
+    "match_photos",
+    "calibrate_camera",
+    "solve_cameras",
+    "merge_alignment",
+    "refine_alignment",
+    "georeference",
+    "build_surface",
+    "build_orthomosaic",
+    "inspect_outputs",
+})
 
 
 def restart_support() -> Dict[str, object]:
@@ -55,12 +73,14 @@ class MicMacPipeline:
         self.logs: List[str] = []
         self._log_lock = threading.Lock()
         self.current_status: str = ""
+        self.current_stage: str = "prepare_dataset"
         self.status_banner: Optional[str] = None
         self.stop_event = threading.Event()
         self.manifest: Dict = {}
         self.current_proc: Optional[object] = None
         self.base_env: Optional[Dict[str, str]] = None
         self.current_run_dir: Optional[str] = None
+        self.failure: Optional[Dict[str, object]] = None
 
     def stop(self) -> None:
         self.stop_event.set()
@@ -80,6 +100,7 @@ class MicMacPipeline:
         state = {
             "log": "\n".join(self.logs[-self.LOG_TAIL_LINES :]),
             "status": status,
+            "stage": self.current_stage,
             "ortho_preview": ortho_preview,
             "dsm_preview": dsm_preview,
             "ortho_path": ortho_path,
@@ -87,6 +108,9 @@ class MicMacPipeline:
             "run_dir": self.current_run_dir,
             "restart_support": restart_support(),
         }
+        if self.failure is not None:
+            state["failure"] = dict(self.failure)
+            state["running"] = False
         if product is not None:
             failures = (product.get("qa") or {}).get("failures") or []
             state.update({
@@ -97,6 +121,12 @@ class MicMacPipeline:
                 "overrideable_failures": [failure for failure in failures if failure.get("overrideable")],
             })
         return state
+
+    def _set_status(self, status: str, stage: str) -> None:
+        if stage not in CANONICAL_PROGRESS_STAGES:
+            raise ValueError(f"Unknown canonical progress stage: {stage}")
+        self.current_status = status
+        self.current_stage = stage
 
     def _log(self, msg: str) -> None:
         # The subprocess stdout drainer thread logs concurrently with the main loop.
@@ -411,7 +441,7 @@ class MicMacPipeline:
         if not translate:
             raise RuntimeError("GDAL gdal_translate is required to assemble Tawny overflow tiles")
         assembled = source_dir / f".{stem}.bigtiff-{uuid.uuid4().hex}.tif"
-        self.current_status = "Assembling tiled orthomosaic"
+        self._set_status("Assembling tiled orthomosaic", "build_orthomosaic")
         self._log(f"Tawny emitted {len(indexed)} overflow tiles; assembling {width}x{height} lossless BigTIFF.")
         try:
             yield from self._run_cmd(
@@ -643,6 +673,7 @@ class MicMacPipeline:
         while True:
             try:
                 seen_oom = False
+                command_tail: deque[str] = deque(maxlen=30)
                 self._log(f"$ {' '.join(cmd)}")
                 popen_kwargs = (
                     {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
@@ -657,6 +688,7 @@ class MicMacPipeline:
                     text=True,
                     bufsize=1,
                     env=env or base_env,
+                    **external_process_memory_guard_kwargs(),
                     **popen_kwargs,
                 )
                 assert proc.stdout is not None
@@ -664,6 +696,7 @@ class MicMacPipeline:
                 def _drain_stdout() -> None:
                     nonlocal seen_oom
                     for raw_line in iter(proc.stdout.readline, ""):
+                        command_tail.append(raw_line.rstrip())
                         if any(err in raw_line.lower() for err in ("out of memory", "cuda error", "bad_alloc", "cannot allocate", "failed to alloc")):
                             seen_oom = True
                         self._log(raw_line.rstrip())
@@ -716,6 +749,12 @@ class MicMacPipeline:
             if isinstance(rc, int) and rc == 0 and not seen_oom:
                 yield self._state()
                 return
+            if rc == MEMORY_GUARD_EXIT_CODE:
+                stopped = ProcessMemorySafetyStop.from_output(self.current_status or "MicMac processing", command_tail)
+                self.failure = stopped.failure_payload(engine="micmac")
+                self._log(str(stopped))
+                yield self._state()
+                raise stopped
             if isinstance(rc, int) and rc == 0 and seen_oom and not (allow_gpu_fallback and attempt == 0):
                 self._log(
                     "Command exited 0 but reported an allocation/CUDA failure; rejecting the stage because its outputs may be partial."
@@ -782,7 +821,7 @@ class MicMacPipeline:
         # Georeferencing (optional)
         georef_ok = False
         if georef_mode and georef_mode != "none":
-            self.current_status = "Georeferencing"
+            self._set_status("Georeferencing", "georeference")
             # Georeferencing only adds map coordinates to an ALREADY valid
             # reconstruction. A failure here (e.g. the CenterBascule GPS bascule
             # not converging) must NOT discard the orientation: fall back to the
@@ -812,6 +851,9 @@ class MicMacPipeline:
                     self._log("Georeferencing produced no Ori-GeoFinal; continuing without map coordinates.")
             except StopRequested:
                 raise
+            except ProcessMemorySafetyStop as exc:
+                self.failure = exc.failure_payload(engine="micmac")
+                raise
             except Exception as exc:
                 self._log(
                     f"Georeferencing failed ({exc}). Continuing with the ungeoreferenced orientation — "
@@ -825,7 +867,7 @@ class MicMacPipeline:
         use_gpu = gpu_mode in ("on", "auto")
         allow_gpu_fallback = gpu_mode == "auto"
         if dense_method.lower().startswith("c3dc"):
-            self.current_status = f"C3DC {c3dc_mode}"
+            self._set_status(f"C3DC {c3dc_mode}", "build_surface")
             cmd = ["mm3d", "C3DC", c3dc_mode, pattern_all, ori_to_use, f"ZoomF={zoomF}"]
             if use_gpu and c3dc_use_gpu:
                 cmd.append("UseGpu=1")
@@ -837,7 +879,7 @@ class MicMacPipeline:
             tawny_source = f"PIMs-{c3dc_mode}"
         else:
             # Dense reconstruction + ortho via Malt
-            self.current_status = "Malt Ortho (dense)"
+            self._set_status("Malt Ortho (dense)", "build_surface")
             # Guard against the terrain-box / DSM memory blow-up: drop outlier
             # camera centres and cap ResolTerrain so Malt cannot allocate a
             # multi-GB grid (see _bounded_dense_plan). The ortho pixel budget
@@ -884,7 +926,7 @@ class MicMacPipeline:
                 cmd.append("UseGpu=1")
             yield from self._run_cmd(cmd, run_dir.as_posix(), env=gpu_env if use_gpu else None, allow_gpu_fallback=allow_gpu_fallback)
 
-        self.current_status = "Tawny (mosaic)"
+        self._set_status("Tawny (mosaic)", "build_orthomosaic")
         tawny_cmd = ["mm3d", "Tawny", tawny_source, f"Out={ortho_out}", f"RadiomEgal={1 if radiom_egal else 0}"]
         preset = (tawny_preset or "balanced").lower()
         if preset == "seamless":
@@ -949,7 +991,7 @@ class MicMacPipeline:
             contributing = int(((self.manifest.get("qa") or {}).get("orientation") or {}).get("oriented") or 0)
             if contributing <= 0:
                 contributing = len(self._orientation_images(run_dir, ori_to_use, list_images(run_dir.as_posix())))
-            self.current_status = "Shared raster and overlap QA"
+            self._set_status("Shared raster and overlap QA", "inspect_outputs")
             try:
                 yield from self._run_cmd(
                     [
@@ -1099,7 +1141,7 @@ class MicMacPipeline:
             str(code): ({"reason": "Explicit operator override", "actor": "user"} if value is True else value)
             for code, value in raw_overrides.items() if value
         }
-        self.current_status = "Validating product integrity"
+        self._set_status("Validating product integrity", "inspect_outputs")
         self._log("Decoding and hashing every orthomosaic and DSM block before atomic publication.")
         yield self._state()
         try:
@@ -1157,7 +1199,7 @@ class MicMacPipeline:
             except ProductValidationCancelled as exc:
                 raise StopRequested() from exc
             shutil.rmtree(staging, ignore_errors=True)
-            self.current_status = "Complete"
+            self._set_status("Complete", "inspect_outputs")
             self._log("Validated map product published.")
         else:
             write_product_contract(contract, product_contract_path)
@@ -1169,7 +1211,7 @@ class MicMacPipeline:
             )
             contract["artifacts"]["ortho"]["path"] = (quarantine_path / Path(staged["Orthomosaic"]).name).as_posix()
             contract["artifacts"]["dsm"]["path"] = (quarantine_path / Path(staged["DSM"]).name).as_posix()
-            self.current_status = contract["state"].capitalize()
+            self._set_status(contract["state"].capitalize(), "inspect_outputs")
             self._log(f"Map candidate quarantined: product state is {contract['state']}.")
         if contract["state"] != "accepted":
             write_product_contract(contract, product_contract_path)
@@ -1272,6 +1314,8 @@ class MicMacPipeline:
     ) -> Generator[Dict, None, None]:
         self.stop_event.clear()
         self.logs = []
+        self.failure = None
+        self._set_status("", "prepare_dataset")
         # Set to "_mini" once Schnaps writes a reduced Homol; downstream orientation
         # commands then read it via SH=_mini.
         self._homol_suffix = ""
@@ -1347,7 +1391,7 @@ class MicMacPipeline:
             },
         }
         if resume_run_dir is not None:
-            self.current_status = "Failed"
+            self._set_status("Failed", "prepare_dataset")
             self._log(
                 "This MicMac build cannot safely resume an unverified partial run. "
                 "Retry creates a new run and preserves the prior evidence."
@@ -1568,7 +1612,7 @@ class MicMacPipeline:
 
             def post_tapioca_filters(pattern: str) -> Generator[Dict, None, None]:
                 if run_schnaps:
-                    self.current_status = "Schnaps tie-point reduction"
+                    self._set_status("Schnaps tie-point reduction", "match_photos")
                     try:
                         # ExeWrite defaults to true, writing the reduced, homogeneously
                         # distributed Homol_mini; MoveBadImgs drops under-tied images.
@@ -1591,7 +1635,7 @@ class MicMacPipeline:
                         self._log(f"Schnaps reduction failed ({exc}); continuing with the full tie-point set.")
                         self._homol_suffix = ""
                 if homol_filter_masq:
-                    self.current_status = "HomolFilterMasq"
+                    self._set_status("HomolFilterMasq", "match_photos")
                     yield from self._run_cmd(
                         ["mm3d", "HomolFilterMasq", pattern, f"Masq3D={homol_filter_masq}"],
                         run_dir.as_posix(),
@@ -1619,7 +1663,7 @@ class MicMacPipeline:
                     except OSError:
                         shutil.copytree(inori_path, dest, dirs_exist_ok=True)
 
-            self.current_status = "Preparing dataset"
+            self._set_status("Preparing dataset", "prepare_dataset")
             self._log(f"Run directory: {run_dir}")
             self._log(f"Copying / linking images from {images_dir}")
             copy_or_symlink_images(images_dir, images_workdir.as_posix())
@@ -1645,7 +1689,7 @@ class MicMacPipeline:
 
             # Special handling for tiny datasets (<=2 images) to avoid heavy chunk/global steps.
             if len(all_images) <= 2:
-                self.current_status = "Building neighbor graph (small set)"
+                self._set_status("Building neighbor graph (small set)", "prepare_dataset")
                 images, neighbor_graph = build_neighbor_graph(
                     images_workdir.as_posix(),
                     neighbor_strategy,
@@ -1665,7 +1709,7 @@ class MicMacPipeline:
 
                 pattern_all = build_pattern(images)
                 env_small = gpu_env_for(0) if use_gpu_mode else None
-                self.current_status = "Tapioca (small set)"
+                self._set_status("Tapioca (small set)", "match_photos")
                 try:
                     yield from self._run_cmd(
                         tapioca_command(pattern_all, global_neighbor_file if tiepoint_mode == "file" else None),
@@ -1678,7 +1722,7 @@ class MicMacPipeline:
                     yield self._state()
                     return
 
-                self.current_status = "Tapas (small set)"
+                self._set_status("Tapas (small set)", "solve_cameras")
                 try:
                     yield from self._run_cmd(
                         ["mm3d", "Tapas", tapas_model, pattern_all, "Out=OriSmall"],
@@ -1695,7 +1739,7 @@ class MicMacPipeline:
 
                 ori_to_use = "OriSmall"
                 if make_sparse_cloud:
-                    self.current_status = "AperiCloud (small set)"
+                    self._set_status("AperiCloud (small set)", "solve_cameras")
                     yield from self._run_cmd(
                         ["mm3d", "AperiCloud", pattern_all, ori_to_use, "Out=Sparse_Small.ply"],
                         run_dir.as_posix(),
@@ -1713,7 +1757,7 @@ class MicMacPipeline:
                 self._write_qa_report(run_dir, qa_data)
                 self._gate_orientation_ratio(len(images), len(images), min_orientation_ratio, qa_overrides)
                 if pilot_qa_only:
-                    self.current_status = "Pilot QA ready (no map product)"
+                    self._set_status("Pilot QA ready (no map product)", "inspect_outputs")
                     self.manifest["finished_at"] = timestamp()
                     self.manifest["outputs"] = {"run_dir": run_dir.as_posix()}
                     write_json(run_dir / "manifest.json", self.manifest)
@@ -1724,7 +1768,7 @@ class MicMacPipeline:
                 if not generate_3d_surface:
                     self._log("Dense matching disabled; skipping Malt/C3DC and mosaic.")
                     self.status_banner = None
-                    self.current_status = "Orientation ready (no map product)"
+                    self._set_status("Orientation ready (no map product)", "inspect_outputs")
                     self.manifest["product"] = {"status": "not_built", "reason": "dense_surface_disabled"}
                     self.manifest["finished_at"] = timestamp()
                     self.manifest["outputs"] = {
@@ -1773,7 +1817,7 @@ class MicMacPipeline:
                 return
 
             # Neighbor graph (global, ensures chunk boundaries are connected)
-            self.current_status = "Building neighbor graph"
+            self._set_status("Building neighbor graph", "prepare_dataset")
             t0 = time.time()
             images, neighbor_graph = build_neighbor_graph(
                 images_workdir.as_posix(),
@@ -1805,7 +1849,7 @@ class MicMacPipeline:
                 pattern_all = build_pattern(images)
                 env_standard = gpu_env_for(0) if use_gpu_mode else None
 
-                self.current_status = "Tapioca (standard)"
+                self._set_status("Tapioca (standard)", "match_photos")
                 yield from self._run_cmd(
                     tapioca_command(pattern_all, global_neighbor_file if tiepoint_mode == "file" else None),
                     run_dir.as_posix(),
@@ -1835,7 +1879,7 @@ class MicMacPipeline:
                         f"Only {len(active_images)}/{len(images)} photos formed a connected tie-point component; "
                         f"retrying standard matching with boosted flight-order neighbors (m={boost_m})."
                     )
-                    self.current_status = "Tapioca retry (standard boosted)"
+                    self._set_status("Tapioca retry (standard boosted)", "match_photos")
                     yield from self._run_cmd(
                         tapioca_file_command(boosted_file.name),
                         run_dir.as_posix(),
@@ -1850,7 +1894,7 @@ class MicMacPipeline:
                             f"Boosted matching connected {len(active_images)}/{len(images)} photos; "
                             "trying bounded flight-line and multiscale recovery before any all-pairs search."
                         )
-                        self.current_status = "Tapioca retry (flight-line recovery)"
+                        self._set_status("Tapioca retry (flight-line recovery)", "match_photos")
                         yield from self._run_cmd(
                             tapioca_line_command(pattern_all),
                             run_dir.as_posix(),
@@ -1859,7 +1903,7 @@ class MicMacPipeline:
                         yield from post_tapioca_filters(pattern_all)
                         active_images = self._largest_homol_component(run_dir / "Homol", images)
                         if len(active_images) / max(1, len(images)) < minimum_coverage:
-                            self.current_status = "Tapioca retry (multiscale recovery)"
+                            self._set_status("Tapioca retry (multiscale recovery)", "match_photos")
                             yield from self._run_cmd(
                                 tapioca_mulscale_command(pattern_all),
                                 run_dir.as_posix(),
@@ -1873,7 +1917,7 @@ class MicMacPipeline:
                             f"Boosted matching connected {len(active_images)}/{len(images)} photos; "
                             "retrying with exhaustive standard matching before solving cameras."
                         )
-                        self.current_status = "Tapioca retry (standard exhaustive)"
+                        self._set_status("Tapioca retry (standard exhaustive)", "match_photos")
                         yield from self._run_cmd(
                             tapioca_all_command(pattern_all),
                             run_dir.as_posix(),
@@ -1915,7 +1959,7 @@ class MicMacPipeline:
                     )
 
                 pattern_orientation = build_pattern(active_images)
-                self.current_status = "Tapas (standard)"
+                self._set_status("Tapas (standard)", "solve_cameras")
                 ori_to_use = "OriRel"
                 # Use the Schnaps-reduced tie-points (Homol_mini) for the primary
                 # attempt; the Martini fallback below reverts to the full set so a
@@ -2000,14 +2044,14 @@ class MicMacPipeline:
                 # Downstream must read the SAME tie-point set the orientation used.
                 ori_sh_args = [f"SH={ori_sh}"] if ori_sh else []
                 if make_sparse_cloud:
-                    self.current_status = "AperiCloud (standard)"
+                    self._set_status("AperiCloud (standard)", "solve_cameras")
                     yield from self._run_cmd(
                         ["mm3d", "AperiCloud", pattern_oriented, ori_to_use, "Out=Sparse_Standard.ply", *ori_sh_args],
                         run_dir.as_posix(),
                         env=env_standard,
                     )
 
-                self.current_status = "Campari refinement"
+                self._set_status("Campari refinement", "refine_alignment")
                 # Campari keeps calibration FIXED by default (adjusts only orientation),
                 # which is the numerically stable choice on weak vegetation networks.
                 yield from self._run_cmd(
@@ -2035,7 +2079,7 @@ class MicMacPipeline:
                 self._write_qa_report(run_dir, qa_data)
                 self._gate_orientation_ratio(len(refined_images), len(images), min_orientation_ratio, qa_overrides)
                 if pilot_qa_only:
-                    self.current_status = "Pilot QA ready (no map product)"
+                    self._set_status("Pilot QA ready (no map product)", "inspect_outputs")
                     self.manifest["finished_at"] = timestamp()
                     self.manifest["outputs"] = {"run_dir": run_dir.as_posix()}
                     write_json(run_dir / "manifest.json", self.manifest)
@@ -2046,7 +2090,7 @@ class MicMacPipeline:
                 if not generate_3d_surface:
                     self._log("Dense matching disabled; skipping Malt/C3DC and mosaic.")
                     self.status_banner = None
-                    self.current_status = "Orientation ready (no map product)"
+                    self._set_status("Orientation ready (no map product)", "inspect_outputs")
                     self.manifest["product"] = {"status": "not_built", "reason": "dense_surface_disabled"}
                     self.manifest["finished_at"] = timestamp()
                     self.manifest["outputs"] = {
@@ -2105,7 +2149,7 @@ class MicMacPipeline:
 
                 pattern_chunk = build_pattern(chunk)
 
-                self.current_status = f"Tapioca {chunk_label}"
+                self._set_status(f"Tapioca {chunk_label}", "match_photos")
                 yield from self._run_cmd(
                     tapioca_command(pattern_chunk, chunk_neighbor_file if tiepoint_mode == "file" else None),
                     run_dir.as_posix(),
@@ -2114,7 +2158,7 @@ class MicMacPipeline:
                 yield from post_tapioca_filters(pattern_chunk)
 
                 if idx == 1 and not skip_calib:
-                    self.current_status = f"Tapas calibration ({chunk_label})"
+                    self._set_status(f"Tapas calibration ({chunk_label})", "calibrate_camera")
                     subset = chunk[: max(6, min(40, len(chunk) // 2 or len(chunk)))]
                     subset_pattern = build_pattern(subset)
                     self._log(f"Calibrating on subset ({len(subset)} images)")
@@ -2139,7 +2183,7 @@ class MicMacPipeline:
                             env=env_chunk,
                         )
 
-                self.current_status = f"Tapas {chunk_label}"
+                self._set_status(f"Tapas {chunk_label}", "solve_cameras")
                 try:
                     yield from self._run_cmd(
                         [
@@ -2179,7 +2223,7 @@ class MicMacPipeline:
                         boosted_file = run_dir / f"FileImagesNeighbour_chunk_{idx}_retry.xml"
                         write_mm3d_rel(boosted, boosted_file.as_posix())
 
-                        self.current_status = f"Tapioca retry {chunk_label} (boosted)"
+                        self._set_status(f"Tapioca retry {chunk_label} (boosted)", "match_photos")
                         yield from self._run_cmd(
                             tapioca_file_command(boosted_file.name),
                             run_dir.as_posix(),
@@ -2187,7 +2231,7 @@ class MicMacPipeline:
                         )
                         yield from post_tapioca_filters(pattern_chunk)
 
-                        self.current_status = f"Tapas {chunk_label} (boosted retry)"
+                        self._set_status(f"Tapas {chunk_label} (boosted retry)", "solve_cameras")
                         try:
                             yield from self._run_cmd(
                                 [
@@ -2207,20 +2251,20 @@ class MicMacPipeline:
                                 f"Boosted neighbor retry failed for {chunk_label}; falling back to Tapioca All + Tapas Fraser."
                             )
                             if bounded_recovery_enabled():
-                                self.current_status = f"Tapioca retry {chunk_label} (flight-line)"
+                                self._set_status(f"Tapioca retry {chunk_label} (flight-line)", "match_photos")
                                 yield from self._run_cmd(
                                     tapioca_line_command(pattern_chunk),
                                     run_dir.as_posix(),
                                     env=env_chunk,
                                 )
                                 yield from post_tapioca_filters(pattern_chunk)
-                            self.current_status = f"Tapioca retry {chunk_label} (All)"
+                            self._set_status(f"Tapioca retry {chunk_label} (All)", "match_photos")
                             yield from self._run_cmd(
                                 tapioca_all_command(pattern_chunk),
                                 run_dir.as_posix(),
                                 env=env_chunk,
                             )
-                            self.current_status = f"Tapas {chunk_label} (Fraser retry)"
+                            self._set_status(f"Tapas {chunk_label} (Fraser retry)", "solve_cameras")
                             yield from self._run_cmd(
                                 ["mm3d", "Tapas", "Fraser", pattern_chunk, f"InCal={calib_seed}", f"Out=OriChunk{idx}"],
                                 run_dir.as_posix(),
@@ -2228,13 +2272,13 @@ class MicMacPipeline:
                             )
                     else:
                         self._log(f"Tapas failed for {chunk_label}; retrying with Tapioca All + Tapas Fraser.")
-                        self.current_status = f"Tapioca retry {chunk_label}"
+                        self._set_status(f"Tapioca retry {chunk_label}", "match_photos")
                         yield from self._run_cmd(
                             tapioca_all_command(pattern_chunk),
                             run_dir.as_posix(),
                             env=env_chunk,
                         )
-                        self.current_status = f"Tapas {chunk_label} (Fraser retry)"
+                        self._set_status(f"Tapas {chunk_label} (Fraser retry)", "solve_cameras")
                         yield from self._run_cmd(
                             ["mm3d", "Tapas", "Fraser", pattern_chunk, f"InCal={calib_seed}", f"Out=OriChunk{idx}"],
                             run_dir.as_posix(),
@@ -2242,7 +2286,7 @@ class MicMacPipeline:
                         )
 
                 if make_sparse_cloud:
-                    self.current_status = f"AperiCloud {chunk_label}"
+                    self._set_status(f"AperiCloud {chunk_label}", "solve_cameras")
                     yield from self._run_cmd(
                         ["mm3d", "AperiCloud", pattern_chunk, f"OriChunk{idx}", f"Out=Sparse_Chunki_{idx}.ply"],
                         run_dir.as_posix(),
@@ -2255,7 +2299,7 @@ class MicMacPipeline:
                 yield self._state()
 
             # Global stitching
-            self.current_status = "Global Tapioca for stitching"
+            self._set_status("Global Tapioca for stitching", "merge_alignment")
             yield from self._run_cmd(
                 tapioca_file_command(global_neighbor_file.name),
                 run_dir.as_posix(),
@@ -2268,7 +2312,7 @@ class MicMacPipeline:
             # diagnostics and helped populate cross-boundary homologies above.
             global_seed = reuse_inori_name
             if global_seed is None:
-                self.current_status = "Coherent global orientation bootstrap"
+                self._set_status("Coherent global orientation bootstrap", "merge_alignment")
                 try:
                     yield from self._run_cmd(
                         ["mm3d", "Martini", pattern_all, "OriOut=GlobalSeed"],
@@ -2277,7 +2321,7 @@ class MicMacPipeline:
                     global_seed = "GlobalSeed"
                 except RuntimeError:
                     self._log("Global Martini bootstrap failed; allowing Tapas to initialize directly from global homologies.")
-            self.current_status = "Global Tapas refinement"
+            self._set_status("Global Tapas refinement", "merge_alignment")
             yield from self._run_cmd(
                 [
                     "mm3d",
@@ -2329,7 +2373,7 @@ class MicMacPipeline:
                     global_ori_name = "GlobalRelRetry"
                     oriented = retry_oriented
 
-            self.current_status = "Campari refinement"
+            self._set_status("Campari refinement", "refine_alignment")
             yield from self._run_cmd(
                 ["mm3d", "Campari", pattern_all, global_ori_name, "GlobalRel_Refined"],
                 run_dir.as_posix(),
@@ -2350,7 +2394,7 @@ class MicMacPipeline:
             self._write_qa_report(run_dir, qa_data)
             self._gate_orientation_ratio(oriented, len(images), min_orientation_ratio, qa_overrides)
             if pilot_qa_only:
-                self.current_status = "Pilot QA ready (no map product)"
+                self._set_status("Pilot QA ready (no map product)", "inspect_outputs")
                 self.manifest["finished_at"] = timestamp()
                 self.manifest["outputs"] = {"run_dir": run_dir.as_posix()}
                 write_json(run_dir / "manifest.json", self.manifest)
@@ -2361,7 +2405,7 @@ class MicMacPipeline:
             if not generate_3d_surface:
                 self._log("Dense matching disabled; skipping Malt/C3DC and mosaic.")
                 self.status_banner = None
-                self.current_status = "Orientation ready (no map product)"
+                self._set_status("Orientation ready (no map product)", "inspect_outputs")
                 self.manifest["product"] = {"status": "not_built", "reason": "dense_surface_disabled"}
                 self.manifest["finished_at"] = timestamp()
                 self.manifest["outputs"] = {
@@ -2410,7 +2454,7 @@ class MicMacPipeline:
         except StopRequested:
             if run_dir:
                 self._quarantine_private_stages(run_dir, "cancelled")
-            self.current_status = "Stopped"
+            self._set_status("Stopped", self.current_stage)
             yield self._state()
             return
         except Exception as exc:
@@ -2418,5 +2462,5 @@ class MicMacPipeline:
             if run_dir:
                 self._log_mm_error(run_dir.as_posix())
                 self._quarantine_private_stages(run_dir, "pipeline-failed")
-            self.current_status = "Failed"
+            self._set_status("Failed", self.current_stage)
             yield self._state()

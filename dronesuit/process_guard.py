@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """Crash-safe supervision for long-running external tools.
 
 The UI server must be able to die without leaving a photogrammetry engine or
@@ -28,7 +29,12 @@ from pathlib import Path
 from typing import Any
 
 _DEFAULT_GRACE_SECONDS = 3.0
+_MEMORY_STOP_GRACE_SECONDS = 0.5
 _POLL_SECONDS = 0.1
+_MIB = 1024**2
+_GIB = 1024**3
+MEMORY_GUARD_EXIT_CODE = 75
+MEMORY_GUARD_DIAGNOSTIC_PREFIX = "dronesuit process guard: memory safety stop:"
 CONTAINER_MANAGED_LABEL = "io.dronesuit.managed"
 CONTAINER_RUN_LABEL = "io.dronesuit.run-id"
 _CONTAINER_ID = re.compile(r"^[0-9a-fA-F]{12,64}$")
@@ -42,6 +48,151 @@ class ManagedContainerCleanup:
     runtime: str
     cidfile: str | Path
     run_id: str
+
+
+class ProcessMemorySafetyStop(RuntimeError):
+    """Typed owner-side representation of a process-guard memory stop."""
+
+    def __init__(self, stage: str, diagnostic: str = "", output_tail: Sequence[str] = ()) -> None:
+        self.stage = str(stage or "External map process")
+        self.diagnostic = str(diagnostic or "").strip()
+        self.output_tail = tuple(str(line) for line in output_tail if str(line).strip())[-30:]
+        match = re.search(r"\[([a-z0-9_]+)\]", self.diagnostic.lower())
+        self.reason_code = match.group(1) if match else "memory_guard_stop"
+        super().__init__(
+            f"{self.stage} stopped safely before the computer ran out of memory. "
+            "No product was published from the incomplete stage. Free memory or choose different "
+            "Expert controls, then retry."
+        )
+
+    @classmethod
+    def from_output(cls, stage: str, output: Sequence[str]) -> "ProcessMemorySafetyStop":
+        tail = tuple(str(line).strip() for line in output if str(line).strip())[-30:]
+        diagnostic = next(
+            (line for line in reversed(tail) if MEMORY_GUARD_DIAGNOSTIC_PREFIX in line),
+            "",
+        )
+        return cls(stage, diagnostic=diagnostic, output_tail=tail)
+
+    def failure_payload(self, *, engine: str) -> dict[str, Any]:
+        evidence: dict[str, Any] = {
+            "reason_code": self.reason_code,
+            "process_exit_code": MEMORY_GUARD_EXIT_CODE,
+            "stage_label": self.stage,
+        }
+        if self.diagnostic:
+            evidence["diagnostic"] = self.diagnostic
+        if self.output_tail:
+            evidence["output_tail"] = list(self.output_tail)
+        return {
+            "schema": "dronesuit.pipeline-failure/v1",
+            "status": "action_required",
+            "category": "resource",
+            "code": f"{str(engine).strip().lower() or 'engine'}.memory_safety_stop",
+            "stage": self.stage,
+            "summary": "Build stopped safely before memory exhaustion",
+            "message": str(self),
+            "exit_code": MEMORY_GUARD_EXIT_CODE,
+            "retryable": True,
+            "overrideable": False,
+            "evidence": evidence,
+            "actions": [
+                {"code": "free_memory", "label": "Free memory and retry"},
+                {"code": "expert", "label": "Review Expert controls"},
+            ],
+        }
+
+
+def _effective_memory_total_bytes(
+    *,
+    meminfo: Path = Path("/proc/meminfo"),
+    proc_cgroup: Path = Path("/proc/self/cgroup"),
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+) -> int | None:
+    """Return the smaller of Linux/WSL physical and cgroup memory limits."""
+
+    physical_total: int | None = None
+    try:
+        for line in meminfo.read_text(encoding="ascii").splitlines():
+            if not line.startswith("MemTotal:"):
+                continue
+            fields = line.split()
+            if len(fields) == 3 and fields[2] == "kB":
+                value = int(fields[1]) * 1024
+                physical_total = value if value > 0 else None
+            break
+    except (OSError, UnicodeError, ValueError):
+        physical_total = None
+
+    candidates = [
+        cgroup_root / "memory.max",
+        cgroup_root / "memory" / "memory.limit_in_bytes",
+    ]
+    try:
+        for line in proc_cgroup.read_text(encoding="ascii").splitlines():
+            hierarchy, controllers, raw_path = line.split(":", 2)
+            relative = Path(raw_path.lstrip("/"))
+            if ".." in relative.parts:
+                continue
+            if hierarchy == "0" and not controllers:
+                candidates.append(cgroup_root / relative / "memory.max")
+            elif "memory" in controllers.split(","):
+                candidates.extend((
+                    cgroup_root / "memory" / relative / "memory.limit_in_bytes",
+                    cgroup_root / relative / "memory.limit_in_bytes",
+                ))
+    except (OSError, UnicodeError, ValueError):
+        pass
+
+    finite_limits: list[int] = []
+    for path in candidates:
+        try:
+            raw = path.read_text(encoding="ascii").strip()
+            if raw == "max":
+                continue
+            value = int(raw)
+        except (OSError, UnicodeError, ValueError):
+            continue
+        # cgroup v1 represents unlimited memory with a very large sentinel.
+        if 0 < value < (1 << 60):
+            finite_limits.append(value)
+    totals = [value for value in (physical_total, *finite_limits) if value is not None]
+    return min(totals) if totals else None
+
+
+def external_process_memory_guard_kwargs(*, total_memory_bytes: int | None = None) -> dict[str, int]:
+    """Return conservative limits for heavyweight local map-engine processes."""
+
+    if os.name != "posix" or not sys.platform.startswith("linux"):
+        return {}
+    total = total_memory_bytes if total_memory_bytes is not None else _effective_memory_total_bytes()
+    if total is None or total <= 0:
+        # The lower-level guard validates procfs before launching the workload.
+        return {"guard_min_system_available_bytes": 512 * _MIB}
+    return {
+        "guard_max_group_rss_bytes": max(1, int(total * 0.72)),
+        "guard_min_system_available_bytes": min(2 * _GIB, max(512 * _MIB, total // 8)),
+    }
+
+
+@dataclass(frozen=True)
+class _MemoryGuardLimits:
+    max_group_rss_bytes: int | None = None
+    min_system_available_bytes: int | None = None
+
+    @property
+    def enabled(self) -> bool:
+        return self.max_group_rss_bytes is not None or self.min_system_available_bytes is not None
+
+
+def _normalise_positive_bytes(value: int | None, name: str) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be a positive integer number of bytes")
+    if value <= 0:
+        raise ValueError(f"{name} must be a positive integer number of bytes")
+    return value
 
 
 def _normalise_command(command: Sequence[str | bytes | os.PathLike[str] | os.PathLike[bytes]]) -> list[str]:
@@ -98,6 +249,8 @@ def guarded_popen(
     command: Sequence[str | bytes | os.PathLike[str] | os.PathLike[bytes]],
     *,
     guard_grace_seconds: float = _DEFAULT_GRACE_SECONDS,
+    guard_max_group_rss_bytes: int | None = None,
+    guard_min_system_available_bytes: int | None = None,
     container_cleanup: ManagedContainerCleanup | None = None,
     **kwargs: Any,
 ) -> subprocess.Popen[Any]:
@@ -105,7 +258,9 @@ def guarded_popen(
 
     The returned object represents the guard, which mirrors the command's
     stdout, stderr, stdin, and exit status.  Existing cancellation code can
-    signal it as it would any other ``Popen`` instance.
+    signal it as it would any other ``Popen`` instance.  On Linux, callers may
+    opt into a process-group RSS ceiling and/or a minimum host-memory reserve.
+    The reserve is measured as ``MemAvailable + SwapFree``.
     """
 
     argv = _normalise_command(command)
@@ -115,9 +270,21 @@ def guarded_popen(
         raise ValueError("process guarding does not permit an executable override")
     if guard_grace_seconds < 0 or guard_grace_seconds > 60:
         raise ValueError("guard_grace_seconds must be between 0 and 60")
+    memory_limits = _MemoryGuardLimits(
+        max_group_rss_bytes=_normalise_positive_bytes(
+            guard_max_group_rss_bytes,
+            "guard_max_group_rss_bytes",
+        ),
+        min_system_available_bytes=_normalise_positive_bytes(
+            guard_min_system_available_bytes,
+            "guard_min_system_available_bytes",
+        ),
+    )
     cleanup = _normalise_container_cleanup(container_cleanup, argv) if container_cleanup is not None else None
 
     if os.name != "posix":
+        if memory_limits.enabled:
+            raise ValueError("process memory guarding is only supported on POSIX systems with procfs")
         return subprocess.Popen(argv, **kwargs)
 
     # The guard owns session creation.  os.setsid was the legacy equivalent at
@@ -146,6 +313,10 @@ def guarded_popen(
         "--grace-seconds",
         str(float(guard_grace_seconds)),
     ]
+    if memory_limits.max_group_rss_bytes is not None:
+        guard_argv.extend(("--max-group-rss-bytes", str(memory_limits.max_group_rss_bytes)))
+    if memory_limits.min_system_available_bytes is not None:
+        guard_argv.extend(("--min-system-available-bytes", str(memory_limits.min_system_available_bytes)))
     for fd in forward_fds:
         guard_argv.extend(("--forward-fd", str(fd)))
     if cleanup is not None:
@@ -264,6 +435,108 @@ def terminate_guarded_process(process: subprocess.Popen[Any], *, timeout: float 
         except subprocess.TimeoutExpired:
             pass
     return True
+
+
+def _proc_process_group(stat_text: str) -> int | None:
+    # The command name is parenthesized and may itself contain spaces or ')'.
+    closing_paren = stat_text.rfind(")")
+    if closing_paren < 0:
+        return None
+    fields = stat_text[closing_paren + 1 :].split()
+    if len(fields) < 3:
+        return None
+    try:
+        return int(fields[2])
+    except ValueError:
+        return None
+
+
+def _process_group_rss_bytes(group: int, *, proc_root: Path = Path("/proc")) -> int | None:
+    """Return summed resident bytes for members of one Linux process group."""
+
+    try:
+        page_size = int(os.sysconf("SC_PAGE_SIZE"))
+        entries = tuple(proc_root.iterdir())
+    except (OSError, ValueError):
+        return None
+
+    total = 0
+    measured_members = 0
+    for entry in entries:
+        if not entry.name.isdecimal():
+            continue
+        try:
+            stat_text = (entry / "stat").read_text(encoding="ascii")
+        except (OSError, UnicodeError):
+            continue
+        if _proc_process_group(stat_text) != group:
+            continue
+        try:
+            statm_fields = (entry / "statm").read_text(encoding="ascii").split()
+            resident_pages = int(statm_fields[1])
+        except (IndexError, OSError, UnicodeError, ValueError):
+            continue
+        if resident_pages < 0:
+            continue
+        measured_members += 1
+        total += resident_pages * page_size
+    return total if measured_members else None
+
+
+def _system_memory_headroom_bytes(*, proc_root: Path = Path("/proc")) -> int | None:
+    """Return Linux MemAvailable plus SwapFree in bytes."""
+
+    try:
+        lines = (proc_root / "meminfo").read_text(encoding="ascii").splitlines()
+    except (OSError, UnicodeError):
+        return None
+    values: dict[str, int] = {}
+    for line in lines:
+        key, separator, raw_value = line.partition(":")
+        if not separator or key not in {"MemAvailable", "SwapFree"}:
+            continue
+        fields = raw_value.split()
+        if len(fields) != 2 or fields[1] != "kB":
+            return None
+        try:
+            values[key] = int(fields[0]) * 1024
+        except ValueError:
+            return None
+    if values.keys() < {"MemAvailable", "SwapFree"}:
+        return None
+    return values["MemAvailable"] + values["SwapFree"]
+
+
+def _memory_monitor_support_error(limits: _MemoryGuardLimits) -> str | None:
+    if limits.max_group_rss_bytes is not None and _process_group_rss_bytes(os.getpgrp()) is None:
+        return "[monitor_unavailable] Linux procfs process RSS accounting is unavailable"
+    if limits.min_system_available_bytes is not None and _system_memory_headroom_bytes() is None:
+        return "[monitor_unavailable] Linux procfs system memory accounting is unavailable"
+    return None
+
+
+def _memory_limit_violation(limits: _MemoryGuardLimits, group: int) -> str | None:
+    if limits.max_group_rss_bytes is not None:
+        group_rss = _process_group_rss_bytes(group)
+        if group_rss is None:
+            if _group_exists(group):
+                return "[monitor_unavailable] process-group RSS accounting became unavailable"
+        elif group_rss > limits.max_group_rss_bytes:
+            return (
+                f"[group_rss_limit] process-group RSS {group_rss} bytes exceeded the configured "
+                f"limit {limits.max_group_rss_bytes} bytes"
+            )
+    if limits.min_system_available_bytes is not None:
+        headroom = _system_memory_headroom_bytes()
+        if headroom is None:
+            return "[monitor_unavailable] system memory accounting became unavailable"
+        if headroom < limits.min_system_available_bytes:
+            return (
+                f"[system_memory_reserve] system memory headroom {headroom} bytes "
+                f"(MemAvailable + SwapFree) fell below "
+                f"the configured reserve {limits.min_system_available_bytes} bytes"
+            )
+    return None
 
 
 def _group_exists(group: int) -> bool:
@@ -399,7 +672,15 @@ def cleanup_managed_container(cleanup: ManagedContainerCleanup) -> bool:
 
 def _parse_guard_args(
     argv: list[str],
-) -> tuple[int, int, float, tuple[int, ...], ManagedContainerCleanup | None, list[str]]:
+) -> tuple[
+    int,
+    int,
+    float,
+    tuple[int, ...],
+    ManagedContainerCleanup | None,
+    _MemoryGuardLimits,
+    list[str],
+]:
     try:
         separator = argv.index("--")
     except ValueError as exc:
@@ -411,6 +692,7 @@ def _parse_guard_args(
     grace = _DEFAULT_GRACE_SECONDS
     forward_fds: list[int] = []
     cleanup_values: dict[str, str] = {}
+    memory_values: dict[str, int] = {}
     index = 0
     while index < len(options):
         option = options[index]
@@ -425,6 +707,8 @@ def _parse_guard_args(
             grace = float(value)
         elif option == "--forward-fd":
             forward_fds.append(int(value))
+        elif option in {"--max-group-rss-bytes", "--min-system-available-bytes"}:
+            memory_values[option] = int(value)
         elif option in {"--container-runtime", "--container-cidfile", "--container-run-id"}:
             cleanup_values[option] = value
         else:
@@ -436,6 +720,16 @@ def _parse_guard_args(
         raise ValueError("invalid sentinel fd")
     if grace < 0 or grace > 60:
         raise ValueError("invalid grace period")
+    memory_limits = _MemoryGuardLimits(
+        max_group_rss_bytes=_normalise_positive_bytes(
+            memory_values.get("--max-group-rss-bytes"),
+            "max group RSS",
+        ),
+        min_system_available_bytes=_normalise_positive_bytes(
+            memory_values.get("--min-system-available-bytes"),
+            "minimum system available memory",
+        ),
+    )
     normalised_command = _normalise_command(command)
     cleanup: ManagedContainerCleanup | None = None
     if cleanup_values:
@@ -450,7 +744,7 @@ def _parse_guard_args(
             ),
             normalised_command,
         )
-    return parent_pid, sentinel_fd, grace, tuple(forward_fds), cleanup, normalised_command
+    return parent_pid, sentinel_fd, grace, tuple(forward_fds), cleanup, memory_limits, normalised_command
 
 
 def _mirror_exit_status(returncode: int) -> int:
@@ -469,10 +763,24 @@ def _mirror_exit_status(returncode: int) -> int:
 
 def _guard_main(argv: list[str]) -> int:
     try:
-        parent_pid, sentinel_fd, grace, forward_fds, container_cleanup, command = _parse_guard_args(argv)
+        (
+            parent_pid,
+            sentinel_fd,
+            grace,
+            forward_fds,
+            container_cleanup,
+            memory_limits,
+            command,
+        ) = _parse_guard_args(argv)
     except (TypeError, ValueError) as exc:
         print(f"dronesuit process guard: {exc}", file=sys.stderr)
         return 64
+
+    monitor_error = _memory_monitor_support_error(memory_limits)
+    if monitor_error is not None:
+        print(f"{MEMORY_GUARD_DIAGNOSTIC_PREFIX} {monitor_error}", file=sys.stderr, flush=True)
+        os.close(sentinel_fd)
+        return MEMORY_GUARD_EXIT_CODE
 
     shutdown_signal = 0
 
@@ -499,8 +807,13 @@ def _guard_main(argv: list[str]) -> int:
         return 127
 
     parent_missing = os.getppid() != parent_pid
+    memory_violation: str | None = None
     try:
         while child.poll() is None and not shutdown_signal and not parent_missing:
+            if memory_limits.enabled:
+                memory_violation = _memory_limit_violation(memory_limits, child.pid)
+                if memory_violation is not None:
+                    break
             readable, _, _ = select.select((sentinel_fd,), (), (), _POLL_SECONDS)
             if readable:
                 try:
@@ -509,6 +822,19 @@ def _guard_main(argv: list[str]) -> int:
                     parent_missing = True
             if os.getppid() != parent_pid:
                 parent_missing = True
+        if memory_violation is not None:
+            print(
+                f"{MEMORY_GUARD_DIAGNOSTIC_PREFIX} {memory_violation}",
+                file=sys.stderr,
+                flush=True,
+            )
+            _terminate_child_group(child, min(grace, _MEMORY_STOP_GRACE_SECONDS))
+            if container_cleanup is not None:
+                try:
+                    cleanup_managed_container(container_cleanup)
+                except (OSError, ValueError):
+                    pass
+            return MEMORY_GUARD_EXIT_CODE
         if shutdown_signal or parent_missing:
             _terminate_child_group(child, grace)
             if container_cleanup is not None:

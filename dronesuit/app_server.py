@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 from __future__ import annotations
 
 import argparse
@@ -16,7 +17,7 @@ import zipfile
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Mapping
 from urllib.parse import parse_qs, urlparse
 
 from . import __version__
@@ -40,10 +41,14 @@ from .photo_map_engine import (
     build_map_command_plan,
     config_from_payload,
     create_photo_subset,
+    engine_names,
+    engine_working_space_multiplier,
     inspect_photo_set,
     list_images,
+    resolve_colmap_ortho_resolution_m,
     suggest_map_build,
 )
+from . import plugins as plugin_seam
 from .colmap_engine import baseline_path_for
 from .paths import LEGACY_ORTHO_ROOT
 from .product_contract import validate_product_contract, verify_product_artifacts
@@ -53,7 +58,7 @@ from .safe_ops import OperationLog, RuntimeInstanceLock, environment_summary
 # Files the UI may register from map-run directories (previews, deliverables, QA).
 ARTIFACT_EXTS = {
     ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".json", ".geojson",
-    ".txt", ".log", ".ply", ".las", ".csv", ".zip", ".html", ".md",
+    ".txt", ".log", ".ply", ".las", ".laz", ".wkt", ".csv", ".zip", ".html", ".md",
 }
 
 
@@ -103,6 +108,7 @@ PRIMARY_ROUTES = {
         "/",
         "/app.js",
         "/styles.css",
+        "/media/dronesuit_icon.png",
         "/media/orthomosaic-canopy.png",
     ],
     "POST": [
@@ -349,7 +355,11 @@ class DronesuitHandler(BaseHTTPRequestHandler):
                 self._json(HTTPStatus.NOT_FOUND, {"error": "Artifact capability not found in the current project."})
                 return
             context = PROJECTS.artifact_context(artifact_id)
-            if context and not _artifact_identity_is_current(context["run"], target):
+            if context and not _artifact_identity_is_current(
+                context["run"],
+                target,
+                record=context.get("record"),
+            ):
                 self._json(
                     HTTPStatus.CONFLICT,
                     {"error": "This accepted artifact changed after validation and is no longer downloadable as a trusted product."},
@@ -393,6 +403,17 @@ class DronesuitHandler(BaseHTTPRequestHandler):
             return
         if parsed.path == "/media/orthomosaic-canopy.png":
             self._serve_file(SUITE_WEB / "media" / "orthomosaic-canopy.png")
+            return
+        if parsed.path == "/media/dronesuit_icon.png":
+            self._serve_file(SUITE_WEB / "media" / "dronesuit_icon.png")
+            return
+        plugin_route = plugin_seam.REGISTRY.routes_get.get(parsed.path)
+        if plugin_route is not None:
+            try:
+                plugin_route(self, parsed, None)
+            except Exception as exc:
+                if not self._response_started:
+                    self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"Plugin route failed: {exc}"})
             return
         self._json(HTTPStatus.NOT_FOUND, {"error": "not found"})
 
@@ -530,6 +551,7 @@ class DronesuitHandler(BaseHTTPRequestHandler):
                         "suggestion": suggestion.to_json(),
                         "dataset": dataset,
                         "preflight": _map_storage_preflight(suggestion.output_root, inspection.total_size_bytes, suggestion.engine),
+                        "georeference_preflight": _map_georeference_preflight(suggestion, inspection),
                     },
                 )
                 return
@@ -593,6 +615,7 @@ class DronesuitHandler(BaseHTTPRequestHandler):
                 inspection = inspect_photo_set(photos_dir)
                 config = config_from_payload(payload.get("config", payload), inspection)
                 images = list_images(photos_dir)
+                reference_preflight = _map_georeference_preflight(config, inspection)
                 self._json(
                     HTTPStatus.OK,
                     {
@@ -604,6 +627,7 @@ class DronesuitHandler(BaseHTTPRequestHandler):
                             inspection.total_size_bytes,
                             config.engine,
                         ),
+                        "georeference_preflight": reference_preflight,
                     },
                 )
                 return
@@ -629,6 +653,10 @@ class DronesuitHandler(BaseHTTPRequestHandler):
             if parsed.path in {"/api/package/export", "/api/report/export"}:
                 with WORKFLOW_LOCK:
                     self._package_export(payload)
+                return
+            plugin_route = plugin_seam.REGISTRY.routes_post.get(parsed.path)
+            if plugin_route is not None:
+                plugin_route(self, parsed, payload)
                 return
             self._json(HTTPStatus.NOT_FOUND, {"error": "not found"})
         except Exception as exc:
@@ -776,6 +804,7 @@ class DronesuitHandler(BaseHTTPRequestHandler):
                     "inspection": inspection.to_json(),
                     "suggestion": suggestion.to_json(),
                     "preflight": _map_storage_preflight(suggestion.output_root, inspection.total_size_bytes, suggestion.engine),
+                    "georeference_preflight": _map_georeference_preflight(suggestion, inspection),
                 },
             )
             return
@@ -874,6 +903,18 @@ class DronesuitHandler(BaseHTTPRequestHandler):
         if payload.get("output_root") and "output_root" not in config_payload:
             config_payload["output_root"] = payload["output_root"]
         config = config_from_payload(config_payload, inspection)
+        reference_preflight = _map_georeference_preflight(config, inspection)
+        if not reference_preflight["ok"]:
+            self._json(
+                HTTPStatus.UNPROCESSABLE_ENTITY,
+                {
+                    "ok": False,
+                    "error_code": "georeference_preflight",
+                    "error": reference_preflight["message"],
+                    "georeference_preflight": reference_preflight,
+                },
+            )
+            return
         acknowledgements = payload.get("acknowledgements") or config_payload.get("acknowledgements") or []
         acknowledgements = acknowledgements if isinstance(acknowledgements, list) else []
         if not _segment_decision_accepted(inspection.to_json(), acknowledgements):
@@ -1118,6 +1159,7 @@ class DronesuitHandler(BaseHTTPRequestHandler):
             staging = run_root / f".products-override-{uuid.uuid4().hex[:8]}"
             staging.mkdir(parents=True)
             originals: list[Path] = []
+            quarantine_root: Path | None = None
             try:
                 for kind, filename in (("ortho", "Orthomosaic.tif"), ("dsm", "DSM.tif")):
                     artifact = (overridden.get("artifacts") or {}).get(kind) or {}
@@ -1130,7 +1172,52 @@ class DronesuitHandler(BaseHTTPRequestHandler):
                     except OSError:
                         shutil.copy2(source, destination)
                     originals.append(source)
+                    quarantine_root = source.parent if quarantine_root is None else quarantine_root
+                    if source.parent != quarantine_root:
+                        raise ValueError("The quarantined raster pair comes from different candidate attempts.")
                     artifact["path"] = str(product_dir / filename)
+                publication_bundle = quarantine_root / "PublicationBundle" if quarantine_root else None
+                if publication_bundle is not None and publication_bundle.is_dir():
+                    for name in ("DenseCloud.laz", "DenseCloud.validation.json"):
+                        source = quarantine_root / name
+                        if source.is_file():
+                            try:
+                                os.link(source, staging / name)
+                            except OSError:
+                                shutil.copy2(source, staging / name)
+                    sparse_model = quarantine_root / "SparseModel"
+                    if sparse_model.is_dir():
+                        shutil.copytree(sparse_model, staging / "SparseModel", copy_function=shutil.copy2)
+                    for source in sorted(publication_bundle.rglob("*")):
+                        if not source.is_file():
+                            continue
+                        relative = source.relative_to(publication_bundle)
+                        destination = staging / relative
+                        destination.parent.mkdir(parents=True, exist_ok=True)
+                        try:
+                            os.link(source, destination)
+                        except OSError:
+                            shutil.copy2(source, destination)
+                    required = [staging / name for name in ("Confidence.tif", "Preview.png", "QualityReport.json")]
+                    if not all(path.is_file() for path in required):
+                        raise ValueError("The quarantined candidate has an incomplete preview, confidence, or QA bundle.")
+                    try:
+                        quality_report = json.loads((staging / "QualityReport.json").read_text(encoding="utf-8"))
+                    except (OSError, json.JSONDecodeError) as exc:
+                        raise ValueError(f"The quarantined quality report is unreadable: {exc}") from exc
+                    from .colmap_engine import _build_publication_bundle
+
+                    overridden["bundle"] = _build_publication_bundle(
+                        staging,
+                        product_dir,
+                        overridden,
+                        metric_definition_version=(
+                            str(quality_report.get("metric_definition_version"))
+                            if quality_report.get("metric_definition_version") is not None
+                            else None
+                        ),
+                        stop_event=None,
+                    )
                 # Validate the final JSON shape before making the product visible.
                 issues = validate_product_contract(overridden)
                 if issues:
@@ -1155,6 +1242,7 @@ class DronesuitHandler(BaseHTTPRequestHandler):
                 qa=overridden.get("qa"),
                 qa_failures=active_failures,
                 overrideable_failures=active_overrideable,
+                failure=None if published else run.get("failure"),
             )
             record = PROJECTS.record_override(run_id, code=code, reason=reason, acknowledgement=acknowledgement)
         except Exception:
@@ -1170,6 +1258,7 @@ class DronesuitHandler(BaseHTTPRequestHandler):
                 qa=run.get("qa"),
                 qa_failures=run.get("qa_failures") or [],
                 overrideable_failures=run.get("overrideable_failures") or [],
+                failure=run.get("failure"),
             )
             raise
         if published:
@@ -1192,16 +1281,89 @@ class DronesuitHandler(BaseHTTPRequestHandler):
         previous = PROJECTS.run(run_id)
         if not previous:
             raise ValueError("Run was not found.")
+        previous_failure = previous.get("failure")
+        if isinstance(previous_failure, dict) and previous_failure.get("retryable") is False:
+            raise ValueError(
+                "This run is marked non-retryable. Review its preserved evidence or start a new build from the photo set."
+            )
+        requested_mode = str(payload.get("mode") or "retry_new_run").strip().lower()
+        if requested_mode not in {"retry_new_run", "resume_post_dense"}:
+            raise ValueError("Unknown build restart mode.")
         config_payload = dict(previous.get("configuration") or {})
         config_payload.update(payload.get("overrides") if isinstance(payload.get("overrides"), dict) else {})
-        config_payload["resume_from_existing"] = False
+        config_payload["resume_from_existing"] = requested_mode == "resume_post_dense"
         photos_dir = str(previous.get("photos_dir") or "")
+        metadata_check = PROJECTS.compare_dataset_metadata(
+            photos_dir,
+            expected_fingerprint=str(previous.get("dataset_fingerprint") or ""),
+        )
+        if metadata_check.get("matches") is False:
+            raise ValueError(
+                "The photo folder's filenames or sizes changed after the selected run. "
+                "Inspect it as a new dataset before building again."
+            )
         inspection = inspect_photo_set(photos_dir)
-        if inspection.preflight_blockers:
+        if requested_mode != "resume_post_dense" and inspection.preflight_blockers:
             raise ValueError(str(inspection.preflight_blockers[0].get("message") or "The photo set is not buildable."))
         config = config_from_payload(config_payload, inspection)
+        reference_preflight = _map_georeference_preflight(config, inspection)
+        if requested_mode != "resume_post_dense" and not reference_preflight["ok"]:
+            self._json(
+                HTTPStatus.UNPROCESSABLE_ENTITY,
+                {
+                    "ok": False,
+                    "error_code": "georeference_preflight",
+                    "error": reference_preflight["message"],
+                    "georeference_preflight": reference_preflight,
+                },
+            )
+            return
+        resume_run_dir: str | None = None
+        checkpoint_validation: dict[str, Any] | None = None
+        if requested_mode == "resume_post_dense":
+            if str(previous.get("engine") or "").lower() != "colmap":
+                raise ValueError("Saved-surface resume is available only for COLMAP runs. Choose Rebuild from photos.")
+            previous_run_dir = str(previous.get("run_dir") or "")
+            if not previous_run_dir:
+                raise ValueError("This run has no saved surface directory. Choose Rebuild from photos.")
+            from . import colmap_engine
+
+            support = colmap_engine.restart_support(previous_run_dir)
+            if not support.get("supported") or support.get("mode") != "resume_post_dense":
+                raise ValueError(
+                    "This run has no verified post-dense checkpoint. Choose Rebuild from photos; historical loose files are never reused."
+                )
+            use_graph_bounds = (
+                str(config.tiepoint_profile or "standard").lower() == "forest_low_texture"
+                or bool(config.colmap_graph_bounds_explicit)
+            )
+            upstream_config = colmap_engine.post_dense_checkpoint_config(
+                dense_quality=str(config.dense_quality or "balanced"),
+                require_utm=bool(config.require_utm),
+                matching_strategy=str(config.colmap_matching_strategy or "auto"),
+                tiepoint_profile=str(config.tiepoint_profile or "standard"),
+                recovery_matching=str(config.recovery_matching or "boosted"),
+                sequential_overlap=config.seq_m if use_graph_bounds else None,
+                spatial_max_distance_m=config.gps_radius_m if use_graph_bounds else None,
+                spatial_max_num_neighbors=config.gps_max_degree if use_graph_bounds else None,
+                min_registration_ratio=config.min_registration_ratio,
+                min_aoi_extent_ratio=config.min_aoi_extent_ratio,
+            )
+            try:
+                checkpoint_identity = colmap_engine.post_dense_checkpoint_identity(previous_run_dir)
+                checkpoint_validation = colmap_engine.validate_post_dense_checkpoint(
+                    previous_run_dir,
+                    expected_dataset_digest=str(checkpoint_identity["dataset_digest"]),
+                    expected_upstream_config=upstream_config,
+                    verify_files=False,
+                )
+            except colmap_engine.CheckpointValidationError as exc:
+                raise ValueError(f"Saved surface cannot be resumed: {exc}") from exc
+            resume_run_dir = previous_run_dir
         acknowledgements = payload.get("acknowledgements") if isinstance(payload.get("acknowledgements"), list) else []
-        if not _segment_decision_accepted(inspection.to_json(), acknowledgements):
+        if requested_mode != "resume_post_dense" and not _segment_decision_accepted(
+            inspection.to_json(), acknowledgements
+        ):
             self._json(
                 HTTPStatus.UNPROCESSABLE_ENTITY,
                 {
@@ -1214,7 +1376,20 @@ class DronesuitHandler(BaseHTTPRequestHandler):
                 },
             )
             return
-        storage = _map_storage_preflight(config.output_root, inspection.total_size_bytes, config.engine)
+        resume_storage_plan: dict[str, Any] | None = None
+        if requested_mode == "resume_post_dense":
+            from . import colmap_engine
+
+            resume_storage_plan = colmap_engine.estimate_post_dense_resume_storage(
+                checkpoint_validation or {},
+                ortho_resolution_m=resolve_colmap_ortho_resolution_m(config, inspection),
+            )
+        storage = _map_storage_preflight(
+            config.output_root,
+            inspection.total_size_bytes,
+            config.engine,
+            resume_plan=resume_storage_plan,
+        )
         if not storage["ok"] and not _storage_risk_accepted(acknowledgements, storage):
             self._json(
                 HTTPStatus.INSUFFICIENT_STORAGE,
@@ -1228,20 +1403,34 @@ class DronesuitHandler(BaseHTTPRequestHandler):
             )
             return
         suggestion = suggest_map_build(inspection)
-        dataset = PROJECTS.set_dataset(
-            photos_dir,
-            inspection=inspection.to_json(),
-            suggestion=suggestion.to_json(),
-            strong=True,
-        )
-        if dataset.get("fingerprint") != previous.get("dataset_fingerprint"):
-            raise ValueError("The photo folder changed after the selected run. Inspect it as a new dataset before building again.")
-        PROJECTS.set_configuration(
-            suggested=suggestion.to_json(),
-            overrides=config_payload,
-            acknowledgements=acknowledgements,
-        )
-        result = MAPS.start(photos_dir, config, defer_start=True)
+        if requested_mode == "resume_post_dense":
+            # The worker performs the only strong checkpoint/source comparison,
+            # with cancellation and visible progress. Do not rewrite current
+            # project dataset/configuration before that trust decision.
+            dataset = {"fingerprint": previous.get("dataset_fingerprint")}
+        else:
+            dataset_evidence = PROJECTS.fingerprint_dataset(photos_dir, strong=True)
+            if dataset_evidence.get("fingerprint") != previous.get("dataset_fingerprint"):
+                raise ValueError("The photo folder changed after the selected run. Inspect it as a new dataset before building again.")
+            dataset = PROJECTS.set_dataset_evidence(
+                dataset_evidence,
+                inspection=inspection.to_json(),
+                suggestion=suggestion.to_json(),
+            )
+            PROJECTS.set_configuration(
+                suggested=suggestion.to_json(),
+                overrides=config_payload,
+                acknowledgements=acknowledgements,
+            )
+        if resume_run_dir is not None:
+            result = MAPS.start(
+                photos_dir,
+                config,
+                defer_start=True,
+                resume_run_dir=resume_run_dir,
+            )
+        else:
+            result = MAPS.start(photos_dir, config, defer_start=True)
         status = result.get("status") or {}
         if result.get("ok") and status.get("job_id"):
             try:
@@ -1252,8 +1441,17 @@ class DronesuitHandler(BaseHTTPRequestHandler):
             except Exception:
                 MAPS.stop()
                 raise
-            PROJECTS.update_run(str(status["job_id"]), retry_of=run_id)
-            result["run"] = {**new_run, "retry_of": run_id}
+            relationship = (
+                {
+                    "resumed_from": run_id,
+                    "resume_checkpoint_id": str(((checkpoint_validation or {}).get("document") or {}).get("checkpoint_id") or ""),
+                    "restart_mode": "resume_post_dense",
+                }
+                if requested_mode == "resume_post_dense"
+                else {"retry_of": run_id, "restart_mode": "retry_new_run"}
+            )
+            PROJECTS.update_run(str(status["job_id"]), **relationship)
+            result["run"] = {**new_run, **relationship}
             launched = MAPS.launch()
             if not launched.get("ok"):
                 PROJECTS.update_run(
@@ -1267,8 +1465,12 @@ class DronesuitHandler(BaseHTTPRequestHandler):
                 result["status"] = launched.get("status") or status
         result["retry"] = {
             "previous_run_id": run_id,
-            "mode": "retry_new_run",
-            "message": "A fresh run was started; the previous run and its QA evidence remain unchanged.",
+            "mode": requested_mode,
+            "message": (
+                "The verified dense surface is being reused in a new run; the source run remains unchanged."
+                if requested_mode == "resume_post_dense"
+                else "A fresh run was started from the source photos; the previous run and its QA evidence remain unchanged."
+            ),
         }
         self._json(HTTPStatus.ACCEPTED if result.get("ok") else HTTPStatus.UNPROCESSABLE_ENTITY, result)
 
@@ -1331,6 +1533,10 @@ class DronesuitHandler(BaseHTTPRequestHandler):
         params = parse_qs(parsed.query)
         package = params.get("package", [""])[0] or str(payload.get("export_package") or "kmz")
         if package not in {"kmz", "instructions", "audit"}:
+            plugin_exporter = plugin_seam.REGISTRY.exporters.get(str(package).lower())
+            if plugin_exporter is not None:
+                plugin_exporter(self, payload, None)
+                return
             package = "kmz"
         acknowledgements = self._operator_acknowledgements(payload)
         data, filename, content_type = FLIGHT.build_bundle_bytes(payload, package=package)
@@ -1366,6 +1572,15 @@ class DronesuitHandler(BaseHTTPRequestHandler):
                     "The selected product bytes changed after validation; export is blocked until the run is rebuilt: "
                     + "; ".join(str(item.get("message")) for item in identity_issues)
                 )
+
+        delivery_format = str(payload.get("format") or "").strip().lower()
+        if delivery_format:
+            plugin_exporter = plugin_seam.REGISTRY.exporters.get(delivery_format)
+            if plugin_exporter is not None:
+                # Runs only after the product-identity gate above; a plugin
+                # exporter can never deliver bytes that failed verification.
+                plugin_exporter(self, payload, {"run": run, "project": PROJECTS.snapshot()})
+                return
 
         project = PROJECTS.snapshot()
         report = {
@@ -1467,22 +1682,50 @@ def _sha256_path(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _artifact_identity_is_current(run: dict[str, Any], target: Path) -> bool:
+def _artifact_identity_is_current(
+    run: dict[str, Any],
+    target: Path,
+    *,
+    record: Mapping[str, Any] | None = None,
+) -> bool:
+    resolved = target.resolve(strict=False)
+    try:
+        stat = resolved.stat()
+    except OSError:
+        return False
+    if isinstance(record, Mapping):
+        if Path(str(record.get("path") or "")).expanduser().resolve(strict=False) != resolved:
+            return False
+        if record.get("run_id") != run.get("run_id") or record.get("size_bytes") != stat.st_size:
+            return False
+        expected_capability_digest = str(record.get("content_sha256") or "")
+        if not re.fullmatch(r"[0-9a-f]{64}", expected_capability_digest):
+            return False
+        if _sha256_path(resolved) != expected_capability_digest:
+            return False
     if run.get("product_status") not in {"accepted", "accepted_with_override"}:
         return True
     contract = run.get("product")
     if not isinstance(contract, dict):
         return False
-    product_paths = {
-        Path(str(item.get("path"))).expanduser().resolve(strict=False)
-        for item in (contract.get("artifacts") or {}).values()
-        if isinstance(item, dict) and item.get("path")
-    }
-    if target.resolve(strict=False) not in product_paths:
-        return True
-    from .product_contract import verify_product_artifacts
-
-    return not verify_product_artifacts(contract)
+    if validate_product_contract(contract):
+        return False
+    declared: dict[Path, Mapping[str, Any]] = {}
+    for item in (contract.get("artifacts") or {}).values():
+        if isinstance(item, Mapping) and item.get("path"):
+            declared[Path(str(item["path"])).expanduser().resolve(strict=False)] = item
+    bundle = contract.get("bundle")
+    if isinstance(bundle, Mapping):
+        for item in (bundle.get("artifacts") or {}).values():
+            if isinstance(item, Mapping) and item.get("path"):
+                declared[Path(str(item["path"])).expanduser().resolve(strict=False)] = item
+    expected = declared.get(resolved)
+    if expected is None:
+        return False
+    return (
+        expected.get("byte_size") == stat.st_size
+        and expected.get("content_sha256") == _sha256_path(resolved)
+    )
 
 
 def _delivery_safe(value: Any, *, key: str = "") -> Any:
@@ -1542,7 +1785,91 @@ def _storage_risk_accepted(acknowledgements: Iterable[Any], report: dict[str, An
     return False
 
 
-def _map_storage_preflight(output_root: str, photo_bytes: int, engine: str) -> dict[str, Any]:
+def _map_georeference_preflight(config: Any, inspection: Any) -> dict[str, Any]:
+    mode = str(getattr(config, "georef_mode", "none") or "none").lower()
+    require_utm = bool(getattr(config, "require_utm", True))
+    if not require_utm:
+        return {
+            "ok": True,
+            "status": "unreferenced_diagnostic_allowed",
+            "message": "UTM publication is disabled by an explicit expert override.",
+        }
+    if mode == "gcp":
+        missing = [
+            label
+            for label, raw in (
+                ("GCP coordinates", getattr(config, "gcp_def", None)),
+                ("GCP image measurements", getattr(config, "gcp_meas", None)),
+            )
+            if not raw or not Path(str(raw)).expanduser().is_file()
+        ]
+        if missing:
+            return {
+                "ok": False,
+                "status": "ground_control_missing",
+                "code": "georeference_preflight",
+                "message": f"Ground-control georeferencing needs readable {' and '.join(missing)} files before reconstruction.",
+                "recommended_action": "Choose both ground-control XML files in Expert controls.",
+            }
+        return {"ok": True, "status": "ground_control_supplied", "message": "Ground-control files are available."}
+    if mode != "exif":
+        return {
+            "ok": False,
+            "status": "global_reference_missing",
+            "code": "georeference_preflight",
+            "message": "A UTM product requires complete photo GPS or supplied ground control before reconstruction.",
+            "recommended_action": "Use original geotagged drone photos or choose Ground control in Expert controls.",
+        }
+    quality = inspection.photo_quality if isinstance(getattr(inspection, "photo_quality", None), Mapping) else {}
+    summary = quality.get("summary") if isinstance(quality.get("summary"), Mapping) else {}
+    strict_count = summary.get("complete_3d_gps_count")
+    if strict_count is None:
+        return {
+            "ok": True,
+            "status": "deferred_to_engine",
+            "message": "Complete 3D GPS count was not observable during photo inspection.",
+        }
+    count = int(strict_count)
+    if count < 6:
+        georeference = quality.get("georeference") if isinstance(quality.get("georeference"), Mapping) else {}
+        return {
+            "ok": False,
+            "status": "insufficient_3d_controls",
+            "code": "georeference_preflight",
+            "message": f"Only {count} photos have validated latitude, longitude, and absolute altitude; UTM fitting requires at least 6.",
+            "measured": {
+                "complete_3d_gps_count": count,
+                "minimum": 6,
+                "issue_counts": dict(georeference.get("issue_counts") or {}),
+            },
+            "recommended_action": "Restore original drone metadata or provide surveyed ground control before building.",
+        }
+    georeference = quality.get("georeference") if isinstance(quality.get("georeference"), Mapping) else {}
+    if georeference.get("utm_epsg") is None:
+        return {
+            "ok": False,
+            "status": "gps_crs_inconsistent",
+            "code": "georeference_preflight",
+            "message": "The validated photo positions do not resolve to one consistent UTM coordinate system.",
+            "measured": {"utm_epsg_candidates": list(georeference.get("utm_epsg_candidates") or [])},
+            "recommended_action": "Split a cross-zone survey or use an appropriate ground-control coordinate workflow.",
+        }
+    return {
+        "ok": True,
+        "status": "photo_gps_ready",
+        "message": f"{count} complete 3D photo controls resolve to EPSG:{georeference['utm_epsg']}.",
+        "complete_3d_gps_count": count,
+        "utm_epsg": georeference["utm_epsg"],
+    }
+
+
+def _map_storage_preflight(
+    output_root: str,
+    photo_bytes: int,
+    engine: str,
+    *,
+    resume_plan: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     target = Path(output_root).expanduser().resolve(strict=False)
     probe = target
     while not probe.exists() and probe != probe.parent:
@@ -1550,9 +1877,26 @@ def _map_storage_preflight(output_root: str, photo_bytes: int, engine: str) -> d
     if not probe.exists():
         probe = OP_LOG_DIR
     free = shutil.disk_usage(probe).free
-    multiplier = 12 if str(engine).lower() == "colmap" else 9 if str(engine).lower() == "odm" else 7
-    required = max(8 * 1024**3, int(max(0, photo_bytes) * multiplier + 2 * 1024**3))
-    basis = {"photo_bytes": int(photo_bytes), "engine": str(engine).lower(), "multiplier": multiplier}
+    multiplier = engine_working_space_multiplier(engine)
+    if resume_plan is not None:
+        required = int(resume_plan.get("required_bytes") or 0)
+        if required <= 0:
+            raise ValueError("Resume storage plan has no positive capacity requirement")
+        basis = {
+            "photo_bytes": int(photo_bytes),
+            "engine": str(engine).lower(),
+            "multiplier": 0,
+            "mode": "resume_post_dense",
+            "checkpoint": dict(resume_plan),
+        }
+    else:
+        required = max(8 * 1024**3, int(max(0, photo_bytes) * multiplier + 2 * 1024**3))
+        basis = {
+            "photo_bytes": int(photo_bytes),
+            "engine": str(engine).lower(),
+            "multiplier": multiplier,
+            "mode": "full_rebuild",
+        }
     signature = hashlib.sha256(
         json.dumps(
             {"output_root": str(target), "estimated_working_bytes": required, "estimate_basis": basis},
@@ -1641,7 +1985,31 @@ def _flatten_artifact_paths(value: Any) -> Iterable[str]:
 def _persist_map_snapshot_locked(status: dict[str, Any]) -> None:
     """Persist live engine evidence and register only intentional artifacts."""
     run_id = str(status.get("job_id") or "")
-    if not run_id or PROJECTS.run(run_id) is None:
+    current_run = PROJECTS.run(run_id) if run_id else None
+    if not run_id or current_run is None:
+        return
+    incoming_revision = status.get("revision")
+    current_revision = current_run.get("revision")
+    if current_revision is not None:
+        # Once revisioned snapshots exist, a revisionless legacy response is not
+        # allowed to replace them. Equal revisions are replays, not new state.
+        if incoming_revision is None:
+            return
+        try:
+            if int(incoming_revision) <= int(current_revision):
+                return
+        except (TypeError, ValueError):
+            return
+    current_product_status = str(current_run.get("product_status") or "")
+    incoming_product_status = str(
+        status.get("product_status")
+        or ((status.get("product") or {}).get("state") if isinstance(status.get("product"), dict) else "")
+        or "not_published"
+    )
+    if current_product_status in {"accepted", "accepted_with_override"} and incoming_product_status not in {
+        "accepted",
+        "accepted_with_override",
+    }:
         return
     running = bool(status.get("running"))
     marker = (
@@ -1651,12 +2019,20 @@ def _persist_map_snapshot_locked(status: dict[str, Any]) -> None:
         status.get("product_status"),
         status.get("run_dir"),
         bool(status.get("stop_requested")),
+        (status.get("memory_safety") or {}).get("reason_code")
+        if isinstance(status.get("memory_safety"), dict)
+        else None,
+        (status.get("failure") or {}).get("code")
+        if isinstance(status.get("failure"), dict)
+        else None,
+        status.get("finished_at"),
     )
     now = time.monotonic()
     with PERSIST_LOCK:
         previous = PERSIST_MARKERS.get(run_id)
-        if running and previous and marker == previous[1] and now - previous[0] < 5.0:
-            return
+        if previous and marker == previous[1]:
+            if not running or now - previous[0] < 5.0:
+                return
         PERSIST_MARKERS[run_id] = (now, marker)
     run_dir_text = str(status.get("run_dir") or "")
     run_dir = Path(run_dir_text).expanduser().resolve(strict=False) if run_dir_text else None
@@ -1664,15 +2040,29 @@ def _persist_map_snapshot_locked(status: dict[str, Any]) -> None:
     product_status = str(status.get("product_status") or (product or {}).get("state") or "not_published")
     updates: dict[str, Any] = {
         "engine": status.get("engine"),
+        "revision": status.get("revision"),
+        "updated_at": status.get("updated_at") or status.get("observed_at"),
         "status": status.get("status"),
+        "stage": status.get("stage"),
         "message": status.get("message"),
         "running": running,
+        "finished_at": status.get("finished_at"),
         "run_dir": str(run_dir) if run_dir else None,
         "product_status": product_status,
         "product": product,
         "qa": (product or {}).get("qa") if product else None,
         "qa_failures": status.get("qa_failures") or [],
         "overrideable_failures": status.get("overrideable_failures") or [],
+        "memory_safety": status.get("memory_safety")
+        if isinstance(status.get("memory_safety"), dict)
+        else None,
+        "failure": status.get("failure")
+        if isinstance(status.get("failure"), dict)
+        else None,
+        "events": status.get("events") if isinstance(status.get("events"), list) else [],
+        "restart_support": status.get("restart_support")
+        if isinstance(status.get("restart_support"), dict)
+        else None,
         "progress": status.get("progress"),
         "stop_requested": bool(status.get("stop_requested")),
     }
@@ -1680,20 +2070,29 @@ def _persist_map_snapshot_locked(status: dict[str, Any]) -> None:
     if not run_dir or not run_dir.is_dir():
         return
 
-    candidates = set(_flatten_artifact_paths(status.get("artifacts") or {}))
-    candidates.update(_flatten_artifact_paths(product or {}))
+    accepted_product = product_status in {"accepted", "accepted_with_override"}
+    candidates = set(_flatten_artifact_paths(product or {}))
+    if not accepted_product:
+        candidates.update(_flatten_artifact_paths(status.get("artifacts") or {}))
     for name in ("dronesuit_map_run.json", "manifest.json", "run.json"):
         path = run_dir / name
         if path.is_file():
             candidates.add(str(path))
-    for dirname in ("QA", "qa", "ortho_debug", "debug", "products", "quarantine"):
-        root = run_dir / dirname
-        if not root.is_dir():
-            continue
-        for path in root.rglob("*"):
-            if path.is_file() and path.suffix.lower() in ARTIFACT_EXTS:
-                candidates.add(str(path))
-    PROJECTS.register_artifacts(run_id, run_dir, sorted(candidates))
+    # Live manager snapshots already carry their discovered artifact registry.
+    # Reserve the recursive evidence walk for the single terminal transition so
+    # status persistence cannot compete with reconstruction for disk I/O.
+    if not running and not accepted_product:
+        for dirname in ("QA", "qa", "ortho_debug", "debug", "products", "quarantine"):
+            root = run_dir / dirname
+            if not root.is_dir():
+                continue
+            for path in root.rglob("*"):
+                relative_parts = path.relative_to(run_dir).parts
+                if "orthorectify_attempts" in relative_parts:
+                    continue
+                if path.is_file() and path.suffix.lower() in ARTIFACT_EXTS:
+                    candidates.add(str(path))
+    PROJECTS.register_artifacts(run_id, run_dir, sorted(candidates), replace=accepted_product)
 
 
 def _persist_map_snapshot(status: dict[str, Any]) -> None:
@@ -1811,6 +2210,7 @@ def _reconcile_product_contract(run: dict[str, Any], run_root: Path) -> bool:
         qa=qa,
         qa_failures=failures,
         overrideable_failures=[item for item in failures if item.get("overrideable")],
+        failure=None if contract_state == "accepted" else run.get("failure"),
         run_dir=str(run_root),
         message=(
             "Recovered and verified the completed map product from its atomic contract."
@@ -1869,8 +2269,10 @@ def _with_artifact_capabilities(status: dict[str, Any]) -> dict[str, Any]:
         capabilities.append(
             {
                 "artifact_id": record["artifact_id"],
+                "run_id": record.get("run_id"),
                 "name": record.get("name"),
                 "size_bytes": record.get("size_bytes"),
+                "content_sha256": record.get("content_sha256"),
                 "url": f"/api/map/artifact?id={record['artifact_id']}",
             }
         )
@@ -1884,6 +2286,8 @@ def _project_status() -> dict[str, object]:
     recommended = hardware.get("recommended") if isinstance(hardware.get("recommended"), dict) else {}
     return {
         "version": __version__,
+        "license": "AGPL-3.0-or-later",
+        "source_url": "https://github.com/aleff-ferreira/dronesuit",
         "workspace": str(WORKSPACE_ROOT),
         "runtime_root": str(RUNTIME_ROOT),
         "journey": JOURNEY.to_json(),
@@ -1897,7 +2301,7 @@ def _project_status() -> dict[str, object]:
                 "recommended_engine": recommended.get("engine", "micmac"),
                 "use_gpu": bool(recommended.get("use_gpu")),
                 "headless": True,
-                "available_engines": ["colmap", "micmac", "odm"],
+                "available_engines": engine_names(),
             },
         },
         "routes": PRIMARY_ROUTES,
@@ -1919,6 +2323,17 @@ def serve(
     if not instance.acquired and not instance.acquire():
         raise RuntimeError("Another dronesuit server already owns this runtime data directory.")
     try:
+        # MAPS is rebound by _reset_idle_map_manager, so every getter resolves
+        # the live module global at call time instead of capturing a snapshot.
+        plugin_seam.install_context(
+            log=lambda: LOG,
+            projects=lambda: PROJECTS,
+            security=lambda: SECURITY,
+            flight=lambda: FLIGHT,
+            files=lambda: FILES,
+            maps=lambda: MAPS,
+        )
+        plugin_seam.load_plugins()
         _reconcile_project_runs()
         PROJECTS.recover_interrupted_runs()
         os.chdir(WORKSPACE_ROOT)

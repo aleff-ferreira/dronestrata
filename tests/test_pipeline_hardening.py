@@ -1,5 +1,8 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 from __future__ import annotations
 
+import io
+import hashlib
 import json
 import os
 import struct
@@ -11,7 +14,7 @@ from pathlib import Path
 import pytest
 from PIL import Image, TiffImagePlugin
 
-from dronesuit import colmap_engine, odm_engine
+from dronesuit import colmap_engine, odm_engine, product_contract
 from dronesuit.product_contract import build_product_contract, fingerprint_dataset
 from orthoGEN import neighbors
 from orthoGEN.outputs import discover_outputs
@@ -107,13 +110,251 @@ def test_colmap_silent_subprocess_is_cancellable(tmp_path: Path) -> None:
             [sys.executable, "-c", "import time; time.sleep(30)"],
             "silent stage",
             tmp_path,
+            progress_stage="build_surface",
             stop_event=event,
         ))
 
     assert time.monotonic() - started < 5
 
 
-def test_common_colmap_publication_schema_and_atomic_paths(tmp_path: Path) -> None:
+def test_colmap_stream_exposes_a_typed_memory_safety_stop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    diagnostic = (
+        "dronesuit process guard: memory safety stop: [system_memory_reserve] "
+        "system memory headroom fell below the configured reserve"
+    )
+
+    class GuardStoppedProcess:
+        stdout = io.StringIO(diagnostic + "\n")
+        returncode = colmap_engine.MEMORY_GUARD_EXIT_CODE
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self):
+            return self.returncode
+
+    monkeypatch.setattr(colmap_engine, "guarded_popen", lambda *_args, **_kwargs: GuardStoppedProcess())
+    updates: list[dict] = []
+
+    with pytest.raises(colmap_engine.MemorySafetyStop) as caught:
+        for update in colmap_engine._stream(
+            ["colmap", "feature_extractor"],
+            "COLMAP feature extraction",
+            tmp_path,
+            progress_stage="match_photos",
+        ):
+            updates.append(update)
+
+    assert caught.value.reason_code == "system_memory_reserve"
+    assert caught.value.stage == "COLMAP feature extraction"
+    assert caught.value.diagnostic == diagnostic
+    assert "before the computer ran out of memory" in str(caught.value)
+    assert updates[-1]["log"] == diagnostic
+
+
+def test_colmap_stream_retains_bounded_diagnostics_for_external_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FailedProcess:
+        stdout = io.StringIO("measured preflight detail\nrender stopped\n")
+        returncode = 3
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self):
+            return self.returncode
+
+    monkeypatch.setattr(colmap_engine, "guarded_popen", lambda *_args, **_kwargs: FailedProcess())
+
+    with pytest.raises(colmap_engine.ExternalProcessFailure) as caught:
+        list(colmap_engine._stream(
+            ["python", "orthorectify.py"],
+            "Orthorectifying",
+            tmp_path,
+            progress_stage="build_orthomosaic",
+        ))
+
+    assert caught.value.exit_code == 3
+    assert caught.value.stage == "Orthorectifying"
+    assert caught.value.command == ("python", "orthorectify.py")
+    assert caught.value.output_tail == ("measured preflight detail", "render stopped")
+    assert caught.value.process_log is not None
+    assert caught.value.process_log.is_file()
+    process_log = caught.value.process_log.read_text(encoding="utf-8")
+    assert "$ python orthorectify.py" in process_log
+    assert "measured preflight detail" in process_log
+    assert "[exit_code=3]" in process_log
+
+
+def test_orthorectifier_sidecar_becomes_actionable_typed_failure(tmp_path: Path) -> None:
+    sidecar = tmp_path / "stage_result.json"
+    sidecar.write_text(json.dumps({
+        "schema": "dronesuit.stage-result/v1",
+        "component": "orthorectify",
+        "stage": "build_orthomosaic",
+        "status": "action_required",
+        "code": "ortho.disk_budget",
+        "category": "resource_preflight",
+        "summary": "Rendering needs 6 GiB of temporary space",
+        "exit_code": 3,
+        "retryable": True,
+        "overrideable": False,
+        "evidence": {"required_bytes": 6 * 1024**3},
+        "actions": [{"code": "free_disk", "label": "Free storage and retry"}],
+    }))
+    process_log = tmp_path / "orthorectify.log"
+    process_failure = colmap_engine.ExternalProcessFailure(
+        "Orthorectifying",
+        3,
+        ["python", "orthorectify.py"],
+        ["preflight stopped"],
+        progress_stage="build_orthomosaic",
+        process_log=process_log,
+    )
+
+    failure = colmap_engine._orthorectify_failure_from_sidecar(sidecar, process_failure)
+
+    assert failure is not None
+    assert failure["status"] == "action_required"
+    assert failure["stage"] == "build_orthomosaic"
+    assert failure["code"] == "ortho.disk_budget"
+    assert failure["evidence"]["output_tail"] == ["preflight stopped"]
+    assert failure["evidence"]["process_exit_code"] == 3
+    assert failure["evidence"]["process_log_path"] == str(process_log)
+
+
+def test_surface_failure_explains_weak_geometry_and_distinguishes_recovery_modes(
+    tmp_path: Path,
+) -> None:
+    qa = tmp_path / "QA"
+    qa.mkdir()
+    (qa / "dense_mvs_preflight.json").write_text(json.dumps({
+        "schema": "dronesuit.dense-mvs-preflight/v1",
+        "sparse_quality": {
+            "geometry_contract": {
+                "status": "weak",
+                "mean_track_length": 2.00849,
+                "observations_per_image": 249.77665,
+            },
+        },
+    }))
+    (qa / "dense_fusion.json").write_text(json.dumps({
+        "schema": "dronesuit.dense-fusion/v1",
+        "selected_strategy": "canopy_tolerant_photometric",
+        "selected_point_count": 3_590_970,
+    }))
+    failure = {
+        "code": "ortho.dsm_support",
+        "summary": "Bounded DSM support has a 4,773 m2 internal hole",
+        "message": "Bounded DSM support has a 4,773 m2 internal hole",
+        "evidence": {"bounded_support_fraction": 0.95485},
+        "actions": [{"code": "review_dense_surface", "label": "Review surface"}],
+    }
+
+    enriched = colmap_engine._enrich_surface_support_failure(tmp_path, failure)
+
+    assert "mean track 2.01 views" in enriched["message"]
+    assert "250 observations/photo" in enriched["message"]
+    assert enriched["evidence"]["upstream_reconstruction"]["dense_fusion"][
+        "selected_point_count"
+    ] == 3_590_970
+    actions = {item["code"]: item for item in enriched["actions"]}
+    assert actions["rebuild_learned_geometry"]["mode"] == "rebuild_from_photos"
+    assert actions["rebuild_learned_geometry"]["retains"] == [
+        "source photos",
+        "failed surface evidence",
+        "prior run",
+    ]
+    assert actions["recapture_cross_grid"]["capture"] == {
+        "forward_overlap_percent": 85,
+        "side_overlap_percent": 80,
+        "camera_orientation": "nadir",
+        "altitude": "hold the original flight altitude consistently",
+        "exposure": "lock exposure after metering representative canopy",
+    }
+
+
+def test_surface_failure_uses_legacy_checkpoint_sparse_geometry(
+    tmp_path: Path,
+) -> None:
+    qa = tmp_path / "QA"
+    qa.mkdir()
+    (qa / "dense_mvs_preflight.json").write_text(json.dumps({
+        "schema": "dronesuit.dense-mvs-preflight/v1",
+        "sparse_quality": {
+            "weak_covisibility": True,
+            "mean_track_length": 2.00849,
+            "observations_per_image": 249.77665,
+        },
+    }))
+
+    enriched = colmap_engine._enrich_surface_support_failure(tmp_path, {
+        "code": "ortho.dsm_support",
+        "message": "Surface continuity failed.",
+        "actions": [],
+    })
+
+    assert "mean track 2.01 views" in enriched["message"]
+    assert enriched["actions"][0]["code"] == "rebuild_learned_geometry"
+
+
+def test_external_process_failure_becomes_a_durable_terminal_payload(tmp_path: Path) -> None:
+    process_log = tmp_path / "QA" / "process_logs" / "fusion.log"
+    error = colmap_engine.ExternalProcessFailure(
+        "COLMAP stereo fusion",
+        9,
+        ["colmap", "stereo_fusion", "--input_type", "geometric"],
+        ["last measured diagnostic"],
+        progress_stage="build_surface",
+        process_log=process_log,
+    )
+
+    failure = colmap_engine._unexpected_pipeline_failure(error)
+
+    assert failure["schema"] == "dronesuit.pipeline-failure/v1"
+    assert failure["stage"] == "build_surface"
+    assert failure["evidence"]["process_stage_label"] == "COLMAP stereo fusion"
+    assert failure["code"] == "colmap.external_process_failed"
+    assert failure["evidence"]["process_exit_code"] == 9
+    assert failure["evidence"]["output_tail"] == ["last measured diagnostic"]
+    assert failure["evidence"]["process_log_path"] == str(process_log)
+
+
+def test_colmap_run_propagates_memory_safety_stop_to_the_manager_boundary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    photos = tmp_path / "photos"
+    photos.mkdir()
+    for name in ("A.JPG", "B.JPG"):
+        (photos / name).write_bytes(b"photo")
+    monkeypatch.setattr(colmap_engine, "colmap_available", lambda: True)
+
+    def stopped_stream(*_args, **_kwargs):
+        if False:
+            yield {}
+        raise colmap_engine.MemorySafetyStop(
+            "COLMAP feature extraction (GPU)",
+            reason_code="group_rss_limit",
+        )
+
+    monkeypatch.setattr(colmap_engine, "_stream", stopped_stream)
+
+    with pytest.raises(colmap_engine.MemorySafetyStop):
+        list(colmap_engine.run_colmap(
+            photos,
+            tmp_path / "run",
+            require_utm=False,
+            recovery_matching="off",
+        ))
+
+
+def test_colmap_publication_refuses_rasters_without_the_delivery_bundle(tmp_path: Path) -> None:
     staging = tmp_path / ".staging"
     debug = tmp_path / "ortho_debug"
     photos = tmp_path / "photos"
@@ -126,7 +367,57 @@ def test_common_colmap_publication_schema_and_atomic_paths(tmp_path: Path) -> No
     _geotiff(dsm, rgba=False)
     (debug / "stats.json").write_text(json.dumps(_qa_metrics()))
 
-    contract, published_ortho, published_dsm = colmap_engine._validate_and_publish(
+    with pytest.raises(ValueError, match="content-bound confidence, report, and preview bundle"):
+        colmap_engine._validate_and_publish(
+            ortho,
+            dsm,
+            tmp_path,
+            engine="colmap",
+            dataset=fingerprint_dataset(photos),
+            require_utm=True,
+            qa_overrides={},
+            qa={"registration": {}},
+        )
+
+    assert not (tmp_path / "products").exists()
+    assert not (tmp_path / "QA" / "product_contract.json").exists()
+    quarantined = list((tmp_path / "quarantine").glob(".products-*-*"))
+    assert len(quarantined) == 1
+    assert (quarantined[0] / "Orthomosaic.tif").is_file()
+    assert (quarantined[0] / "DSM.tif").is_file()
+
+
+def test_colmap_publication_commits_one_content_bound_delivery_bundle(tmp_path: Path) -> None:
+    staging = tmp_path / ".staging"
+    debug = tmp_path / "ortho_debug"
+    photos = tmp_path / "photos"
+    staging.mkdir()
+    debug.mkdir()
+    photos.mkdir()
+    (photos / "A.JPG").write_bytes(b"source photo")
+    ortho, dsm = staging / "Orthomosaic.tif", staging / "dsm.tif"
+    _geotiff(ortho, rgba=True)
+    _geotiff(dsm, rgba=False)
+    metrics = {**_qa_metrics(), "metric_definition_version": "test-definition-v1"}
+    preview_image = Image.new("RGBA", (7, 5), (12, 34, 56, 255))
+    preview_pixels = preview_image.tobytes()
+    metrics["preview"] = {
+        "schema": "dronesuit.raster-preview/v1",
+        "source": "final_orthomosaic_rgb_and_alpha",
+        "sampling": "nearest_pixel_at_fixed_stride",
+        "downsample_factor": 2,
+        "dimensions_px": [7, 5],
+        "alpha": "straight_unpremultiplied_0_or_255",
+        "pixel_encoding": "row-major-rgba8",
+        "rgba_pixel_sha256": hashlib.sha256(preview_pixels).hexdigest(),
+    }
+    (debug / "stats.json").write_text(json.dumps(metrics), encoding="utf-8")
+    (debug / "confidence.tif").write_bytes(b"confidence evidence")
+    preview_image.save(debug / "ortho_preview.png")
+    extras: dict[str, Path] = {}
+    colmap_engine._stage_publication_debug_artifacts(tmp_path, staging, extras)
+
+    contract, published_ortho, _published_dsm = colmap_engine._validate_and_publish(
         ortho,
         dsm,
         tmp_path,
@@ -135,14 +426,22 @@ def test_common_colmap_publication_schema_and_atomic_paths(tmp_path: Path) -> No
         require_utm=True,
         qa_overrides={},
         qa={"registration": {}},
+        extra_artifacts=extras,
     )
 
-    assert contract["state"] == "accepted"
-    assert published_ortho == tmp_path / "products" / "Orthomosaic.tif"
-    assert published_dsm == tmp_path / "products" / "DSM.tif"
-    assert published_ortho.is_file() and published_dsm.is_file()
-    assert json.loads((tmp_path / "QA" / "product_contract.json").read_text())["publishable"] is True
-    assert not staging.exists()
+    assert published_ortho is not None
+    assert contract["bundle"]["run_id"] == tmp_path.name
+    assert contract["bundle"]["source_orthomosaic_sha256"] == contract["artifacts"]["ortho"]["content_sha256"]
+    assert contract["bundle"]["metric_definition_version"] == "test-definition-v1"
+    assert set(contract["bundle"]["artifacts"]) >= {"confidence", "preview", "quality_report"}
+    assert contract["bundle"]["preview_render_contract"]["rgba_pixel_sha256"] == hashlib.sha256(preview_pixels).hexdigest()
+    assert product_contract.verify_product_artifacts(contract) == []
+
+    Path(contract["bundle"]["artifacts"]["preview"]["path"]).write_bytes(b"stale preview")
+    assert any(
+        item["code"] == "contract.bundle.identity"
+        for item in product_contract.verify_product_artifacts(contract)
+    )
 
 
 def test_colmap_utm_affine_includes_grid_rotation_and_scale(tmp_path: Path) -> None:
@@ -224,14 +523,17 @@ def test_locked_product_baseline_rejects_regression_before_publish(tmp_path: Pat
     assert next((run / "quarantine").iterdir()).is_dir()
 
 
-def test_resume_is_explicit_retry_for_every_engine(tmp_path: Path) -> None:
+def test_resume_requires_a_future_verified_colmap_checkpoint(tmp_path: Path) -> None:
     colmap_update = list(colmap_engine.run_colmap(tmp_path, tmp_path / "out", resume_run_dir=tmp_path / "old"))[-1]
     odm_update = list(odm_engine.run_odm(tmp_path, tmp_path / "out", resume_run_dir=tmp_path / "old"))[-1]
 
-    for update in (colmap_update, odm_update):
-        assert update["status"] == "failed"
-        assert update["restart_support"]["supported"] is False
-        assert update["restart_support"]["mode"] == "retry_new_run"
+    assert colmap_update["status"] == "action_required"
+    assert colmap_update["failure"]["code"] == "checkpoint_missing"
+    assert colmap_update["restart_support"]["supported"] is False
+    assert colmap_update["restart_support"]["mode"] == "retry_new_run"
+    assert odm_update["status"] == "failed"
+    assert odm_update["restart_support"]["supported"] is False
+    assert odm_update["restart_support"]["mode"] == "retry_new_run"
     assert micmac_restart_support()["mode"] == "retry_new_run"
 
 

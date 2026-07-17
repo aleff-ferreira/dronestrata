@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """Slim launcher that runs dronesuit with a user-writable runtime directory.
 
 Historical note: this wrapper used to monkey-patch segmented mission exports,

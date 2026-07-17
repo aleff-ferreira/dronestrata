@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """Bounded-memory, engine-neutral raster and source-overlap quality analysis."""
 
 from __future__ import annotations

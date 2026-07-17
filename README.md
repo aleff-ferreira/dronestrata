@@ -1,9 +1,10 @@
 # dronesuit
 
-**Drone photos in. Survey-ready maps out.**
+**Drone photos in. Defensible maps out.**
 
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-2F855A.svg)](LICENSE)
+[![License: AGPL-3.0-or-later](https://img.shields.io/badge/License-AGPL--3.0--or--later-2F855A.svg)](LICENSE)
+[![Commercial license available](https://img.shields.io/badge/commercial_license-available-6B21A8)](COMMERCIAL.md)
 ![Runs locally](https://img.shields.io/badge/processing-local-111827)
 ![Cloud account not required](https://img.shields.io/badge/cloud_account-not_required-0F766E)
 
@@ -50,6 +51,13 @@ Every accepted run is a durable project with:
 - winner-view, seamline, overlap, displacement, and hotspot diagnostics;
 - a manifest that records inputs, engine decisions, overrides, and artifacts;
 - a locked quality baseline that can protect later rebuilds from silent regressions.
+
+Consumer-drone GPS normally supports approximate global placement, not a
+survey-grade absolute-accuracy claim. dronesuit reports that estimate separately
+from relative camera alignment. Validated absolute accuracy requires suitable
+checkpoints, ground control, RTK/PPK positions, or equivalent independent
+reference evidence, and the delivered report states which evidence was actually
+available.
 
 ![Forest-canopy orthomosaic produced by dronesuit](docs/figures/orthomosaic_canopy_preview.png)
 
@@ -152,12 +160,26 @@ Mapping data is processed locally. Online basemaps and optional geocoding contac
 their selected tile or search provider, but mission and survey files are not
 uploaded by default.
 
+## Licensing
+
+dronesuit is free software under the
+[GNU AGPL-3.0-or-later](LICENSE): use, study, modify, and share it freely,
+including commercially. If you offer dronesuit — modified or not — to users
+over a network, the AGPL requires you to offer those users the complete
+corresponding source under the same license. For proprietary embedding or
+AGPL-free terms, a commercial license is available from the copyright holder:
+Aleff Ferreira Francisco, <labioprot.toxin@gmail.com>. See
+[COMMERCIAL.md](COMMERCIAL.md).
+
+The dronesuit name and icon identify the official project and may not be used
+to brand forks or derivatives (see [NOTICE](NOTICE)).
+
 ## Project policy
 
 - [Contributing](CONTRIBUTING.md)
 - [Security](SECURITY.md)
 - [Citation metadata](CITATION.cff)
-- [MIT license](LICENSE)
+- [AGPL-3.0-or-later license](LICENSE) and [commercial licensing](COMMERCIAL.md)
 
 dronesuit orchestrates, but does not bundle, [MicMac](https://github.com/micmacIGN/micmac),
 [COLMAP](https://colmap.github.io/), [GDAL](https://gdal.org/),

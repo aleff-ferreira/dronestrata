@@ -17,7 +17,7 @@ export const satelliteStyle: StyleSpecification = {
     }
   },
   layers: [
-    { id: "satellite-bg", type: "background", paint: { "background-color": "#0d1117" } },
+    { id: "satellite-bg", type: "background", paint: { "background-color": "#071019" } },
     { id: "satellite", type: "raster", source: "satellite" }
   ]
 };
@@ -46,7 +46,7 @@ export const hybridStyle: StyleSpecification = {
     }
   },
   layers: [
-    { id: "hybrid-bg", type: "background", paint: { "background-color": "#0d1117" } },
+    { id: "hybrid-bg", type: "background", paint: { "background-color": "#071019" } },
     { id: "hybrid-imagery", type: "raster", source: "satellite" },
     { id: "hybrid-labels", type: "raster", source: "labels", paint: { "raster-opacity": 0.85 } }
   ]
@@ -77,7 +77,7 @@ export const offlineStyle: StyleSpecification = {
   version: 8,
   sources: {},
   layers: [
-    { id: "offline-bg", type: "background", paint: { "background-color": "#172026" } }
+    { id: "offline-bg", type: "background", paint: { "background-color": "#071019" } }
   ]
 };
 

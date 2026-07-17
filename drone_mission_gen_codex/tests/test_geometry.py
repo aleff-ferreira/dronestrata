@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 from __future__ import annotations
 
 from mission_planner.geometry import grid_path_for_polygon, haversine_m, project, unproject

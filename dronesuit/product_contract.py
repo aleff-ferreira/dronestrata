@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """Shared, evidence-based output contract for every reconstruction engine.
 
 The contract deliberately separates three questions which used to be conflated:
@@ -32,6 +33,8 @@ from .process_guard import guarded_popen, terminate_guarded_process
 
 PRODUCT_CONTRACT_SCHEMA = "dronesuit.product-contract/v1"
 PRODUCT_CONTRACT_VERSION = 1
+PRODUCT_BUNDLE_SCHEMA = "dronesuit.product-bundle/v1"
+PREVIEW_RENDER_CONTRACT_SCHEMA = "dronesuit.preview-render-contract/v1"
 QA_SCHEMA = "dronesuit.qa/v1"
 DATASET_FINGERPRINT_SCHEMA = "dronesuit.dataset-fingerprint/v1"
 
@@ -132,6 +135,7 @@ def fingerprint_dataset(
     recursive: bool = True,
     chunk_size: int = 4 * 1024 * 1024,
     allow_empty: bool = False,
+    stop_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Hash dataset file contents and return a stable, folder-independent manifest.
 
@@ -186,7 +190,7 @@ def fingerprint_dataset(
             relative = path.relative_to(base).as_posix()
         except ValueError:
             relative = path.name
-        file_digest, stat = _sha256_file(path, chunk_size)
+        file_digest, stat = _sha256_file(path, chunk_size, stop_event)
         encoded_name = relative.encode("utf-8", errors="surrogatepass")
         aggregate.update(len(encoded_name).to_bytes(8, "big"))
         aggregate.update(encoded_name)
@@ -363,6 +367,51 @@ def _is_utm(epsg: int | None, wkt: str | None) -> bool:
     )
 
 
+def _plausible_utm_extent(epsg: int | None, extent: Sequence[Any]) -> tuple[bool, str | None]:
+    """Conservative UTM-domain check that rejects local coordinates with a CRS label."""
+
+    if epsg is None or not (32601 <= epsg <= 32660 or 32701 <= epsg <= 32760):
+        return False, "The raster does not identify a WGS84 UTM zone"
+    try:
+        min_x, min_y, max_x, max_y = normalise_extent(extent)
+    except ValueError as exc:
+        return False, str(exc)
+    # Standard UTM zone coordinates lie comfortably inside these deliberately
+    # tolerant limits.  The easting lower bound is what catches a local COLMAP
+    # canvas near zero that was merely assigned an EPSG code.
+    if min_x < 100_000.0 or max_x > 900_000.0:
+        return False, f"UTM easting range {min_x:.3f}..{max_x:.3f} m is implausible"
+    if min_y < -100.0 or max_y > 10_000_100.0:
+        return False, f"UTM northing range {min_y:.3f}..{max_y:.3f} m is implausible"
+    if max_x - min_x > 1_000_000.0 or max_y - min_y > 10_000_000.0:
+        return False, "Raster extent is larger than a plausible single-zone UTM product"
+    return True, None
+
+
+def _pixel_grid_metrics(transform: Sequence[Any]) -> dict[str, float] | None:
+    if not _valid_transform(transform):
+        return None
+    values = [float(value) for value in transform]
+    x_size = math.hypot(values[1], values[4])
+    y_size = math.hypot(values[2], values[5])
+    determinant = values[1] * values[5] - values[2] * values[4]
+    orthogonality = abs(values[1] * values[2] + values[4] * values[5]) / max(x_size * y_size, 1e-300)
+    return {
+        "x_size": x_size,
+        "y_size": y_size,
+        "pixel_area": abs(determinant),
+        "orthogonality_error": orthogonality,
+    }
+
+
+def _numeric_nodata(value: Any) -> float | None:
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
 def _extent_from_transform(transform: Sequence[Any], width: int, height: int) -> list[float]:
     values = [float(value) for value in transform]
     corners = []
@@ -472,9 +521,16 @@ def _inspect_with_gdal(
     if not isinstance(epsg, int) and isinstance(wkt, str):
         epsg = _epsg_from_wkt(wkt)
     transform = info.get("geoTransform")
-    alpha = any(str(band.get("colorInterpretation", "")).casefold() == "alpha" for band in bands)
+    alpha_band_indices = [
+        index
+        for index, band in enumerate(bands, 1)
+        if str(band.get("colorInterpretation", "")).casefold() == "alpha"
+    ]
+    alpha = bool(alpha_band_indices)
     alpha = alpha or any("ALPHA" in ((band.get("mask") or {}).get("flags") or []) for band in bands)
     nodata_values = [band.get("noDataValue") for band in bands if band.get("noDataValue") is not None]
+    nodata_by_band = [band.get("noDataValue") for band in bands]
+    mask_flags = [list((band.get("mask") or {}).get("flags") or []) for band in bands]
     checksums = [band.get("checksum") for band in bands]
     if sample_pixels and any(value is None for value in checksums):
         raise ValueError("GDAL did not return a full-band checksum")
@@ -521,6 +577,9 @@ def _inspect_with_gdal(
                 raise ValueError(detail[-1] if detail else f"GDAL could not decode pixel ({x}, {y})")
         sampled = True
 
+    dataset_metadata = info.get("metadata") or {}
+    default_metadata = dataset_metadata.get("") if isinstance(dataset_metadata, Mapping) else {}
+    default_metadata = default_metadata if isinstance(default_metadata, Mapping) else {}
     return {
         "backend": "gdal",
         "driver": info.get("driverShortName"),
@@ -529,12 +588,18 @@ def _inspect_with_gdal(
         "band_count": len(bands),
         "band_types": [band.get("type") for band in bands],
         "color_interpretations": [band.get("colorInterpretation") for band in bands],
+        "alpha_band_indices": alpha_band_indices,
+        "band_mask_flags": mask_flags,
         "geo_transform": [float(value) for value in transform] if isinstance(transform, list) else None,
         "crs_wkt": wkt if isinstance(wkt, str) else None,
         "epsg": epsg if isinstance(epsg, int) else None,
         "has_alpha": alpha,
         "has_nodata": bool(nodata_values),
         "nodata_values": nodata_values,
+        "nodata_by_band": nodata_by_band,
+        "area_or_point": default_metadata.get("AREA_OR_POINT"),
+        "nodata_mode": default_metadata.get("DRONESUIT_NODATA_MODE"),
+        "alpha_nodata_value": default_metadata.get("DRONESUIT_ALPHA_NODATA_VALUE"),
         "band_checksums": checksums if sample_pixels else [],
         "band_statistics": statistics,
         "pixel_samples_read": sampled,
@@ -617,6 +682,7 @@ def _inspect_with_pillow(path: Path, sample_pixels: bool) -> dict[str, Any]:
                 if not isinstance(extra_samples, (tuple, list)):
                     extra_samples = (extra_samples,)
                 has_alpha = "A" in bands or any(int(value) in (1, 2) for value in extra_samples)
+                alpha_band_indices = [index + 1 for index, name in enumerate(bands) if name == "A"]
                 nodata = tags.get(42113)
                 if sample_pixels and width > 0 and height > 0:
                     for point in {(0, 0), (width // 2, height // 2), (width - 1, height - 1)}:
@@ -629,12 +695,18 @@ def _inspect_with_pillow(path: Path, sample_pixels: bool) -> dict[str, Any]:
                 "band_count": len(bands),
                 "band_types": [mode] * len(bands),
                 "color_interpretations": list(bands),
+                "alpha_band_indices": alpha_band_indices,
+                "band_mask_flags": [[] for _ in bands],
                 "geo_transform": transform,
                 "crs_wkt": wkt,
                 "epsg": epsg,
                 "has_alpha": has_alpha,
                 "has_nodata": nodata is not None,
                 "nodata_values": [nodata] if nodata is not None else [],
+                "nodata_by_band": [nodata for _ in bands],
+                "area_or_point": None,
+                "nodata_mode": None,
+                "alpha_nodata_value": None,
                 "pixel_samples_read": bool(sample_pixels),
             }
         finally:
@@ -760,9 +832,79 @@ def validate_raster(
     if require_alpha and not details["has_alpha"]:
         incompatible = True
         report["issues"].append(_issue("raster.alpha_missing", "Orthomosaic has no alpha/mask band"))
-    if require_nodata and not details["has_nodata"]:
+    interpretations = [str(value or "").casefold() for value in details.get("color_interpretations") or []]
+    aliases = {"r": "red", "g": "green", "b": "blue", "a": "alpha"}
+    interpretations = [aliases.get(value, value) for value in interpretations]
+    alpha_nodata_value = _numeric_nodata(details.get("alpha_nodata_value"))
+    alpha_backed_nodata = bool(
+        kind == "ortho"
+        and band_count == 4
+        and details.get("has_alpha")
+        and (details.get("alpha_band_indices") or []) == [4]
+        and interpretations == ["red", "green", "blue", "alpha"]
+        and str(details.get("nodata_mode") or "").strip().casefold() == "alpha"
+        and alpha_nodata_value is not None
+        and math.isclose(alpha_nodata_value, 0.0, rel_tol=0, abs_tol=1e-6)
+    )
+    report["alpha_backed_nodata"] = alpha_backed_nodata
+    if require_nodata and not details["has_nodata"] and not alpha_backed_nodata:
         incompatible = True
         report["issues"].append(_issue("raster.nodata_missing", f"{kind} raster has no declared nodata value"))
+    if kind == "ortho" and band_count == 4:
+        if interpretations != ["red", "green", "blue", "alpha"]:
+            incompatible = True
+            report["issues"].append(
+                _issue(
+                    "raster.rgba_semantics_invalid",
+                    "Orthomosaic bands must be ordered Red, Green, Blue, Alpha",
+                    actual=details.get("color_interpretations"),
+                )
+            )
+        alpha_indices = details.get("alpha_band_indices") or []
+        if alpha_indices and alpha_indices != [4]:
+            incompatible = True
+            report["issues"].append(
+                _issue("raster.alpha_band_invalid", "Orthomosaic alpha must be band 4", actual=alpha_indices)
+            )
+        nodata_by_band = list(details.get("nodata_by_band") or [])
+        if any(value is not None for value in nodata_by_band[:3]):
+            incompatible = True
+            report["issues"].append(
+                _issue(
+                    "raster.rgb_nodata_conflicts_alpha",
+                    "RGB bands declare numeric NoData even though alpha is the validity mask",
+                    nodata_by_band=nodata_by_band,
+                )
+            )
+        statistics = details.get("band_statistics") or []
+        if len(statistics) >= 4 and isinstance(statistics[3], Mapping):
+            alpha_min = statistics[3].get("minimum")
+            alpha_max = statistics[3].get("maximum")
+            if (
+                _finite_number(alpha_min)
+                and _finite_number(alpha_max)
+                and (float(alpha_min) not in {0.0, 255.0} or float(alpha_max) != 255.0)
+            ):
+                incompatible = True
+                report["issues"].append(
+                    _issue(
+                        "raster.alpha_values_invalid",
+                        "Orthomosaic alpha must use 0 for NoData and 255 for valid pixels",
+                        minimum=alpha_min,
+                        maximum=alpha_max,
+                    )
+                )
+    if kind == "dsm" and require_nodata and details.get("has_nodata"):
+        nodata_values = [_numeric_nodata(value) for value in details.get("nodata_values") or []]
+        if not any(value is not None and math.isclose(value, -9999.0, rel_tol=0, abs_tol=1e-6) for value in nodata_values):
+            incompatible = True
+            report["issues"].append(
+                _issue(
+                    "raster.dsm_nodata_invalid",
+                    "DSM NoData must be declared as -9999",
+                    actual=details.get("nodata_values"),
+                )
+            )
     if min_valid_fraction is not None:
         if not 0 <= min_valid_fraction <= 1:
             raise ValueError("min_valid_fraction must be between zero and one")
@@ -799,6 +941,31 @@ def validate_raster(
         georeference_status = "invalid"
         report["issues"].append(_issue("raster.transform_invalid", f"{kind} raster geotransform is non-finite or degenerate"))
     else:
+        grid_metrics = _pixel_grid_metrics(transform)
+        if grid_metrics is not None:
+            report["pixel_size"] = [grid_metrics["x_size"], grid_metrics["y_size"]]
+            report["pixel_area"] = grid_metrics["pixel_area"]
+            if not (
+                0.001 <= grid_metrics["x_size"] <= 1000.0
+                and 0.001 <= grid_metrics["y_size"] <= 1000.0
+            ):
+                incompatible = True
+                report["issues"].append(
+                    _issue(
+                        "raster.pixel_size_implausible",
+                        f"{kind} raster pixel size is implausible for an aerial UTM product",
+                        pixel_size=report["pixel_size"],
+                    )
+                )
+            if grid_metrics["orthogonality_error"] > 1e-4:
+                incompatible = True
+                report["issues"].append(
+                    _issue(
+                        "raster.grid_skew_invalid",
+                        f"{kind} raster pixel axes are unexpectedly skewed",
+                        orthogonality_error=grid_metrics["orthogonality_error"],
+                    )
+                )
         try:
             report["extent"] = _extent_from_transform(transform, width, height)
         except (ValueError, OverflowError):
@@ -816,6 +983,16 @@ def validate_raster(
     wkt = details.get("crs_wkt")
     epsg = details.get("epsg")
     is_utm = _is_utm(epsg, wkt)
+    wkt_epsg = _epsg_from_wkt(wkt) if isinstance(wkt, str) else None
+    if isinstance(epsg, int) and isinstance(wkt_epsg, int) and epsg != wkt_epsg:
+        incompatible = True
+        georeference_status = "invalid"
+        report["issues"].append(
+            _issue(
+                "raster.crs_authority_mismatch",
+                f"Raster EPSG:{epsg} disagrees with CRS WKT authority EPSG:{wkt_epsg}",
+            )
+        )
     if not wkt and epsg is None:
         if georeference_status == "pending_crs":
             georeference_status = "unreferenced"
@@ -826,9 +1003,45 @@ def validate_raster(
         if require_utm:
             report["issues"].append(_issue("raster.crs_not_utm", f"{kind} raster CRS is not UTM", epsg=epsg))
     elif georeference_status == "pending_crs":
-        georeference_status = "utm"
+        plausible, reason = _plausible_utm_extent(epsg, report.get("extent") or [])
+        if plausible:
+            georeference_status = "utm"
+        else:
+            georeference_status = "invalid"
+            incompatible = True
+            report["issues"].append(
+                _issue(
+                    "raster.utm_coordinates_implausible",
+                    reason or f"{kind} raster coordinates are implausible for EPSG:{epsg}",
+                    epsg=epsg,
+                    extent=report.get("extent"),
+                )
+            )
+    if details.get("backend") == "gdal" and (not isinstance(wkt, str) or not wkt.strip()) and epsg is not None:
+        georeference_status = "invalid"
+        incompatible = True
+        report["issues"].append(_issue("raster.crs_wkt_missing", f"{kind} raster has EPSG metadata but no CRS WKT"))
+    area_or_point = details.get("area_or_point")
+    if area_or_point is not None and str(area_or_point).casefold() != "area":
+        incompatible = True
+        report["issues"].append(
+            _issue(
+                "raster.pixel_interpretation_invalid",
+                f"{kind} raster must use AREA_OR_POINT=Area",
+                actual=area_or_point,
+            )
+        )
 
-    report["crs"] = {"epsg": epsg, "wkt": wkt, "is_utm": is_utm}
+    report["crs"] = {
+        "epsg": epsg,
+        "wkt": wkt,
+        "is_utm": is_utm,
+        "zone": epsg % 100 if isinstance(epsg, int) and is_utm else None,
+        "hemisphere": "north" if isinstance(epsg, int) and 32601 <= epsg <= 32660 else (
+            "south" if isinstance(epsg, int) and 32701 <= epsg <= 32760 else None
+        ),
+        "units": "metre" if is_utm else None,
+    }
     report["georeference_status"] = georeference_status
     report["status"] = "incompatible" if incompatible else "valid"
     report["valid"] = not incompatible
@@ -1061,6 +1274,36 @@ def build_product_contract(
                 contract_issues.append(
                     _issue("product.grid_orientation_mismatch", "Orthomosaic and DSM grids have opposite orientation")
                 )
+            else:
+                ortho_x_axis = (float(ortho_gt[1]) / ortho_x, float(ortho_gt[4]) / ortho_x)
+                ortho_y_axis = (float(ortho_gt[2]) / ortho_y, float(ortho_gt[5]) / ortho_y)
+                dsm_x_axis = (float(dsm_gt[1]) / dsm_x, float(dsm_gt[4]) / dsm_x)
+                dsm_y_axis = (float(dsm_gt[2]) / dsm_y, float(dsm_gt[5]) / dsm_y)
+                x_alignment = sum(left * right for left, right in zip(ortho_x_axis, dsm_x_axis))
+                y_alignment = sum(left * right for left, right in zip(ortho_y_axis, dsm_y_axis))
+                if x_alignment < 0.999999 or y_alignment < 0.999999:
+                    contract_issues.append(
+                        _issue(
+                            "product.grid_axis_mismatch",
+                            "Orthomosaic and DSM pixel axes are not aligned",
+                            x_axis_alignment=x_alignment,
+                            y_axis_alignment=y_alignment,
+                        )
+                    )
+                else:
+                    delta = (float(dsm_gt[0]) - float(ortho_gt[0]), float(dsm_gt[3]) - float(ortho_gt[3]))
+                    offset_x = sum(value * axis for value, axis in zip(delta, ortho_x_axis)) / max(ortho_x, 1e-12)
+                    offset_y = sum(value * axis for value, axis in zip(delta, ortho_y_axis)) / max(ortho_y, 1e-12)
+                    x_error = abs(offset_x - round(offset_x))
+                    y_error = abs(offset_y - round(offset_y))
+                    if x_error > 1e-3 or y_error > 1e-3:
+                        contract_issues.append(
+                            _issue(
+                                "product.grid_origin_mismatch",
+                                "Orthomosaic and DSM origins do not share the orthomosaic pixel grid",
+                                offset_pixels=[offset_x, offset_y],
+                            )
+                        )
 
     active_failures = [failure for failure in failures if not failure.get("overridden")]
     qa_state = "failed" if active_failures else "overridden" if failures else "passed"
@@ -1221,6 +1464,92 @@ def validate_product_contract(contract: Mapping[str, Any]) -> list[dict[str, Any
         digest = artifact.get("content_sha256")
         if artifact.get("valid") and not _HEX_SHA256.fullmatch(str(digest or "")):
             issues.append(_issue(f"contract.artifact.{kind}.digest", f"Valid {kind} artifact has no content hash"))
+    bundle = contract.get("bundle")
+    if bundle is not None:
+        if not isinstance(bundle, Mapping) or bundle.get("schema") != PRODUCT_BUNDLE_SCHEMA:
+            issues.append(_issue("contract.bundle.schema", "Published companion bundle has an unsupported schema"))
+        else:
+            ortho_digest = str(((artifacts.get("ortho") or {}).get("content_sha256")) or "")
+            if bundle.get("run_id") != contract.get("run_id"):
+                issues.append(_issue("contract.bundle.run", "Companion bundle belongs to a different run"))
+            if bundle.get("source_orthomosaic_sha256") != ortho_digest:
+                issues.append(_issue("contract.bundle.source", "Companion bundle is not bound to this orthomosaic"))
+            preview_render = bundle.get("preview_render_contract")
+            if preview_render is None:
+                issues.append(
+                    _issue(
+                        "contract.bundle.preview_render",
+                        "Published companion bundle has no decoded preview-to-raster identity record",
+                    )
+                )
+            else:
+                bundle_artifacts = bundle.get("artifacts")
+                preview_artifact = (
+                    (bundle_artifacts.get("preview") or {})
+                    if isinstance(bundle_artifacts, Mapping)
+                    else {}
+                )
+                dimensions = preview_render.get("dimensions_px") if isinstance(preview_render, Mapping) else None
+                if (
+                    not isinstance(preview_render, Mapping)
+                    or preview_render.get("schema") != PREVIEW_RENDER_CONTRACT_SCHEMA
+                    or preview_render.get("source_orthomosaic_sha256") != ortho_digest
+                    or preview_render.get("preview_content_sha256") != preview_artifact.get("content_sha256")
+                    or preview_render.get("mode") != "RGBA"
+                    or preview_render.get("pixel_encoding") != "row-major-rgba8"
+                    or not _HEX_SHA256.fullmatch(str(preview_render.get("rgba_pixel_sha256") or ""))
+                    or not isinstance(dimensions, list)
+                    or len(dimensions) != 2
+                    or any(not isinstance(value, int) or isinstance(value, bool) or value <= 0 for value in dimensions)
+                ):
+                    issues.append(
+                        _issue(
+                            "contract.bundle.preview_render",
+                            "Preview render identity is incomplete or conflicts with its orthomosaic bundle",
+                        )
+                    )
+            bundled = bundle.get("artifacts")
+            if not isinstance(bundled, Mapping):
+                issues.append(_issue("contract.bundle.artifacts", "Companion bundle artifacts must be an object"))
+            else:
+                required = {"confidence", "preview", "quality_report"}
+                missing = sorted(required.difference(str(name) for name in bundled))
+                if missing:
+                    issues.append(
+                        _issue(
+                            "contract.bundle.required",
+                            "Companion bundle omits a required final product artifact",
+                            missing=missing,
+                        )
+                    )
+                seen_paths: set[str] = set()
+                for name, item in bundled.items():
+                    if not re.fullmatch(r"[a-z][a-z0-9_]*", str(name)):
+                        issues.append(_issue("contract.bundle.name", f"Unsafe companion artifact role: {name}"))
+                    if not isinstance(item, Mapping):
+                        issues.append(_issue("contract.bundle.artifact", f"Companion artifact '{name}' is invalid"))
+                        continue
+                    relative = Path(str(item.get("relative_path") or ""))
+                    if relative.is_absolute() or not relative.parts or ".." in relative.parts:
+                        issues.append(_issue("contract.bundle.relative_path", f"Unsafe companion path for '{name}'"))
+                    path_value = str(item.get("path") or "")
+                    if not path_value:
+                        issues.append(_issue("contract.bundle.path", f"Companion artifact '{name}' has no path"))
+                    elif path_value in seen_paths:
+                        issues.append(_issue("contract.bundle.path", f"Companion artifact path is duplicated: {path_value}"))
+                    seen_paths.add(path_value)
+                    if not _HEX_SHA256.fullmatch(str(item.get("content_sha256") or "")):
+                        issues.append(_issue("contract.bundle.digest", f"Companion artifact '{name}' has no valid hash"))
+                    size = item.get("byte_size")
+                    if not isinstance(size, int) or isinstance(size, bool) or size < 0:
+                        issues.append(_issue("contract.bundle.size", f"Companion artifact '{name}' has an invalid size"))
+                    if item.get("source_orthomosaic_sha256") != ortho_digest:
+                        issues.append(
+                            _issue(
+                                "contract.bundle.source",
+                                f"Companion artifact '{name}' is not bound to this orthomosaic",
+                            )
+                        )
     qa = contract.get("qa") or {}
     if qa.get("schema") != QA_SCHEMA or qa.get("status") not in QA_STATES:
         issues.append(_issue("contract.qa", "Contract has no valid QA document"))
@@ -1333,6 +1662,79 @@ def verify_product_artifacts(
                     path=str(path),
                 )
             )
+    bundle = contract.get("bundle")
+    if isinstance(bundle, Mapping) and isinstance(bundle.get("artifacts"), Mapping):
+        for name, artifact in bundle["artifacts"].items():
+            if not isinstance(artifact, Mapping):
+                continue
+            path_value = artifact.get("path")
+            if not path_value:
+                continue
+            path = Path(str(path_value)).expanduser().resolve(strict=False)
+            if not path.is_file():
+                issues.append(
+                    _issue(
+                        "contract.bundle.missing",
+                        f"Published companion artifact '{name}' is missing",
+                        path=str(path),
+                    )
+                )
+                continue
+            try:
+                digest, stat = _sha256_file(path, 8 * 1024 * 1024, stop_event=stop_event)
+            except ProductValidationCancelled:
+                raise
+            except (OSError, RuntimeError) as exc:
+                issues.append(
+                    _issue(
+                        "contract.bundle.unreadable",
+                        f"Companion artifact '{name}' cannot be verified: {exc}",
+                        path=str(path),
+                    )
+                )
+                continue
+            if digest != artifact.get("content_sha256") or stat.st_size != artifact.get("byte_size"):
+                issues.append(
+                    _issue(
+                        "contract.bundle.identity",
+                        f"Published companion artifact '{name}' changed after validation",
+                        path=str(path),
+                    )
+                )
+        preview_render = bundle.get("preview_render_contract")
+        preview_artifact = bundle["artifacts"].get("preview")
+        if isinstance(preview_render, Mapping) and isinstance(preview_artifact, Mapping):
+            preview_path = Path(str(preview_artifact.get("path") or "")).expanduser().resolve(strict=False)
+            if preview_path.is_file():
+                try:
+                    from PIL import Image
+
+                    with _PIL_LOCK:
+                        with Image.open(preview_path) as image:
+                            image.load()
+                            dimensions = [int(image.width), int(image.height)]
+                            mode = str(image.mode)
+                            pixel_digest = hashlib.sha256(image.tobytes()).hexdigest()
+                    if (
+                        dimensions != preview_render.get("dimensions_px")
+                        or mode != preview_render.get("mode")
+                        or pixel_digest != preview_render.get("rgba_pixel_sha256")
+                    ):
+                        issues.append(
+                            _issue(
+                                "contract.bundle.preview_pixels",
+                                "Published preview pixels do not match the validated raster-render record",
+                                path=str(preview_path),
+                            )
+                        )
+                except (OSError, ValueError) as exc:
+                    issues.append(
+                        _issue(
+                            "contract.bundle.preview_pixels",
+                            f"Published preview cannot be independently decoded: {exc}",
+                            path=str(preview_path),
+                        )
+                    )
     return issues
 
 
@@ -1354,6 +1756,14 @@ def commit_product_directory(
 
     prepared = Path(prepared_directory).expanduser().resolve()
     destination = Path(products_directory).expanduser().resolve()
+    if (
+        contract.get("state") == "accepted"
+        and str(contract.get("engine") or "").casefold() == "colmap"
+        and not isinstance(contract.get("bundle"), Mapping)
+    ):
+        raise ValueError(
+            "Accepted COLMAP products require the content-bound confidence, report, and preview bundle"
+        )
     if destination.exists():
         raise FileExistsError(f"Refusing to replace existing published products: {destination}")
     os.replace(prepared, destination)

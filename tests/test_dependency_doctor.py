@@ -1,8 +1,10 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 from __future__ import annotations
 
 import os
 import hashlib
 import io
+import json
 import sys
 import threading
 import time
@@ -70,6 +72,7 @@ def test_mm3d_permission_repair(tmp_path: Path, monkeypatch) -> None:
     helper.chmod(0o644)
 
     monkeypatch.setattr(doctor, "MICMAC_ROOT", micmac)
+    monkeypatch.setattr(doctor, "TOOLS_ROOT", tmp_path / "tools")
     monkeypatch.setattr(doctor, "BUNDLED_MM3D", mm3d)
     monkeypatch.setattr(doctor, "MICMAC_EXEC_DIRS", (bin_dir, aux_dir))
     monkeypatch.setattr(doctor.shutil, "which", lambda name: None)
@@ -216,6 +219,7 @@ def test_micromamba_url_matches_architecture(monkeypatch) -> None:
 
 
 def test_mm3d_missing_has_manual_guidance(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(doctor, "TOOLS_ROOT", tmp_path / "tools")
     monkeypatch.setattr(doctor, "MICMAC_ROOT", tmp_path / "none")
     monkeypatch.setattr(doctor, "BUNDLED_MM3D", tmp_path / "none" / "bin" / "mm3d")
     monkeypatch.setattr(doctor, "SOURCE_CHECKOUT_MM3D", tmp_path / "none" / "source" / "bin" / "mm3d")
@@ -314,6 +318,195 @@ def test_verified_download_rejects_checksum_mismatch(tmp_path: Path, monkeypatch
     with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
         doctor._download_verified("https://example.invalid/artifact", destination, "0" * 64, max_bytes=1024)
     assert not destination.exists()
+
+
+def _learned_model_artifacts(payloads: tuple[bytes, bytes]) -> tuple[dict, ...]:
+    filenames = ("aliked-n16rot.onnx", "bruteforce-matcher.onnx")
+    return tuple(
+        {
+            "name": filename,
+            "filename": filename,
+            "url": f"https://example.invalid/{filename}",
+            "sha256": hashlib.sha256(payload).hexdigest(),
+            "max_bytes": 1024,
+        }
+        for filename, payload in zip(filenames, payloads, strict=True)
+    )
+
+
+def _write_colmap_learned_runtime(env: Path) -> None:
+    provider = env / "lib" / "libonnxruntime_providers_cuda.so"
+    provider.parent.mkdir(parents=True)
+    provider.write_bytes(b"provider")
+    metadata = env / "conda-meta"
+    metadata.mkdir(parents=True)
+    for name, version in doctor._COLMAP_LEARNED_RUNTIME_PACKAGES.items():
+        (metadata / f"{name}.json").write_text(
+            json.dumps({"name": name, "version": version}),
+            encoding="utf-8",
+        )
+
+
+def test_colmap_environment_pins_aliked_cuda_runtime() -> None:
+    assert "cuda-version=12.9" in doctor.COLMAP_SPECS
+    assert "libcufft=11.4.1.4" in doctor.COLMAP_SPECS
+    assert "cudnn=9.10.2.21" in doctor.COLMAP_SPECS
+    artifacts = {item["filename"]: item for item in doctor.COLMAP_LEARNED_MODELS}
+    assert artifacts["aliked-n16rot.onnx"]["sha256"] == "39c423d0a6f03d39ec89d3d1d61853765c2fb6a8b8381376c703e5758778a547"
+    assert artifacts["bruteforce-matcher.onnx"]["sha256"] == "3c1282f96d83f5ffc861a873298d08bbe5219f59af59223f5ceab5c41a182a47"
+    assert all("lightglue" not in str(item["filename"]).lower() for item in doctor.COLMAP_LEARNED_MODELS)
+
+
+def test_colmap_learned_readiness_is_offline_and_fails_for_missing_models(tmp_path: Path, monkeypatch) -> None:
+    env = tmp_path / "env_colmap"
+    model_root = tmp_path / "models"
+    _write_colmap_learned_runtime(env)
+    monkeypatch.setattr(doctor, "COLMAP_ENV", env)
+    monkeypatch.setattr(doctor, "COLMAP_MODEL_ROOT", model_root)
+    monkeypatch.setattr(
+        doctor,
+        "_run_probe",
+        lambda *_args, **_kwargs: type(
+            "Probe",
+            (),
+            {
+                "returncode": 0,
+                "stdout": "libcufft.so.11 => /managed/libcufft.so.11\nlibcudnn.so.9 => /managed/libcudnn.so.9",
+                "stderr": "",
+            },
+        )(),
+    )
+    monkeypatch.setattr(
+        doctor.urllib.request,
+        "urlopen",
+        lambda *_args, **_kwargs: pytest.fail("readiness checks must never download models"),
+    )
+
+    result = doctor._colmap_learned_recovery_check()
+
+    assert result["ok"] is False
+    assert {item["status"] for item in result["models"]} == {"missing"}
+    assert "aliked-n16rot.onnx is missing" in result["detail"]
+    assert not model_root.exists()
+
+
+def test_colmap_learned_readiness_verifies_models_and_runtime(tmp_path: Path, monkeypatch) -> None:
+    env = tmp_path / "env_colmap"
+    model_root = tmp_path / "models"
+    payloads = (b"feature model", b"matcher model")
+    artifacts = _learned_model_artifacts(payloads)
+    _write_colmap_learned_runtime(env)
+    model_root.mkdir(parents=True)
+    for artifact, payload in zip(artifacts, payloads, strict=True):
+        (model_root / artifact["filename"]).write_bytes(payload)
+    monkeypatch.setattr(doctor, "COLMAP_ENV", env)
+    monkeypatch.setattr(doctor, "COLMAP_MODEL_ROOT", model_root)
+    monkeypatch.setattr(doctor, "COLMAP_LEARNED_MODELS", artifacts)
+    monkeypatch.setattr(
+        doctor,
+        "_run_probe",
+        lambda *_args, **_kwargs: type(
+            "Probe",
+            (),
+            {
+                "returncode": 0,
+                "stdout": "libcufft.so.11 => /managed/libcufft.so.11\nlibcudnn.so.9 => /managed/libcudnn.so.9",
+                "stderr": "",
+            },
+        )(),
+    )
+
+    ready = doctor._colmap_learned_recovery_check()
+    assert ready["ok"] is True
+    assert all(item["status"] == "ok" for item in ready["models"])
+
+    (model_root / "aliked-n16rot.onnx").write_bytes(b"tampered")
+    corrupt = doctor._colmap_learned_recovery_check()
+    assert corrupt["ok"] is False
+    assert "failed SHA-256 verification" in corrupt["detail"]
+
+
+def test_colmap_learned_readiness_includes_approved_repair_offer(monkeypatch) -> None:
+    monkeypatch.setattr(
+        doctor,
+        "_colmap_learned_recovery_check",
+        lambda: {"ok": False, "detail": "verified recovery model is missing"},
+    )
+    monkeypatch.setattr(
+        doctor,
+        "_colmap_install_offer",
+        lambda *, repair: {"requires_approval": True, "repair": repair},
+    )
+
+    result = doctor.colmap_learned_recovery_readiness()
+
+    assert result == {
+        "ok": False,
+        "detail": "verified recovery model is missing",
+        "install": {"requires_approval": True, "repair": True},
+    }
+
+
+def test_colmap_readiness_blocks_with_approved_repair_when_aliked_is_not_ready(tmp_path: Path, monkeypatch) -> None:
+    env = tmp_path / "env_colmap"
+    executable = env / "bin" / "colmap"
+    executable.parent.mkdir(parents=True)
+    executable.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    executable.chmod(0o755)
+    monkeypatch.setattr(doctor, "COLMAP_ENV", env)
+    monkeypatch.setattr(doctor, "_gpu_present", lambda: True)
+    monkeypatch.setattr(
+        doctor,
+        "_colmap_learned_recovery_check",
+        lambda: {"ok": False, "detail": "ALIKED recovery is not ready: models are missing."},
+    )
+    import dronesuit.hardware as hardware
+
+    monkeypatch.setattr(
+        hardware,
+        "probe_colmap_cuda",
+        lambda _path: {"usable": True, "version": doctor.COLMAP_VERSION, "detail": "CUDA SIFT passed"},
+    )
+
+    status = doctor._colmap_check()
+
+    assert status["status"] == "fixable"
+    assert "safe forest recovery is unavailable" in status["detail"]
+    assert status["install"]["requires_approval"] is True
+    assert {item["filename"] for item in status["install"]["models"]} == {
+        "aliked-n16rot.onnx",
+        "bruteforce-matcher.onnx",
+    }
+
+
+def test_colmap_learned_model_download_requires_approved_install(tmp_path: Path, monkeypatch) -> None:
+    payloads = (b"feature model", b"matcher model")
+    artifacts = _learned_model_artifacts(payloads)
+    model_root = tmp_path / "models"
+    monkeypatch.setattr(doctor, "COLMAP_MODEL_ROOT", model_root)
+    monkeypatch.setattr(doctor, "COLMAP_LEARNED_MODELS", artifacts)
+    monkeypatch.setattr(doctor, "_emit_install_progress", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr(doctor, "_INSTALL_CONTEXT", None)
+    with pytest.raises(RuntimeError, match="approved managed dependency install"):
+        doctor._install_colmap_learned_models(OperationLog(tmp_path / "unapproved-logs"))
+
+    downloads: list[tuple[str, Path, str, int]] = []
+
+    def verified_download(url, destination, expected_sha256, *, max_bytes):
+        artifact_index = next(index for index, artifact in enumerate(artifacts) if artifact["url"] == url)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(payloads[artifact_index])
+        assert hashlib.sha256(destination.read_bytes()).hexdigest() == expected_sha256
+        downloads.append((url, destination, expected_sha256, max_bytes))
+
+    monkeypatch.setattr(doctor, "_download_verified", verified_download)
+    monkeypatch.setattr(doctor, "_INSTALL_CONTEXT", {"job_id": "approved", "dependency": "colmap"})
+
+    installed = doctor._install_colmap_learned_models(OperationLog(tmp_path / "approved-logs"))
+
+    assert len(downloads) == 2
+    assert len(installed) == 2
+    assert all(Path(item["path"]).is_file() for item in installed)
 
 
 def test_managed_cache_cleanup_and_uninstall_are_scoped(tmp_path: Path, monkeypatch) -> None:

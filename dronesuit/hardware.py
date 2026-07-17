@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """Hardware discovery so dronesuit uses every resource the host offers.
 
 dronesuit should never leave capable hardware idle unless the operator opts out.

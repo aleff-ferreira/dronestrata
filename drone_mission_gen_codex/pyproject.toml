@@ -8,7 +8,7 @@ version = "1.0.0"
 description = "Clean-room DJI Fly KMZ waypoint mission planner with safety validation."
 requires-python = ">=3.11"
 readme = "README.md"
-license = { text = "MIT" }
+license = "AGPL-3.0-or-later"
 authors = [{ name = "Aleff Ferreira Francisco", email = "labioprot.toxin@gmail.com" }]
 dependencies = []
 

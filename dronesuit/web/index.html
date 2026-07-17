@@ -3,9 +3,9 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="theme-color" content="#111718" />
+    <meta name="theme-color" content="#071019" />
     <title>dronesuit</title>
-    <link rel="icon" href="data:," />
+    <link rel="icon" type="image/png" href="/media/dronesuit_icon.png" />
     <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
@@ -39,7 +39,7 @@
     <div class="appShell">
       <aside class="appRail" aria-label="Workspace navigation">
         <button id="brandButton" class="brandButton" type="button" data-view-target="map" aria-label="Open map workspace">
-          <span class="brandMark">ds</span>
+          <span class="brandMark" aria-hidden="true"><img src="/media/dronesuit_icon.png" alt="" width="512" height="512" /></span>
           <span class="brandWords"><strong>dronesuit</strong><small>local mapping</small></span>
         </button>
 
@@ -59,6 +59,9 @@
           <button id="newProjectButton" class="railUtility" type="button" title="New project">
             <svg><use href="#i-plus" /></svg><span>New project</span>
           </button>
+          <button id="aboutButton" class="railUtility" type="button" title="About dronesuit">
+            <svg><use href="#i-info" /></svg><span>About dronesuit</span>
+          </button>
           <div id="connectionState" class="connectionState" role="status">
             <span></span><strong>Connecting</strong>
           </div>
@@ -67,10 +70,13 @@
 
       <main id="mainContent" class="mainContent" tabindex="-1">
         <header class="topbar">
-          <button id="projectIdentity" class="projectIdentity" type="button" title="Rename or start a project">
-            <span id="projectEyebrow">Current project</span>
-            <strong id="projectName">Mapping project</strong>
-          </button>
+          <div class="projectContext">
+            <span class="mobileBrandMark" aria-hidden="true"><img src="/media/dronesuit_icon.png" alt="" width="512" height="512" /></span>
+            <button id="projectIdentity" class="projectIdentity" type="button" title="Rename or start a project">
+              <span id="projectEyebrow">Current project</span>
+              <strong id="projectName">Mapping project</strong>
+            </button>
+          </div>
           <div class="topbarActions">
             <span id="saveState" class="saveState" role="status">Local</span>
             <button id="refreshButton" class="iconButton" type="button" title="Refresh project status" aria-label="Refresh project status">
@@ -145,6 +151,19 @@
 
             <div id="datasetEvidence" class="datasetEvidence" hidden>
               <div id="datasetMetrics" class="metricGrid"></div>
+              <section id="qualityReadiness" class="qualityReadiness" aria-labelledby="qualityReadinessTitle" hidden>
+                <header class="qualityHeader">
+                  <div class="qualityTitle">
+                    <span id="qualityReadinessIcon" class="qualityIcon" aria-hidden="true"><svg><use href="#i-check" /></svg></span>
+                    <div><span class="kicker">Photo preflight</span><h3 id="qualityReadinessTitle">Flight readiness</h3></div>
+                  </div>
+                  <span id="qualityReadinessBadge" class="stateBadge neutral">Checking</span>
+                </header>
+                <p id="qualityReadinessSummary" class="qualitySummary"></p>
+                <div id="qualitySignals" class="qualitySignals"></div>
+                <div id="qualityFindings" class="qualityFindings"></div>
+                <div id="qualityNextValidation" class="qualityNextValidation"></div>
+              </section>
               <div id="datasetNotice" class="inlineNotice" hidden>
                 <div id="datasetNoticeText"></div>
                 <button id="chooseConvertedButton" class="secondaryButton noticeAction" type="button" hidden><svg><use href="#i-folder" /></svg>Choose converted photos</button>
@@ -193,16 +212,25 @@
             <div id="planDecisions" class="decisionStrip" aria-label="Automatic processing choices"></div>
             <div id="overrideSummary" class="overrideSummary" hidden></div>
 
+            <div id="preflightActionState" class="preflightActionState" role="status" aria-live="polite" aria-atomic="true" hidden>
+              <span class="statusSpinner" aria-hidden="true"></span>
+              <div>
+                <strong id="preflightActionTitle">Preparing automatic plan</strong>
+                <span id="preflightActionDetail">Controls unlock automatically when the local check finishes.</span>
+              </div>
+              <span id="preflightActionElapsed" class="preflightActionElapsed"></span>
+            </div>
+
             <div class="primaryActionRow">
               <div class="actionContext">
                 <strong id="buildEstimate">Ready for preflight</strong>
                 <span id="buildContract">UTM orthomosaic, DSM, and automatic QA</span>
               </div>
               <button id="expertButton" class="secondaryButton" type="button">
-                <svg><use href="#i-settings" /></svg>Expert controls
+                <svg><use href="#i-settings" /></svg><span class="buttonSpinner" aria-hidden="true"></span><span class="buttonLabel">Expert controls</span>
               </button>
               <button id="buildMapButton" class="primaryButton" type="button">
-                <svg><use href="#i-play" /></svg><span>Build Map</span>
+                <svg><use href="#i-play" /></svg><span class="buttonSpinner" aria-hidden="true"></span><span class="buttonLabel">Build Map</span>
               </button>
             </div>
           </section>
@@ -223,9 +251,25 @@
             </div>
 
             <div class="buildProgress">
-              <div class="progressReadout"><strong id="progressPercent">0%</strong><span id="progressEta">Estimating</span></div>
+              <div class="progressReadout">
+                <span class="overallProgressValue"><small>Overall workflow</small><strong id="progressPercent">Starting</strong></span>
+                <span id="progressEta">Time remaining unavailable</span>
+              </div>
               <div id="buildProgressTrack" class="progressTrack large" role="progressbar" aria-label="Map build progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span id="progressFill" class="progressFill"></span></div>
+              <div class="stageProgressHeader">
+                <span id="stageProgressLabel">Preparing photos</span>
+                <strong id="stageProgressValue">Waiting for measured work</strong>
+              </div>
+              <div id="stageProgressTrack" class="progressTrack stage" role="progressbar" aria-label="Current processing stage" aria-valuemin="0" aria-valuemax="100" aria-valuetext="Waiting for measured work"><span id="stageProgressFill" class="progressFill indeterminate"></span></div>
+              <div class="progressMeta">
+                <span id="progressElapsed">Elapsed 0s</span>
+                <span id="progressConfidence">Learning from this stage</span>
+              </div>
               <p id="progressDetail"></p>
+              <div id="engineActivity" class="engineActivity active" role="status" aria-live="polite" aria-atomic="true" hidden>
+                <span class="engineActivitySignal" aria-hidden="true"></span>
+                <span><strong id="engineActivityTitle">Engine starting</strong><small id="engineActivityDetail">Waiting for the first measured stage update.</small></span>
+              </div>
             </div>
             <ol id="stageTrack" class="stageTrack" aria-label="Processing stages"></ol>
             <div id="liveCounters" class="counterStrip"></div>
@@ -241,6 +285,23 @@
               <div><span id="productKicker">Candidate</span><h2 id="resultsTitle">Inspect Results</h2><p id="productMessage" role="status" aria-live="polite"></p></div>
               <span id="productStateBadge" class="stateBadge neutral">Waiting</span>
             </div>
+
+            <section id="pipelineFailure" class="failureResolution" aria-labelledby="failureTitle" hidden>
+              <div class="failureResolutionIcon"><svg><use href="#i-alert" /></svg></div>
+              <div class="failureResolutionBody">
+                <span id="failureKind" class="kicker">Build attention</span>
+                <h3 id="failureTitle">The build needs attention</h3>
+                <p id="failureMessage"></p>
+                <div id="failureEvidence" class="failureEvidence"></div>
+                <ul id="failureActionNotes" class="failureActionNotes"></ul>
+              </div>
+              <div class="failureResolutionActions">
+                <button id="failureExpertButton" class="secondaryButton" type="button"><svg><use href="#i-settings" /></svg><span>Adjust settings</span></button>
+                <button id="failureRetryButton" class="secondaryButton" type="button"><svg><use href="#i-refresh" /></svg><span>Rebuild from photos</span></button>
+                <button id="failureGenericResumeButton" class="secondaryButton" type="button" hidden><svg><use href="#i-play" /></svg><span>Resume with current settings</span></button>
+                <button id="failureResumeButton" class="primaryButton" type="button" hidden><svg><use href="#i-play" /></svg><span>Resume from saved surface</span></button>
+              </div>
+            </section>
 
             <div class="resultLayout">
               <div id="mapPreview" class="mapPreview">
@@ -260,7 +321,8 @@
 
             <div class="resultActions">
               <button id="baselineButton" class="secondaryButton" type="button"><svg><use href="#i-lock" /></svg><span>Lock quality baseline</span></button>
-              <button id="retryButton" class="secondaryButton" type="button" hidden><svg><use href="#i-refresh" /></svg><span>Retry build</span></button>
+              <button id="retryButton" class="secondaryButton" type="button" hidden><svg><use href="#i-refresh" /></svg><span>Rebuild from photos</span></button>
+              <button id="resumeButton" class="primaryButton" type="button" hidden><svg><use href="#i-play" /></svg><span>Resume from saved surface</span></button>
               <button id="exportPackageButton" class="primaryButton" type="button"><svg><use href="#i-package" /></svg><span>Export Package</span></button>
             </div>
           </section>
@@ -348,7 +410,7 @@
       <form method="dialog" class="dialogFrame">
         <header class="dialogHeader">
           <div><span class="kicker">Server files</span><h2 id="filePickerTitle">Choose folder</h2></div>
-          <button class="iconButton closeDialog" value="cancel" aria-label="Close file browser"><svg><use href="#i-close" /></svg></button>
+          <button class="iconButton closeDialog" type="button" aria-label="Close file browser"><svg><use href="#i-close" /></svg></button>
         </header>
         <div id="locationRoots" class="locationRoots"></div>
         <div class="pickerPath">
@@ -370,17 +432,20 @@
       <form id="expertForm" method="dialog" class="dialogFrame">
         <header class="dialogHeader">
           <div><span class="kicker">Optional overrides</span><h2 id="expertTitle">Expert controls</h2></div>
-          <button class="iconButton closeDialog" value="cancel" aria-label="Close expert controls"><svg><use href="#i-close" /></svg></button>
+          <button class="iconButton closeDialog" type="button" aria-label="Close expert controls"><svg><use href="#i-close" /></svg></button>
         </header>
         <p id="expertIntro" class="dialogIntro">Automatic settings are active. Enable only values you want to replace.</p>
         <div class="overrideFields">
           <label class="overrideField"><input type="checkbox" data-enable-override="engine" /><span>Engine</span><select data-override-control="engine" disabled><option value="colmap">COLMAP GPU</option><option value="micmac">MicMac CPU</option><option value="odm">OpenDroneMap</option></select></label>
           <label class="overrideField"><input type="checkbox" data-enable-override="dense_quality" /><span>Surface detail</span><select data-override-control="dense_quality" disabled><option value="fast">Fast</option><option value="balanced">Balanced</option><option value="high">High</option></select></label>
+          <label class="overrideField"><input type="checkbox" data-enable-override="ortho_resolution_m" /><span>Map pixel size (metres)</span><input type="number" min="0.01" max="5" step="0.0001" inputmode="decimal" data-override-control="ortho_resolution_m" disabled /></label>
+          <label class="overrideField"><input type="checkbox" data-enable-override="dsm_fill_distance_m" data-risk="surface" /><span>Maximum DSM gap fill (metres)</span><input type="number" min="0.1" max="50" step="0.1" inputmode="decimal" data-override-control="dsm_fill_distance_m" disabled /></label>
           <label class="overrideField"><input type="checkbox" data-enable-override="georef_mode" /><span>Georeference source</span><select data-override-control="georef_mode" disabled><option value="exif">Photo GPS</option><option value="gcp">Ground control</option><option value="none">None</option></select></label>
           <label class="overrideField"><input type="checkbox" data-enable-override="gcp_def" /><span>GCP coordinates file</span><input data-override-control="gcp_def" placeholder="Ground coordinates XML" disabled /></label>
           <label class="overrideField"><input type="checkbox" data-enable-override="gcp_meas" /><span>GCP image measurements</span><input data-override-control="gcp_meas" placeholder="Image measurements XML" disabled /></label>
           <label class="overrideField"><input type="checkbox" data-enable-override="build_mode" /><span>Dataset strategy</span><select data-override-control="build_mode" disabled><option value="standard">Standard</option><option value="large_dataset">Chunked</option></select></label>
           <label class="overrideField"><input type="checkbox" data-enable-override="tiepoint_profile" /><span>Matching profile</span><select data-override-control="tiepoint_profile" disabled><option value="standard">Standard</option><option value="forest_low_texture">Forest / low texture</option></select></label>
+          <label class="overrideField"><input type="checkbox" data-enable-override="photo_selection_policy" /><span>Photo selection</span><select data-override-control="photo_selection_policy" disabled><option value="safe_auto">Use safe automatic exclusions</option><option value="keep_all">Keep every readable photo</option></select></label>
           <label class="overrideField"><input type="checkbox" data-enable-override="max_threads" /><span>CPU threads</span><input type="number" min="1" step="1" data-override-control="max_threads" disabled /></label>
           <label class="overrideField"><input type="checkbox" data-enable-override="output_root" /><span>Output folder</span><input data-override-control="output_root" placeholder="/data/dronesuit/runs" disabled /></label>
           <label class="overrideField"><input type="checkbox" data-enable-override="min_registration_ratio" data-risk="registration" /><span>Required registered photos</span><input type="number" min="0.1" max="1" step="0.01" data-override-control="min_registration_ratio" disabled /></label>
@@ -400,7 +465,7 @@
 
     <dialog id="approvalDialog" class="dialog approvalDialog" aria-labelledby="approvalTitle">
       <form method="dialog" class="dialogFrame compactFrame">
-        <header class="dialogHeader"><div><span id="approvalKicker" class="kicker">Confirmation</span><h2 id="approvalTitle">Approve action</h2></div><button class="iconButton closeDialog" value="cancel" aria-label="Cancel"><svg><use href="#i-close" /></svg></button></header>
+        <header class="dialogHeader"><div><span id="approvalKicker" class="kicker">Confirmation</span><h2 id="approvalTitle">Approve action</h2></div><button class="iconButton closeDialog" type="button" aria-label="Cancel"><svg><use href="#i-close" /></svg></button></header>
         <div id="approvalBody" class="approvalBody"></div>
         <label id="approvalPhraseWrap" class="fieldLabel" hidden><span id="approvalPhraseLabel">Reason</span><input id="approvalPhrase" autocomplete="off" /></label>
         <label id="approvalExactWrap" class="fieldLabel exactPhrase" hidden>Type <strong id="approvalExactText"></strong><input id="approvalExactInput" autocomplete="off" autocapitalize="characters" spellcheck="false" /></label>
@@ -410,28 +475,28 @@
 
     <dialog id="qaOverrideDialog" class="dialog approvalDialog" aria-labelledby="qaOverrideTitle">
       <form id="qaOverrideForm" method="dialog" class="dialogFrame compactFrame">
-        <header class="dialogHeader"><div><span class="kicker">Audited decision</span><h2 id="qaOverrideTitle">Accept QA exception</h2></div><button class="iconButton closeDialog" value="cancel" aria-label="Cancel"><svg><use href="#i-close" /></svg></button></header>
+        <header class="dialogHeader"><div><span class="kicker">Audited decision</span><h2 id="qaOverrideTitle">Accept QA exception</h2></div><button class="iconButton closeDialog" type="button" aria-label="Cancel"><svg><use href="#i-close" /></svg></button></header>
         <p id="qaOverrideMessage" class="dialogIntro"></p>
         <input id="qaOverrideCode" type="hidden" />
         <label class="fieldLabel">Reason<textarea id="qaOverrideReason" rows="2" required placeholder="Why this product remains fit for your use"></textarea></label>
         <label class="fieldLabel">Acknowledgement<input id="qaOverrideAck" required minlength="8" placeholder="I accept this measured QA exception" /></label>
-        <footer class="dialogFooter"><button value="cancel" class="secondaryButton">Cancel</button><button id="qaOverrideSubmit" type="submit" class="primaryButton">Accept with override</button></footer>
+        <footer class="dialogFooter"><button type="button" class="secondaryButton closeDialog">Cancel</button><button id="qaOverrideSubmit" type="submit" class="primaryButton">Accept with override</button></footer>
       </form>
     </dialog>
 
     <dialog id="exportDialog" class="dialog approvalDialog" aria-labelledby="exportTitle">
       <form id="exportForm" method="dialog" class="dialogFrame compactFrame">
-        <header class="dialogHeader"><div><span class="kicker">Delivery</span><h2 id="exportTitle">Export Package</h2></div><button class="iconButton closeDialog" value="cancel" aria-label="Cancel"><svg><use href="#i-close" /></svg></button></header>
+        <header class="dialogHeader"><div><span class="kicker">Delivery</span><h2 id="exportTitle">Export Package</h2></div><button class="iconButton closeDialog" type="button" aria-label="Cancel"><svg><use href="#i-close" /></svg></button></header>
         <p class="dialogIntro">Orthomosaic, DSM, QA evidence, run manifest, and checksums are bundled together.</p>
         <label class="fieldLabel">Operator notes<textarea id="operatorNotes" rows="4" placeholder="Optional handoff notes"></textarea></label>
         <label id="includeRejectedWrap" class="toggleRow" hidden><input id="includeRejectedDebug" type="checkbox" /><span><strong>Export rejected debug evidence</strong><small>No candidate is labeled as an accepted map.</small></span></label>
-        <footer class="dialogFooter"><button value="cancel" class="secondaryButton">Cancel</button><button id="exportSubmit" type="submit" class="primaryButton"><svg><use href="#i-download" /></svg>Export package</button></footer>
+        <footer class="dialogFooter"><button type="button" class="secondaryButton closeDialog">Cancel</button><button id="exportSubmit" type="submit" class="primaryButton"><svg><use href="#i-download" /></svg>Export package</button></footer>
       </form>
     </dialog>
 
     <dialog id="projectDialog" class="dialog approvalDialog projectDialog" aria-labelledby="projectDialogTitle">
       <form id="projectForm" method="dialog" class="dialogFrame compactFrame">
-        <header class="dialogHeader"><div><span class="kicker">Workspace</span><h2 id="projectDialogTitle">Projects</h2></div><button class="iconButton closeDialog" value="cancel" aria-label="Cancel"><svg><use href="#i-close" /></svg></button></header>
+        <header class="dialogHeader"><div><span class="kicker">Workspace</span><h2 id="projectDialogTitle">Projects</h2></div><button class="iconButton closeDialog" type="button" aria-label="Cancel"><svg><use href="#i-close" /></svg></button></header>
         <section class="recentProjects" aria-labelledby="recentProjectsTitle">
           <div class="recentProjectsHeading"><h3 id="recentProjectsTitle">Recent projects</h3><span id="recentProjectsStatus" role="status">Loading</span></div>
           <div id="recentProjectsList" class="recentProjectsList"></div>
@@ -439,7 +504,24 @@
         <div class="newProjectDivider"><span>New project</span></div>
         <label class="fieldLabel">Project name<input id="newProjectName" required maxlength="80" autocomplete="off" placeholder="Survey name" /></label>
         <p class="dialogIntro">Switching keeps each project’s photos, runs, and evidence together on this computer.</p>
-        <footer class="dialogFooter"><button value="cancel" class="secondaryButton">Cancel</button><button id="projectSubmit" type="submit" class="primaryButton">Create project</button></footer>
+        <footer class="dialogFooter"><button type="button" class="secondaryButton closeDialog">Cancel</button><button id="projectSubmit" type="submit" class="primaryButton">Create project</button></footer>
+      </form>
+    </dialog>
+
+    <dialog id="aboutDialog" class="dialog approvalDialog" aria-labelledby="aboutDialogTitle">
+      <form method="dialog" class="dialogFrame compactFrame">
+        <header class="dialogHeader"><div><span class="kicker">This computer</span><h2 id="aboutDialogTitle">About dronesuit</h2></div><button class="iconButton closeDialog" type="button" aria-label="Close about dialog"><svg><use href="#i-close" /></svg></button></header>
+        <div class="aboutBody">
+          <p class="dialogIntro">Local drone flight design and map building suite. Photos and maps stay on this computer.</p>
+          <dl class="aboutFacts">
+            <div><dt>Version</dt><dd id="aboutVersion">–</dd></div>
+            <div><dt>License</dt><dd id="aboutLicense">–</dd></div>
+            <div><dt>Source code</dt><dd><a id="aboutSourceLink" href="https://github.com/aleff-ferreira/dronesuit" target="_blank" rel="noreferrer noopener">github.com/aleff-ferreira/dronesuit<svg class="externalIcon"><use href="#i-external" /></svg></a></dd></div>
+            <div><dt>Attributions</dt><dd><a id="aboutNoticesLink" href="/assets/THIRD-PARTY-NOTICES.txt" target="_blank" rel="noreferrer noopener">Third-party notices<svg class="externalIcon"><use href="#i-external" /></svg></a></dd></div>
+          </dl>
+          <p id="aboutSourceOffer" class="aboutSourceOffer">This program is free software under the GNU AGPL-3.0-or-later. If you offer it to others over a network, they are entitled to its complete corresponding source at the link above.</p>
+        </div>
+        <footer class="dialogFooter"><button type="button" class="secondaryButton closeDialog">Close</button></footer>
       </form>
     </dialog>
 

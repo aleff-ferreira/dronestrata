@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 import json
 import os
 import shutil
@@ -10,7 +11,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
-from dronesuit.process_guard import guarded_popen, guarded_run, terminate_guarded_process
+from dronesuit.process_guard import (
+    MEMORY_GUARD_EXIT_CODE,
+    ProcessMemorySafetyStop,
+    external_process_memory_guard_kwargs,
+    guarded_popen,
+    guarded_run,
+    terminate_guarded_process,
+)
 
 
 class StopRequested(Exception):
@@ -379,17 +387,24 @@ def stream_process(
         text=True,
         env=env or os.environ.copy(),
         bufsize=1,
+        **external_process_memory_guard_kwargs(),
         **popen_kwargs,
     )
 
     assert proc.stdout is not None
+    output_tail: List[str] = []
     for line in iter(proc.stdout.readline, ""):
         if stop_event and stop_event.is_set():
             log_cb("Stop requested; terminating current command...")
             terminate_process_tree(proc)
             raise StopRequested()
-        log_cb(line.rstrip())
+        stripped = line.rstrip()
+        output_tail.append(stripped)
+        del output_tail[:-30]
+        log_cb(stripped)
     proc.wait()
+    if proc.returncode == MEMORY_GUARD_EXIT_CODE:
+        raise ProcessMemorySafetyStop.from_output(Path(cmd[0]).name, output_tail)
     return int(proc.returncode or 0)
 
 

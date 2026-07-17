@@ -1,5 +1,5 @@
 /* ============================================================
-   Mini 5 Pro Mission Planner — clean-room consumer UI
+   dronesuit Flight Planner - map-first operator UI
    Map-first shell. Layered overlays. No cockpit panels.
    Layers (z-index tokens — must mirror src/ui/layers.ts):
      map        :  0
@@ -18,20 +18,23 @@
   color-scheme: dark;
   --sheet-h: 168px;          /* updated by JS when sheet mode changes */
   --float-gap: 16px;          /* gap between sheet and floating overlays */
-  --bg: #0b0f14;
+  --bg: #071019;
+  --brand-cyan: #18ddf3;
+  --brand-pink: #f92f8b;
+  --brand-navy: #000718;
   --surface: #ffffff;
-  --surface-2: #f5f7fa;
-  --surface-3: #ebeff5;
+  --surface-2: #f3f7f8;
+  --surface-3: #e7eef0;
   --surface-elev: rgba(255, 255, 255, 0.97);
-  --ink: #0f1620;
-  --ink-2: #2c3744;
-  --muted: #6b7785;
-  --muted-2: #8b95a2;
+  --ink: #0a1820;
+  --ink-2: #2a414b;
+  --muted: #637985;
+  --muted-2: #81939b;
   --line: rgba(15, 22, 32, 0.10);
   --line-strong: rgba(15, 22, 32, 0.18);
-  --accent: #1a73e8;
+  --accent: #007c8b;
   --accent-ink: #ffffff;
-  --accent-soft: rgba(26, 115, 232, 0.10);
+  --accent-soft: rgba(0, 124, 139, 0.11);
   --good: #1e8e3e;
   --warn: #f59e0b;
   --danger: #d93025;
@@ -50,18 +53,19 @@
 
 body[data-theme="dark"] {
   color-scheme: dark;
-  --surface: #161c25;
-  --surface-2: #1d2530;
-  --surface-3: #232c38;
-  --surface-elev: rgba(22, 28, 37, 0.97);
-  --ink: #eef3f8;
-  --ink-2: #c8d1dc;
-  --muted: #8c97a6;
-  --muted-2: #6e7886;
+  --surface: #0d1b27;
+  --surface-2: #132534;
+  --surface-3: #1a3040;
+  --surface-elev: rgba(13, 27, 39, 0.97);
+  --ink: #f1f8fa;
+  --ink-2: #cadce2;
+  --muted: #8ca2ab;
+  --muted-2: #6f8790;
   --line: rgba(255, 255, 255, 0.10);
   --line-strong: rgba(255, 255, 255, 0.18);
-  --accent: #4f9cf9;
-  --accent-soft: rgba(79, 156, 249, 0.16);
+  --accent: #18ddf3;
+  --accent-ink: #03161b;
+  --accent-soft: rgba(24, 221, 243, 0.16);
   --good: #38b56a;
   --warn: #fbbf24;
   --danger: #ff6b6b;
@@ -109,7 +113,7 @@ a:hover { text-decoration: underline; }
   background:
     linear-gradient(rgba(255, 255, 255, 0.045) 1px, transparent 1px),
     linear-gradient(90deg, rgba(255, 255, 255, 0.045) 1px, transparent 1px),
-    radial-gradient(circle at center, rgba(79, 156, 249, 0.08), transparent 48%);
+    radial-gradient(circle at center, rgba(24, 221, 243, 0.08), transparent 48%);
   background-size: 72px 72px, 72px 72px, 100% 100%;
 }
 .offlineMapGrid::before,
@@ -118,12 +122,12 @@ a:hover { text-decoration: underline; }
   position: absolute;
   inset: 0;
   background:
-    linear-gradient(rgba(79, 156, 249, 0.10) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(79, 156, 249, 0.10) 1px, transparent 1px);
+    linear-gradient(rgba(24, 221, 243, 0.10) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(24, 221, 243, 0.10) 1px, transparent 1px);
   background-size: 360px 360px, 360px 360px;
 }
 .offlineMapGrid::after {
-  background: linear-gradient(180deg, rgba(11, 15, 20, 0.22), transparent 34%, rgba(11, 15, 20, 0.36));
+  background: linear-gradient(180deg, rgba(7, 16, 25, 0.22), transparent 34%, rgba(7, 16, 25, 0.36));
 }
 .offlineMapPanel {
   position: absolute;
@@ -135,7 +139,7 @@ a:hover { text-decoration: underline; }
   padding: 10px 12px;
   border-radius: var(--radius-md);
   color: #eef3f8;
-  background: rgba(11, 15, 20, 0.76);
+  background: rgba(7, 16, 25, 0.8);
   border: 1px solid rgba(255, 255, 255, 0.14);
   box-shadow: var(--shadow-md);
 }
@@ -151,7 +155,7 @@ body[data-theme="dark"] .maplibregl-ctrl-attrib {
   background: rgba(0, 0, 0, 0.55) !important;
   color: #d6dde6;
 }
-body[data-theme="dark"] .maplibregl-ctrl-attrib a { color: #a8c8ff; }
+body[data-theme="dark"] .maplibregl-ctrl-attrib a { color: var(--brand-cyan); }
 .maplibregl-ctrl-bottom-right { right: 8px; bottom: 4px; }
 .maplibregl-ctrl-bottom-left { left: 8px; bottom: calc(var(--sheet-h) + 8px); transition: bottom 240ms cubic-bezier(0.2, 0.8, 0.2, 1); }
 
@@ -173,21 +177,44 @@ body[data-theme="dark"] .maplibregl-ctrl-attrib a { color: #a8c8ff; }
 .brandPill {
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 10px 14px;
+  gap: 9px;
+  min-height: 44px;
+  padding: 4px 12px 4px 4px;
+  border: 1px solid color-mix(in srgb, var(--brand-cyan) 24%, transparent);
   background: var(--surface-elev);
-  border-radius: var(--radius-pill);
+  border-radius: var(--radius-sm);
   box-shadow: var(--shadow-md);
-  font-weight: 700;
-  letter-spacing: -0.01em;
   white-space: nowrap;
 }
 .brandMark {
-  width: 22px; height: 22px;
+  width: 36px; height: 36px;
+  flex: 0 0 36px;
+  overflow: hidden;
   border-radius: 6px;
-  background: linear-gradient(135deg, #4f9cf9, #1a73e8);
+  border: 1px solid rgba(24, 221, 243, 0.26);
+  background: var(--brand-navy);
   display: grid; place-items: center;
-  color: white; font-size: 12px; font-weight: 800;
+}
+.brandMark img {
+  width: 100%;
+  height: 100%;
+  display: block;
+  object-fit: contain;
+}
+.brandText {
+  display: grid;
+  gap: 1px;
+  line-height: 1.1;
+}
+.brandText strong {
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 800;
+}
+.brandText small {
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 650;
 }
 
 .searchPanel {
@@ -315,22 +342,22 @@ body[data-theme="dark"] .maplibregl-ctrl-attrib a { color: #a8c8ff; }
 .railGroup button:last-child { border-bottom: 0; }
 .railGroup button:hover { background: var(--surface-2); }
 .railGroup button.locating {
-  color: #2563eb;
-  background: rgba(37, 99, 235, 0.11);
+  color: var(--brand-pink);
+  background: color-mix(in srgb, var(--brand-pink) 11%, transparent);
 }
 .railGroup button.locating::after {
   content: "";
   width: 22px;
   height: 22px;
   border-radius: 50%;
-  border: 2px solid rgba(37, 99, 235, 0.28);
-  border-top-color: #2563eb;
+  border: 2px solid color-mix(in srgb, var(--brand-pink) 28%, transparent);
+  border-top-color: var(--brand-pink);
   position: absolute;
   animation: locateSpin 800ms linear infinite;
 }
 .railGroup button.located {
-  color: #2563eb;
-  background: rgba(37, 99, 235, 0.09);
+  color: var(--brand-pink);
+  background: color-mix(in srgb, var(--brand-pink) 9%, transparent);
 }
 .railGroup button.blocked {
   color: var(--danger);
@@ -375,8 +402,8 @@ body[data-theme="dark"] .maplibregl-ctrl-attrib a { color: #a8c8ff; }
   transition: bottom 240ms cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 .locationStatus[data-status="locating"] {
-  border-color: rgba(37, 99, 235, 0.32);
-  color: #1d4ed8;
+  border-color: color-mix(in srgb, var(--brand-pink) 38%, transparent);
+  color: var(--brand-pink);
 }
 .locationStatus[data-status="ready"] {
   border-color: rgba(24, 160, 88, 0.34);
@@ -1495,7 +1522,7 @@ body[data-theme="dark"] .maplibregl-ctrl-attrib a { color: #a8c8ff; }
   border: 2px dashed var(--accent);
   opacity: 0.85;
 }
-.vertexHandle.poi { background: #7c3aed; width: 20px; height: 20px; }
+.vertexHandle.poi { background: var(--brand-pink); width: 20px; height: 20px; }
 .vertexHandle.invalid { background: var(--danger); }
 
 .rotationHandle {
@@ -1540,7 +1567,7 @@ body[data-theme="dark"] .maplibregl-ctrl-attrib a { color: #a8c8ff; }
   pointer-events: none;
   z-index: 5;
 }
-.droneMarker.flash { box-shadow: 0 0 0 8px rgba(79, 156, 249, 0.35); }
+.droneMarker.flash { box-shadow: 0 0 0 8px rgba(24, 221, 243, 0.35); }
 
 /* expert raw view ===================================================== */
 
@@ -1793,7 +1820,7 @@ body[data-theme="dark"] .maplibregl-ctrl-attrib a { color: #a8c8ff; }
 
 /* capture workflow ===================================================== */
 
-.captureSection { border-color: rgba(79, 156, 249, 0.28); }
+.captureSection { border-color: rgba(24, 221, 243, 0.28); }
 .captureHero {
   display: flex;
   align-items: center;
@@ -1834,7 +1861,7 @@ body[data-theme="dark"] .maplibregl-ctrl-attrib a { color: #a8c8ff; }
 }
 .captureMode.active {
   border-color: var(--accent);
-  background: rgba(79, 156, 249, 0.13);
+  background: rgba(24, 221, 243, 0.13);
 }
 .captureMode strong { display: block; font-size: 13px; margin-bottom: 4px; }
 .captureMode span { display: block; color: var(--muted); font-size: 12px; line-height: 1.35; }
@@ -1895,7 +1922,7 @@ body[data-theme="dark"] .maplibregl-ctrl-attrib a { color: #a8c8ff; }
 }
 .optionTile.active {
   border-color: var(--accent);
-  background: rgba(79, 156, 249, 0.13);
+  background: rgba(24, 221, 243, 0.13);
 }
 .optionTile.danger.active {
   border-color: rgba(217, 48, 37, 0.45);
@@ -2065,6 +2092,7 @@ body[data-theme="dark"] .maplibregl-ctrl-attrib a { color: #a8c8ff; }
 
 @media (max-width: 720px) {
   .topBar { left: 8px; right: 8px; top: 8px; gap: 8px; flex-wrap: wrap; }
+  .brandPill { padding: 4px; }
   .brandPill .brandText { display: none; }
   .rightRail { right: 8px; }
   .coordReadout { left: 8px; }
