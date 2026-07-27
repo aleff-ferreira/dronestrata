@@ -529,6 +529,99 @@ def estimate_tiled_scratch_bytes(width: int, height: int, blend: str) -> int:
     return int(width) * int(height) * bytes_per_pixel
 
 
+def close_isolated_pinholes(
+    rgb,
+    ids,
+    weights,
+    valid,
+    *,
+    height: int,
+    width: int,
+    tile_rows: int = 256,
+    maximum_fill_fraction: float = 0.02,
+    passes: int = 2,
+) -> dict:
+    """Close isolated no-data pinholes from adjacent measured cells.
+
+    Rendering finer than the source ground sampling leaves single-cell
+    speckle where the strict visibility test rejects one slanted sample while
+    every neighbour measured. A cell is closed only when at least six of its
+    eight neighbours hold measured colour; the fill is the neighbour median
+    (existing samples only — nothing is synthesised) and provenance takes the
+    strongest neighbour's source id. The pass runs AFTER the displacement
+    instrument has measured and snapshotted the raw views, and it declines
+    entirely when candidate speckle exceeds the fraction bound: holes at that
+    scale are fragmentation for the audit to judge, not sampling noise.
+    """
+
+    total = height * width
+    filled_total = 0
+    for sweep in range(max(1, int(passes))):
+        candidates = 0
+        rows_plan = []
+        for row0 in range(0, height, tile_rows):
+            row1 = min(height, row0 + tile_rows)
+            halo0, halo1 = max(0, row0 - 1), min(height, row1 + 1)
+            block = np.asarray(valid[halo0:halo1], dtype=bool)
+            neighbour_count = np.zeros(block.shape, dtype=np.int16)
+            for dy in (-1, 0, 1):
+                for dx in (-1, 0, 1):
+                    if dy == 0 and dx == 0:
+                        continue
+                    shifted = np.zeros_like(block)
+                    ys = slice(max(0, dy), block.shape[0] + min(0, dy))
+                    yd = slice(max(0, -dy), block.shape[0] + min(0, -dy))
+                    xs = slice(max(0, dx), width + min(0, dx))
+                    xd = slice(max(0, -dx), width + min(0, -dx))
+                    shifted[yd, xd] = block[ys, xs]
+                    neighbour_count += shifted
+            core = slice(row0 - halo0, row0 - halo0 + (row1 - row0))
+            fillable = (~block[core]) & (neighbour_count[core] >= 6)
+            count = int(fillable.sum())
+            candidates += count
+            if count:
+                rows_plan.append((row0, row1, halo0, fillable))
+        if sweep == 0 and candidates / max(1, total) > maximum_fill_fraction:
+            return {
+                "status": "declined_fraction_bound",
+                "candidate_px": candidates,
+                "candidate_fraction": candidates / max(1, total),
+                "maximum_fill_fraction": maximum_fill_fraction,
+                "filled_px": 0,
+            }
+        if not candidates:
+            break
+        for row0, row1, halo0, fillable in rows_plan:
+            halo1 = min(height, row1 + 1)
+            block_valid = np.asarray(valid[halo0:halo1], dtype=bool)
+            block_rgb = np.asarray(rgb[halo0:halo1], dtype=np.float32)
+            block_ids = np.asarray(ids[halo0:halo1])
+            block_w = np.asarray(weights[halo0:halo1], dtype=np.float32)
+            core0 = row0 - halo0
+            target_rows, target_cols = np.nonzero(fillable)
+            for local_row, col in zip(target_rows + core0, target_cols):
+                y0, y1 = max(0, local_row - 1), min(block_valid.shape[0], local_row + 2)
+                x0, x1 = max(0, col - 1), min(width, col + 2)
+                mask = block_valid[y0:y1, x0:x1]
+                colours = block_rgb[y0:y1, x0:x1][mask]
+                weights_n = block_w[y0:y1, x0:x1][mask]
+                ids_n = block_ids[y0:y1, x0:x1][mask]
+                strongest = int(np.argmax(weights_n))
+                rgb[halo0 + local_row, col] = np.median(colours, axis=0)
+                ids[halo0 + local_row, col] = ids_n[strongest]
+                weights[halo0 + local_row, col] = weights_n[strongest]
+                valid[halo0 + local_row, col] = True
+            filled_total += len(target_cols)
+    return {
+        "status": "filled" if filled_total else "no_candidates",
+        "filled_px": filled_total,
+        "filled_fraction": filled_total / max(1, total),
+        "maximum_fill_fraction": maximum_fill_fraction,
+        "neighbour_rule": "at_least_6_of_8_measured",
+    }
+
+
+
 def recommend_tiled_resolution_m(
     resolution_m: float,
     width: int,
@@ -2984,6 +3077,13 @@ def _main() -> int:
                 footprint_overlap >= 2,
                 context_size_px=192,
             )
+        # Pinhole closure runs strictly AFTER the displacement instrument has
+        # measured and snapshotted the raw views: interpolated cells must
+        # never enter the alignment evidence.
+        seam_stats["pinhole_closure"] = close_isolated_pinholes(
+            best_rgb, best_id, best_w, valid,
+            height=H, width=W, tile_rows=tile_rows,
+        )
         seam_stats["fixed_domain_displacement"] = displacement
         displacement_quantiles = displacement["quantiles"]
         for source_name, target_name in (

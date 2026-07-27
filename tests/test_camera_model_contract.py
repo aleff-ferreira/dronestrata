@@ -302,3 +302,42 @@ def test_map_detail_chooser_is_a_pre_render_user_step() -> None:
     # The choice feeds the build config, and an explicit expert override wins.
     assert "state.mapDetailResolution" in script
     assert "detailConfig.ortho_resolution_m === undefined" in script
+
+
+def test_pinhole_closure_fills_isolated_speckle_only() -> None:
+    import numpy as np
+
+    ortho = _ortho()
+    h, w = 40, 50
+    rng = np.random.default_rng(5)
+    rgb = rng.uniform(60, 200, (h, w, 3)).astype(np.float32)
+    ids = np.full((h, w), 7, dtype=np.int32)
+    weights = np.full((h, w), 0.5, dtype=np.float32)
+    valid = np.ones((h, w), dtype=bool)
+    valid[10, 10] = False            # isolated pinhole -> filled
+    valid[20:24, 20:26] = False      # real hole (24 px) -> untouched
+    evidence = ortho.close_isolated_pinholes(
+        rgb, ids, weights, valid, height=h, width=w, tile_rows=16
+    )
+    assert evidence["status"] == "filled"
+    assert valid[10, 10] and weights[10, 10] > 0
+    assert not valid[21, 22]  # interior of the real hole stays honest nodata
+    assert evidence["filled_px"] >= 1
+
+
+def test_pinhole_closure_declines_when_speckle_is_fragmentation() -> None:
+    import numpy as np
+
+    ortho = _ortho()
+    h, w = 30, 30
+    rgb = np.zeros((h, w, 3), dtype=np.float32)
+    ids = np.zeros((h, w), dtype=np.int32)
+    weights = np.ones((h, w), dtype=np.float32)
+    valid = np.ones((h, w), dtype=bool)
+    valid[::3, ::3] = False  # ~11% scattered speckle: audit's job, not ours
+    before = valid.copy()
+    evidence = ortho.close_isolated_pinholes(
+        rgb, ids, weights, valid, height=h, width=w, tile_rows=8
+    )
+    assert evidence["status"] == "declined_fraction_bound"
+    assert np.array_equal(valid, before)
