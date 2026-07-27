@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import dronesuit.hardware as hardware
+import dronestrata.hardware as hardware
 
 
 def test_colmap_readiness_requires_a_live_cuda_feature_probe(tmp_path: Path, monkeypatch) -> None:

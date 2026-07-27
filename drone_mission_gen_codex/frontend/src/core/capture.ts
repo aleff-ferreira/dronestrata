@@ -222,7 +222,7 @@ export function photoActionStrategyForMission(mission: MissionPlan, state: Missi
       segmentCount,
       segmentWaypointLimit,
       segmentOverlap,
-      reason: `Stop-and-shoot capture needs ${capturePointCount} photo waypoints, so DroneSuite will export ${segmentCount} DJI Fly missions with overlap between segments. Fly them in order and process all photos together as one orthomosaic.`
+      reason: `Stop-and-shoot capture needs ${capturePointCount} photo waypoints, so DroneStrata will export ${segmentCount} DJI Fly missions with overlap between segments. Fly them in order and process all photos together as one orthomosaic.`
     };
   }
   return {

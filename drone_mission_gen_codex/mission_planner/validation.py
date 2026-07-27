@@ -82,6 +82,16 @@ def validate_mission(
         profile.payload_info.payload_enum_value is not None and profile.payload_info.payload_enum_value < 0
     ):
         issues.append(_issue("error", "enum-invalid", "Drone and payload enum values must be non-negative integers when present.", "profile"))
+    if mission.source == "polygon_grid":
+        issues.append(_issue(
+            "info",
+            "single-orientation-calibration-risk",
+            "Single-orientation nadir grid: bundle self-calibration can trade focal "
+            "length against block curvature (doming) on such flights. For "
+            "calibration-grade blocks prefer the crosshatch pattern or add an "
+            "oblique pass.",
+            "settings.pattern",
+        ))
     if profile.camera is None and mission.source in {"polygon_grid", "crosshatch_grid", "corridor"}:
         issues.append(
             _issue(

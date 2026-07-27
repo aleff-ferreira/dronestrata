@@ -9,9 +9,9 @@ from pathlib import Path
 
 import pytest
 
-from dronesuit import app_server
-from dronesuit.flight_package import FlightPackageService, demo_flight_payload
-from dronesuit.safe_ops import OperationLog
+from dronestrata import app_server
+from dronestrata.flight_package import FlightPackageService, demo_flight_payload
+from dronestrata.safe_ops import OperationLog
 
 
 def _service(tmp_path: Path) -> FlightPackageService:
@@ -34,8 +34,8 @@ def test_planner_payload_round_trip_is_hash_bound_and_resolvable(tmp_path: Path)
 
     assert loaded["payload"] == payload
     assert validated["integrity_ok"] is True
-    assert validated["mission"]["settings"]["name"] == "dronesuit_demo_mapping"
-    assert resolved.settings.name == "dronesuit_demo_mapping"
+    assert validated["mission"]["settings"]["name"] == "dronestrata_demo_mapping"
+    assert resolved.settings.name == "dronestrata_demo_mapping"
     assert stored["mission_summary"]["waypoint_count"] == 4
     assert loaded["mission_summary"] == stored["mission_summary"]
     assert stat.S_IMODE(service.payload_store_dir.stat().st_mode) == 0o700
@@ -106,7 +106,7 @@ def test_demo_install_override_is_exact_mission_bound(tmp_path: Path, monkeypatc
     service = _service(tmp_path)
     stored = service.store_planner_payload(demo_flight_payload())
     monkeypatch.setattr(app_server, "FLIGHT", service)
-    handler = object.__new__(app_server.DronesuitHandler)
+    handler = object.__new__(app_server.DroneStrataHandler)
     request = {"payload_id": stored["payload_id"], "mission_sha256": stored["sha256"]}
 
     with pytest.raises(app_server.OperatorDecisionRequired) as blocked:
@@ -125,4 +125,4 @@ def test_demo_install_override_is_exact_mission_bound(tmp_path: Path, monkeypatc
 
     request["acknowledgements"][0]["mission_sha256"] = stored["sha256"]
     resolved = handler._resolved_mission_payload(request, require_acknowledged_demo=True)
-    assert resolved["settings"]["name"] == "dronesuit_demo_mapping"
+    assert resolved["settings"]["name"] == "dronestrata_demo_mapping"

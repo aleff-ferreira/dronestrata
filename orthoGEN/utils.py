@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
-from dronesuit.process_guard import (
+from dronestrata.process_guard import (
     MEMORY_GUARD_EXIT_CODE,
     ProcessMemorySafetyStop,
     external_process_memory_guard_kwargs,
@@ -42,7 +42,7 @@ def mm3d_probe_dir() -> str:
     must run in a dedicated writable folder to avoid false failures.
     """
 
-    from dronesuit.paths import OP_LOG_DIR
+    from dronestrata.paths import OP_LOG_DIR
 
     probe = OP_LOG_DIR / "probes" / "micmac"
     ensure_dir(probe.as_posix())
@@ -51,7 +51,7 @@ def mm3d_probe_dir() -> str:
 
 def resolve_mm3d_path() -> Optional[str]:
     """Locate mm3d, trying PATH first then the bundled micmac/bin."""
-    from dronesuit.paths import MANAGED_MICMAC_ROOT
+    from dronestrata.paths import MANAGED_MICMAC_ROOT
 
     candidates = []
     found = shutil.which("mm3d")

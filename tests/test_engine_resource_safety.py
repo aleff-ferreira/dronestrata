@@ -7,14 +7,14 @@ from pathlib import Path
 
 import pytest
 
-from dronesuit import odm_engine, process_guard
+from dronestrata import odm_engine, process_guard
 from orthoGEN import georef as micmac_georef
 from orthoGEN import pipeline as micmac_pipeline
 from orthoGEN import utils as micmac_utils
 
 
 DIAGNOSTIC = (
-    "dronesuit process guard: memory safety stop: [system_memory_reserve] "
+    "dronestrata process guard: memory safety stop: [system_memory_reserve] "
     "system memory headroom fell below the configured reserve"
 )
 

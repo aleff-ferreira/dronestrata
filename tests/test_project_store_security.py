@@ -5,10 +5,10 @@ import json
 import os
 from pathlib import Path
 
-from dronesuit import app_server
-from dronesuit.local_security import ServerSecurity
-from dronesuit.project_store import ProjectStore
-from dronesuit.app_server import _segment_decision_accepted, _storage_risk_accepted
+from dronestrata import app_server
+from dronestrata.local_security import ServerSecurity
+from dronestrata.project_store import ProjectStore
+from dronestrata.app_server import _segment_decision_accepted, _storage_risk_accepted
 
 
 def test_strong_dataset_identity_survives_move_and_mtime_change(tmp_path: Path) -> None:
@@ -273,7 +273,7 @@ def test_startup_reconciles_terminal_engine_marker_before_interrupting(tmp_path:
         "qa_failures": [],
         "overrideable_failures": [],
     }
-    (run_root / "dronesuit_map_run.json").write_text(json.dumps(marker), encoding="utf-8")
+    (run_root / "dronestrata_map_run.json").write_text(json.dumps(marker), encoding="utf-8")
     monkeypatch.setattr(app_server, "PROJECTS", store)
     app_server.PERSIST_MARKERS.clear()
 
@@ -304,7 +304,7 @@ def test_startup_reconciles_persisted_memory_safety_evidence(tmp_path: Path, mon
         "code": "memory_safety_stop",
         "reason_code": "group_rss_limit",
         "stage": "match_photos",
-        "message": "DroneSuit stopped photo matching before system memory was exhausted.",
+        "message": "DroneStrata stopped photo matching before system memory was exhausted.",
     }
     marker = {
         "job_id": "map-memory-stop",
@@ -319,7 +319,7 @@ def test_startup_reconciles_persisted_memory_safety_evidence(tmp_path: Path, mon
         "overrideable_failures": [],
         "memory_safety": safety,
     }
-    (run_root / "dronesuit_map_run.json").write_text(json.dumps(marker), encoding="utf-8")
+    (run_root / "dronestrata_map_run.json").write_text(json.dumps(marker), encoding="utf-8")
     monkeypatch.setattr(app_server, "PROJECTS", store)
     app_server.PERSIST_MARKERS.clear()
 
@@ -346,7 +346,7 @@ def test_pipeline_failure_round_trips_through_run_history(tmp_path: Path, monkey
         configuration={},
     )
     failure = {
-        "schema": "dronesuit.pipeline-failure/v1",
+        "schema": "dronestrata.pipeline-failure/v1",
         "category": "resource_preflight",
         "code": "memory_preflight",
         "stage": "build_orthomosaic",
@@ -440,14 +440,14 @@ def test_non_retryable_failure_is_rejected_at_resume_boundary(tmp_path: Path, mo
         running=False,
         status="failed",
         failure={
-            "schema": "dronesuit.pipeline-failure/v1",
+            "schema": "dronestrata.pipeline-failure/v1",
             "category": "structural",
             "code": "source_identity_invalid",
             "retryable": False,
         },
     )
     monkeypatch.setattr(app_server, "PROJECTS", store)
-    handler = object.__new__(app_server.DronesuitHandler)
+    handler = object.__new__(app_server.DroneStrataHandler)
     handler._require_idle_map = lambda _operation: None
     handler._require_idle_dependency_install = lambda _operation: None
 
@@ -549,6 +549,90 @@ def test_artifact_capability_changes_when_bytes_change_with_restored_metadata(tm
     assert second["artifact_id"] != first["artifact_id"]
     assert store.resolve_artifact(first["artifact_id"]) is None
     assert store.resolve_artifact(second["artifact_id"]) == artifact
+    assert [item["artifact_id"] for item in store.run("map-content-bound")["artifacts"]] == [
+        second["artifact_id"]
+    ]
+    assert list(store.snapshot()["artifacts"]) == [second["artifact_id"]]
+
+
+def test_status_capabilities_collapse_legacy_ids_for_the_same_path(monkeypatch) -> None:
+    path = "/tmp/run/QA/dronestrata_map_run.json"
+
+    class LegacyStore:
+        @staticmethod
+        def run(_run_id):
+            return {
+                "artifacts": [
+                    {"artifact_id": "old", "run_id": "run-one", "path": path, "name": "dronestrata_map_run.json"},
+                    {"artifact_id": "current", "run_id": "run-one", "path": path, "name": "dronestrata_map_run.json"},
+                ]
+            }
+
+    monkeypatch.setattr(app_server, "PROJECTS", LegacyStore())
+
+    result = app_server._with_artifact_capabilities({"job_id": "run-one"})
+
+    assert [item["artifact_id"] for item in result["artifact_capabilities"]] == ["current"]
+
+
+def test_project_reload_compacts_legacy_capability_ids_by_run_and_path(tmp_path: Path) -> None:
+    root = tmp_path / "projects"
+    store = ProjectStore(root, recover_interrupted=False)
+    run_root = tmp_path / "run"
+    run_root.mkdir()
+    artifact = run_root / "QA.json"
+    artifact.write_bytes(b"current")
+    store.begin_run(
+        "run-one",
+        engine="colmap",
+        photos_dir=str(tmp_path / "photos"),
+        output_root=str(run_root.parent),
+        configuration={},
+    )
+    current = store.register_artifacts("run-one", run_root, [artifact])[0]
+    legacy = {**current, "artifact_id": "legacy-capability", "registered_at": "2020-01-01T00:00:00Z"}
+    state = store.snapshot()
+    state["artifacts"][legacy["artifact_id"]] = legacy
+    state["runs"][0]["artifacts"] = [legacy, current]
+    store.current_path.write_text(json.dumps(state), encoding="utf-8")
+
+    reloaded = ProjectStore(root, recover_interrupted=False)
+
+    assert [item["artifact_id"] for item in reloaded.run("run-one")["artifacts"]] == [
+        current["artifact_id"]
+    ]
+    assert list(reloaded.snapshot()["artifacts"]) == [current["artifact_id"]]
+
+
+def test_client_project_snapshot_does_not_duplicate_run_or_capability_indexes() -> None:
+    project = {
+        "project_id": "project-one",
+        "name": "Survey",
+        "active_run_id": "run-two",
+        "runs": [
+            {"run_id": "run-one", "product_status": "accepted"},
+            {"run_id": "run-two", "product_status": "rejected"},
+        ],
+        "artifacts": {"capability": {"path": "/private/run/file.tif"}},
+    }
+
+    result = app_server._client_project_snapshot(project)
+
+    assert result["active_run_id"] == "run-two"
+    assert result["run_count"] == 2
+    assert result["accepted_run_count"] == 1
+    assert "runs" not in result
+    assert "artifacts" not in result
+
+
+def test_project_event_identity_ignores_progress_only_save_timestamp() -> None:
+    before = {"project_id": "project-one", "active_run_id": "run-one", "updated_at": "2026-07-18T01:00:00Z"}
+    after = {**before, "updated_at": "2026-07-18T01:00:01Z"}
+
+    assert app_server._project_event_identity(before) == app_server._project_event_identity(after)
+    assert app_server._project_event_identity(before) != app_server._project_event_identity(
+        {**after, "active_run_id": "run-two"}
+    )
 
 
 def test_accepted_artifact_capability_must_be_declared_by_product_manifest(
@@ -601,7 +685,7 @@ def test_loopback_session_and_lan_pairing_rules(tmp_path: Path) -> None:
     assert not security.authorize("127.0.0.1", loopback_headers, "/api/projects/current")
     assert security.authorize(
         "127.0.0.1",
-        {**loopback_headers, "X-Dronesuit-Token": security.token},
+        {**loopback_headers, "X-DroneStrata-Token": security.token},
         "/api/projects/current",
     )
 
@@ -623,7 +707,7 @@ def test_origin_and_fetch_metadata_are_exact_to_server_port(tmp_path: Path) -> N
         "Host": "127.0.0.1:8877",
         "Origin": "http://127.0.0.1:8877",
         "Sec-Fetch-Site": "same-origin",
-        "X-Dronesuit-Token": security.token,
+        "X-DroneStrata-Token": security.token,
     }
     other_port = {**same_origin, "Origin": "http://127.0.0.1:9999", "Sec-Fetch-Site": "same-site"}
 

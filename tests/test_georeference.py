@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from dronesuit import georeference as geo
+from dronestrata import georeference as geo
 
 
 def _crs() -> geo.ProjectedCRS:
@@ -234,3 +234,35 @@ def test_independent_basemap_check_has_honest_observability_and_accuracy_gate() 
         expected_accuracy_m=3.0,
     )
     assert failed["status"] == "failed"
+
+
+def test_vertical_frame_classification_consumer_vs_survey(tmp_path: Path) -> None:
+    controls, _ = _synthetic_controls()
+    solution = geo.estimate_similarity_3d(controls)
+    centered = geo.center_georeference(solution)
+    report = json.loads(
+        geo.write_georeference_report(centered, tmp_path / "a.json").read_text()
+    )
+    block = report["vertical_reference"]
+    assert block["frame"] == "camera_reported_unverified"  # 2 m accuracy fixtures
+    assert block["egm2008_geoid_undulation_m"] is None  # no gdal_bin supplied
+
+    rtk_controls = [
+        geo.GeolocationControl(
+            name=c.name, source_xyz=c.source_xyz, target_xyz=c.target_xyz,
+            latitude=c.latitude, longitude=c.longitude,
+            horizontal_accuracy_m=0.011, vertical_accuracy_m=0.021,
+            altitude_source="rtk", vertical_reference="ellipsoidal", crs=c.crs,
+        )
+        for c in controls
+    ]
+    rtk_solution = geo.estimate_similarity_3d(rtk_controls)
+    rtk_centered = geo.center_georeference(rtk_solution)
+    rtk_report = json.loads(
+        geo.write_georeference_report(rtk_centered, tmp_path / "b.json").read_text()
+    )
+    assert rtk_report["vertical_reference"]["frame"] == "wgs84_ellipsoidal_verified_rtk"
+
+
+def test_undulation_helper_is_advisory_on_missing_tooling(tmp_path: Path) -> None:
+    assert geo._egm2008_undulation_m(-8.04, -63.52, tmp_path) is None

@@ -11,8 +11,8 @@ from pathlib import Path
 
 import pytest
 
-from dronesuit import process_guard
-from dronesuit.process_guard import ManagedContainerCleanup, guarded_popen, guarded_run
+from dronestrata import process_guard
+from dronestrata.process_guard import ManagedContainerCleanup, guarded_popen, guarded_run
 
 
 def _wait_for(path: Path, timeout: float = 5.0) -> None:
@@ -76,7 +76,7 @@ def test_guard_kills_child_group_when_owner_is_sigkilled(tmp_path: Path) -> None
     )
     owner_code = (
         "import sys, time\n"
-        "from dronesuit.process_guard import guarded_popen\n"
+        "from dronestrata.process_guard import guarded_popen\n"
         f"guarded_popen([sys.executable, '-c', {child_code!r}], guard_grace_seconds=0.2)\n"
         "time.sleep(30)\n"
     )

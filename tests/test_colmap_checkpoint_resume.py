@@ -9,9 +9,9 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
-from dronesuit import app_server, colmap_engine
-from dronesuit.photo_map_engine import MapBuildConfig, MapBuildManager, config_from_payload, inspect_photo_set
-from dronesuit.project_store import ProjectStore
+from dronestrata import app_server, colmap_engine
+from dronestrata.photo_map_engine import MapBuildConfig, MapBuildManager, config_from_payload, inspect_photo_set
+from dronestrata.project_store import ProjectStore
 
 
 def _config(**updates: object) -> dict[str, object]:
@@ -93,6 +93,8 @@ def test_post_dense_checkpoint_is_future_only_and_content_addressed(tmp_path: Pa
     assert support["supported"] is True
     assert support["mode"] == "resume_post_dense"
     assert support["checkpoint_id"] == document["checkpoint_id"]
+    assert support["retained_products"]["fused_dense_surface"] == "content_bound_checkpoint"
+    assert support["retained_products"]["patchmatch_depth_products"] == "not_stored_in_surface_checkpoint"
     assert support["retained_stages"][-1] == "dense_stereo_reconstruction"
     assert "build_surface" not in support["retained_stages"]
     assert support["pending_stages"] == [
@@ -110,8 +112,110 @@ def test_post_dense_checkpoint_is_future_only_and_content_addressed(tmp_path: Pa
         expected_upstream_config=_config(),
     )
     assert validated["document"]["manifest_sha256"] == document["manifest_sha256"]
+    assert validated["checkpoint_content_sha256"] == document["content_sha256"]
     saved_fused = historical / "checkpoints" / "post_dense" / "assets" / "dense" / "fused.ply"
     assert saved_fused.stat().st_ino != (historical / "dense" / "fused.ply").stat().st_ino
+
+
+def test_checkpoint_content_identity_ignores_administrative_recommit_fields(tmp_path: Path) -> None:
+    document = {
+        "dataset_digest": "a" * 64,
+        "upstream_config_sha256": "b" * 64,
+        "checkpoint_id": "first",
+        "created_at": "2026-01-01T00:00:00Z",
+        "artifacts": [{"target": "dense/fused.ply", "sha256": "c" * 64, "size_bytes": 42}],
+    }
+    first = colmap_engine.post_dense_checkpoint_content_digest(document)
+    document.update({"checkpoint_id": "second", "created_at": "2026-01-02T00:00:00Z"})
+
+    assert colmap_engine.post_dense_checkpoint_content_digest(document) == first
+
+
+def test_replacement_checkpoint_is_built_without_displacing_active_checkpoint(
+    tmp_path: Path,
+) -> None:
+    run = tmp_path / "run"
+    digest = "b" * 64
+    _write_checkpoint_inputs(run, digest)
+    active = colmap_engine._create_post_dense_checkpoint(
+        run,
+        dataset_digest=digest,
+        upstream_config=_config(),
+    )
+    replacement_dir = run / "checkpoints" / ".post_dense.recovered-test"
+
+    replacement = colmap_engine._create_post_dense_checkpoint(
+        run,
+        dataset_digest=digest,
+        upstream_config=_config(),
+        checkpoint_directory=replacement_dir,
+    )
+
+    assert colmap_engine.post_dense_checkpoint_identity(run)["checkpoint_id"] == active["checkpoint_id"]
+    assert json.loads((replacement_dir / "checkpoint.json").read_text())["checkpoint_id"] == replacement["checkpoint_id"]
+
+
+def test_restart_support_distinguishes_saved_depth_repair_from_known_repeat(
+    tmp_path: Path,
+) -> None:
+    run = tmp_path / "run"
+    digest = "7" * 64
+    _write_checkpoint_inputs(run, digest)
+    colmap_engine._create_post_dense_checkpoint(
+        run,
+        dataset_digest=digest,
+        upstream_config=_config(),
+    )
+    archived = (
+        run / "QA" / "dense_surface_attempts" / "01-geometric-spatially-incomplete"
+        / "ortho_debug" / "stage_result.json"
+    )
+    archived.parent.mkdir(parents=True)
+    archived.write_text(json.dumps({
+        "schema": "dronestrata.stage-result/v1",
+        "component": "orthorectify",
+        "code": "ortho.dsm_support",
+    }), encoding="utf-8")
+    audit_path = run / "QA" / "depth_product_integrity.json"
+    audit_path.write_text(json.dumps({
+        "fusion_only_recovery_eligible": True,
+        "photometric_view_count": 1,
+        "required_photometric_view_count_for_recovery": 1,
+    }), encoding="utf-8")
+    depth_dir = run / "dense" / "stereo" / "depth_maps"
+    normal_dir = run / "dense" / "stereo" / "normal_maps"
+    depth_dir.mkdir(parents=True)
+    normal_dir.mkdir(parents=True)
+    (depth_dir / "DJI_0001.JPG.photometric.bin").write_bytes(b"candidate-depth")
+    (normal_dir / "DJI_0001.JPG.photometric.bin").write_bytes(b"candidate-normal")
+
+    repair = colmap_engine.restart_support(run)
+
+    assert repair["supported"] is True
+    assert repair["recommended"] is True
+    assert repair["recovery_mode"] == "saved_depth_candidate"
+    assert repair["depth_recovery_verification"] == "pending"
+    assert repair["retained_products"]["patchmatch_depth_products"] == "candidate_external_workspace_verification_pending"
+    assert repair["label"] == "Verify and repair from saved depths"
+    assert "conditional_conservative_depth_fusion" in repair["pending_stages"]
+
+    (depth_dir / "DJI_0001.JPG.photometric.bin").unlink()
+    missing = colmap_engine.restart_support(run)
+    assert missing["recommended"] is False
+    assert missing["recovery_mode"] == "repeat_incomplete_surface"
+
+    audit_path.write_text(json.dumps({
+        "fusion_only_recovery_eligible": False,
+        "photometric_view_count": 0,
+    }), encoding="utf-8")
+
+    repeat = colmap_engine.restart_support(run)
+
+    assert repeat["supported"] is True
+    assert repeat["recommended"] is False
+    assert repeat["recovery_mode"] == "repeat_incomplete_surface"
+    assert repeat["label"] == "Retry unchanged saved surface"
+    assert "expected to reproduce" in str(repeat["reason"])
 
 
 def test_new_checkpoint_records_code_provenance_without_rejecting_legacy_manifest(tmp_path: Path) -> None:
@@ -127,7 +231,7 @@ def test_new_checkpoint_records_code_provenance_without_rejecting_legacy_manifes
     provenance = document["code_provenance"]
     assert provenance["schema"] == colmap_engine.CODE_PROVENANCE_SCHEMA
     assert provenance["evidence_sha256"] == colmap_engine._code_provenance_digest(provenance)
-    module = provenance["modules"]["dronesuit/colmap_engine.py"]
+    module = provenance["modules"]["dronestrata/colmap_engine.py"]
     assert module["status"] == "recorded"
     assert len(module["sha256"]) == 64
     assert provenance["git"]["dirty"] in {True, False, None}
@@ -397,6 +501,20 @@ def test_verified_resume_skips_full_reconstruction_recovery_preflight(
     )
     monkeypatch.setattr(
         colmap_engine,
+        "post_dense_checkpoint_identity",
+        lambda _run: {
+            "checkpoint_id": "post-dense-test",
+            "checkpoint_content_sha256": "c" * 64,
+            "document": {
+                "checkpoint_id": "post-dense-test",
+                "content_sha256": "c" * 64,
+                "manifest_sha256": "m" * 64,
+                "upstream_config_sha256": "u" * 64,
+            },
+        },
+    )
+    monkeypatch.setattr(
+        colmap_engine,
         "colmap_recovery_preflight",
         lambda _profile: pytest.fail("resume must not require unused full-rebuild recovery models"),
     )
@@ -417,7 +535,7 @@ def test_verified_resume_skips_full_reconstruction_recovery_preflight(
     provenance = json.loads(provenance_path.read_text(encoding="utf-8"))
     assert provenance["schema"] == colmap_engine.CODE_PROVENANCE_SCHEMA
     assert provenance["evidence_sha256"] == colmap_engine._code_provenance_digest(provenance)
-    assert provenance["modules"]["dronesuit/orthorectify.py"]["status"] == "recorded"
+    assert provenance["modules"]["dronestrata/orthorectify.py"]["status"] == "recorded"
 
 
 def test_resume_exposes_cache_hit_retained_work_and_live_checkpoint_operations(tmp_path: Path) -> None:
@@ -765,7 +883,7 @@ def test_resume_api_creates_linked_run_and_keeps_fresh_rebuild_explicit(
         min_registration_ratio=normalized.min_registration_ratio,
         min_aoi_extent_ratio=normalized.min_aoi_extent_ratio,
     )
-    from dronesuit.product_contract import fingerprint_dataset
+    from dronestrata.product_contract import fingerprint_dataset
 
     digest = fingerprint_dataset(photos, recursive=False)["digest"]
     source_run = tmp_path / "runs" / "source-run"
@@ -810,7 +928,7 @@ def test_resume_api_creates_linked_run_and_keeps_fresh_rebuild_explicit(
     monkeypatch.setattr(app_server, "PROJECTS", store)
     monkeypatch.setattr(app_server, "MAPS", maps)
     monkeypatch.setattr(app_server, "_map_storage_preflight", lambda *_args, **_kwargs: {"ok": True})
-    handler = object.__new__(app_server.DronesuitHandler)
+    handler = object.__new__(app_server.DroneStrataHandler)
     handler._require_idle_map = lambda _operation: None
     handler._require_idle_dependency_install = lambda _operation: None
     response: dict[str, object] = {}
@@ -823,9 +941,114 @@ def test_resume_api_creates_linked_run_and_keeps_fresh_rebuild_explicit(
     resumed = store.run("resumed-job")
     assert resumed is not None
     assert resumed["resumed_from"] == "source-job"
+    assert resumed["recovery_source_run_id"] == "source-job"
+    assert resumed["resume_lineage_run_ids"] == ["source-job"]
     assert resumed["resume_checkpoint_id"].startswith("post-dense-")
     assert resumed.get("retry_of") is None
     assert store.snapshot()["configuration"] == configuration_before
+
+
+def test_resume_resolution_recovers_depths_from_content_compatible_ancestor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = {
+        "run_id": "source-job",
+        "run_dir": "/runs/source",
+        "engine": "colmap",
+        "dataset_fingerprint": "f" * 64,
+    }
+    resumed = {
+        "run_id": "resumed-job",
+        "run_dir": "/runs/resumed",
+        "engine": "colmap",
+        "dataset_fingerprint": "f" * 64,
+        "resumed_from": "source-job",
+    }
+
+    class Store:
+        def run(self, run_id: str) -> dict[str, object] | None:
+            return dict(source) if run_id == "source-job" else None
+
+    monkeypatch.setattr(app_server, "PROJECTS", Store())
+    monkeypatch.setattr(
+        colmap_engine,
+        "restart_support",
+        lambda path: {
+            "supported": True,
+            "mode": "resume_post_dense",
+            "checkpoint_id": "checkpoint-source" if str(path).endswith("source") else "checkpoint-resumed",
+            "recovery_mode": (
+                "saved_depth_candidate" if str(path).endswith("source") else "repeat_incomplete_surface"
+            ),
+        },
+    )
+    monkeypatch.setattr(
+        colmap_engine,
+        "post_dense_checkpoint_identity",
+        lambda _path: {
+            "dataset_digest": "d" * 64,
+            "document": {"upstream_config_sha256": "c" * 64},
+        },
+    )
+
+    resolution = app_server._colmap_resume_resolution(resumed)
+
+    assert resolution["source_run"]["run_id"] == "source-job"
+    assert resolution["lineage_run_ids"] == ["resumed-job", "source-job"]
+    support = resolution["restart_support"]
+    assert support["inherited_recovery"] is True
+    assert support["recovery_source_run_id"] == "source-job"
+    assert support["surface_run_id"] == "resumed-job"
+
+
+def test_resume_resolution_rejects_incompatible_ancestor_checkpoint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = {
+        "run_id": "source-job",
+        "run_dir": "/runs/source",
+        "engine": "colmap",
+        "dataset_fingerprint": "f" * 64,
+    }
+    resumed = {
+        "run_id": "resumed-job",
+        "run_dir": "/runs/resumed",
+        "engine": "colmap",
+        "dataset_fingerprint": "f" * 64,
+        "resumed_from": "source-job",
+    }
+
+    class Store:
+        def run(self, run_id: str) -> dict[str, object] | None:
+            return dict(source) if run_id == "source-job" else None
+
+    monkeypatch.setattr(app_server, "PROJECTS", Store())
+    monkeypatch.setattr(
+        colmap_engine,
+        "restart_support",
+        lambda path: {
+            "supported": True,
+            "mode": "resume_post_dense",
+            "recovery_mode": (
+                "saved_depth_candidate" if str(path).endswith("source") else "repeat_incomplete_surface"
+            ),
+        },
+    )
+    monkeypatch.setattr(
+        colmap_engine,
+        "post_dense_checkpoint_identity",
+        lambda path: {
+            "dataset_digest": "d" * 64,
+            "document": {
+                "upstream_config_sha256": "a" * 64 if str(path).endswith("source") else "b" * 64
+            },
+        },
+    )
+
+    resolution = app_server._colmap_resume_resolution(resumed)
+
+    assert resolution["source_run"]["run_id"] == "resumed-job"
+    assert resolution["restart_support"]["recovery_mode"] == "repeat_incomplete_surface"
 
 
 def test_failed_retry_identity_precheck_does_not_mutate_project(
@@ -859,7 +1082,7 @@ def test_failed_retry_identity_precheck_does_not_mutate_project(
 
     monkeypatch.setattr(app_server, "PROJECTS", store)
     monkeypatch.setattr(app_server, "MAPS", NeverStart())
-    handler = object.__new__(app_server.DronesuitHandler)
+    handler = object.__new__(app_server.DroneStrataHandler)
     handler._require_idle_map = lambda _operation: None
     handler._require_idle_dependency_install = lambda _operation: None
 

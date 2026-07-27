@@ -328,10 +328,10 @@ class MicMacPipeline:
         write_json(qa_dir / "qa.json", qa)
 
     def _quarantine_private_stages(self, run_dir: Path, reason: str) -> None:
-        root = run_dir / ".dronesuit-staging"
+        root = run_dir / ".dronestrata-staging"
         if not root.is_dir():
             return
-        from dronesuit.product_contract import quarantine_artifacts
+        from dronestrata.product_contract import quarantine_artifacts
 
         for stage in list(root.iterdir()):
             if not stage.is_dir():
@@ -463,7 +463,7 @@ class MicMacPipeline:
         qa_dir = run_dir / "QA"
         ensure_dir(qa_dir.as_posix())
         write_json(qa_dir / "tawny_tiles.json", {
-            "schema": "dronesuit.tawny-tiles/v1",
+            "schema": "dronestrata.tawny-tiles/v1",
             "source": tawny_source,
             "tile_count": len(indexed),
             "grid": [columns, rows],
@@ -598,7 +598,7 @@ class MicMacPipeline:
 
     @staticmethod
     def _gdal_tool(name: str) -> Optional[str]:
-        from dronesuit.paths import MANAGED_TOOLS_ROOT
+        from dronestrata.paths import MANAGED_TOOLS_ROOT
 
         found = shutil.which(name)
         if found:
@@ -614,7 +614,7 @@ class MicMacPipeline:
 
     @staticmethod
     def _qa_python() -> Optional[str]:
-        from dronesuit.paths import MANAGED_TOOLS_ROOT
+        from dronestrata.paths import MANAGED_TOOLS_ROOT
 
         candidates = (
             MANAGED_TOOLS_ROOT / "env" / "bin" / "python",
@@ -986,7 +986,7 @@ class MicMacPipeline:
         qa_python = self._qa_python()
         qa_output = run_dir / "QA" / "ortho_stats.json"
         if qa_python:
-            from dronesuit import raster_qa
+            from dronestrata import raster_qa
 
             contributing = int(((self.manifest.get("qa") or {}).get("orientation") or {}).get("oriented") or 0)
             if contributing <= 0:
@@ -1020,7 +1020,7 @@ class MicMacPipeline:
                 if gps is not None:
                     controls.append((float(center[0]), float(center[1]), float(gps[0]), float(gps[1])))
             try:
-                from dronesuit.colmap_engine import assign_utm_from_controls
+                from dronestrata.colmap_engine import assign_utm_from_controls
 
                 gdaltransform = self._gdal_tool("gdaltransform")
                 if not gdaltransform:
@@ -1046,7 +1046,7 @@ class MicMacPipeline:
                 self.manifest["output_georeference"] = {"status": "unreferenced", "reason": str(exc)}
                 self._log(f"UTM output assignment failed: {exc}; the product contract will keep this candidate unreferenced.")
 
-        from dronesuit.product_contract import (
+        from dronestrata.product_contract import (
             build_product_contract,
             commit_product_directory,
             create_staging_area,
@@ -1161,7 +1161,7 @@ class MicMacPipeline:
         except ProductValidationCancelled as exc:
             raise StopRequested() from exc
         if contract["state"] == "accepted":
-            from dronesuit.colmap_engine import resolve_baseline
+            from dronestrata.colmap_engine import resolve_baseline
 
             baseline = resolve_baseline(run_dir, dataset_digest=str(dataset.get("digest") or ""))
             contract = gate_against_baseline(contract, baseline, overrides=overrides)
@@ -1672,7 +1672,7 @@ class MicMacPipeline:
                 self._log(f"Pilot mode enabled: restricting to first {pilot_count} images.")
                 all_images = all_images[:pilot_count]
             try:
-                from dronesuit.product_contract import fingerprint_dataset
+                from dronestrata.product_contract import fingerprint_dataset
 
                 self.manifest["dataset"] = fingerprint_dataset(
                     [images_workdir / name for name in all_images],

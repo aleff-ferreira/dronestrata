@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import sys
 
-from dronesuit.paths import LEGACY_ORTHO_ROOT
+from dronestrata.paths import LEGACY_ORTHO_ROOT
 
 
 def test_headless_map_engine_imports_declared_metadata_dependencies() -> None:

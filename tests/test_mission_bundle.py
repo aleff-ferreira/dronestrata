@@ -6,7 +6,7 @@ import zipfile
 
 import pytest
 
-from dronesuit.flight_package import FlightPackageService, demo_flight_payload
+from dronestrata.flight_package import FlightPackageService, demo_flight_payload
 
 
 def test_wpml_bundle_validation_reports_photo_actions() -> None:

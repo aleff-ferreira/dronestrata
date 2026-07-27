@@ -8,7 +8,7 @@ from typing import Callable, Iterator
 
 import pytest
 
-from dronesuit import colmap_engine
+from dronestrata import colmap_engine
 
 
 def _write_model_count(model: Path, count: int) -> None:
@@ -83,6 +83,179 @@ def _install_fusion_outputs(
 
     monkeypatch.setattr(colmap_engine, "_stream", fake_stream)
     return calls
+
+
+def test_filtered_surface_resolves_legacy_versioned_policy_selection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    qa = tmp_path / "QA"
+    qa.mkdir()
+    (qa / "dense_fusion.json").write_text(json.dumps({
+        "selected_strategy": "policy_composite(2026-07-18.1)",
+        "attempts": [{
+            "strategy": "policy_composite",
+            "policy_version": "2026-07-18.1",
+            "audit": {
+                "point_count": 2_775_893,
+                "thresholds": {"minimum_point_count": 247_947},
+            },
+        }],
+    }), encoding="utf-8")
+    monkeypatch.setattr(
+        colmap_engine,
+        "guarded_run",
+        lambda *_args, **_kwargs: type("Result", (), {
+            "stdout": json.dumps({"summary": {"metadata": {"count": 2_729_250}}}),
+        })(),
+    )
+
+    evidence = colmap_engine._validate_filtered_dense_surface(
+        "pdal",
+        tmp_path / "dense" / "clean.las",
+        tmp_path,
+    )
+
+    assert evidence is not None
+    assert evidence["status"] == "passed"
+    assert evidence["selected_strategy"] == "policy_composite"
+    assert evidence["selected_strategy_version"] == "2026-07-18.1"
+    assert evidence["prefilter_point_count"] == 2_775_893
+    assert evidence["filtered_point_count"] == 2_729_250
+
+
+def test_surface_recovery_records_exact_composite_attempt_identity_and_count(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dronestrata import dense_support
+
+    dense = tmp_path / "dense"
+    qa = tmp_path / "QA"
+    dense.mkdir()
+    qa.mkdir()
+    fused = dense / "fused.ply"
+    fused.write_bytes(b"geometric")
+    (qa / "dense_fusion.json").write_text(json.dumps({
+        "schema": "dronestrata.dense-fusion/v1",
+        "expected_footprint_area_m2": 20_000.0,
+        "attempts": [{
+            "strategy": "geometric_consistency",
+            "audit": {"point_count": 400_000},
+        }],
+    }), encoding="utf-8")
+    monkeypatch.setattr(dense_support, "audit_depth_products", lambda *_args, **_kwargs: {
+        "fusion_only_recovery_eligible": True,
+        "registered_image_count": 10,
+        "photometric_view_count": 10,
+        "geometric_view_count": 10,
+        "paired_view_count": 10,
+        "photometric_valid_fraction": {"median": 0.99},
+        "geometric_valid_fraction": {"median": 0.2},
+        "geometric_views_below_25_percent_valid": 8,
+        "geometric_consistency_spatial_risk": True,
+    })
+
+    def fake_stream(command, stage, run_dir, *, progress_stage, stop_event=None):
+        del stage, run_dir, progress_stage, stop_event
+        output = Path(command[command.index("--output_path") + 1])
+        output.write_bytes(b"photometric")
+        yield {"running": True}
+
+    composite_path = dense / "fused.policy_composite.candidate.ply"
+    composite_path.write_bytes(b"composite")
+    monkeypatch.setattr(colmap_engine, "_stream", fake_stream)
+    monkeypatch.setattr(colmap_engine, "_compose_policy_candidate", lambda *_args: {
+        "output": composite_path,
+        "report": {
+            "policy_version": "2026-07-18.1",
+            "summary": {},
+            "composite": {},
+            "method_raster": "fusion_method.tif",
+        },
+    })
+    monkeypatch.setattr(
+        colmap_engine,
+        "_audit_dense_fusion_candidate",
+        lambda path, **_kwargs: {
+            "status": "passed",
+            "accepted": True,
+            "point_count": 2_775_893 if "policy_composite" in Path(path).name else 3_060_365,
+            "thresholds": {"minimum_point_count": 247_947},
+        },
+    )
+
+    _updates, selected = _drain(colmap_engine._surface_support_recovery(
+        fused,
+        run_dir=tmp_path,
+        recovery_workspace=None,
+        registered_images=10,
+        crop_bounds_xyz=None,
+        stop_event=None,
+    ))
+
+    assert selected == fused
+    report = json.loads((qa / "dense_fusion.json").read_text())
+    assert report["selected_strategy"] == "policy_composite"
+    assert report["selected_strategy_version"] == "2026-07-18.1"
+    assert report["selected_attempt"] == {
+        "strategy": "policy_composite",
+        "version": "2026-07-18.1",
+    }
+    assert report["selected_point_count"] == 2_775_893
+
+
+def test_saved_depth_recovery_detects_archived_surface_preflight(tmp_path: Path) -> None:
+    sidecar = (
+        tmp_path / "QA" / "dense_surface_attempts" / "01-geometric-spatially-incomplete"
+        / "ortho_debug" / "stage_result.json"
+    )
+    sidecar.parent.mkdir(parents=True)
+    sidecar.write_text(json.dumps({
+        "schema": "dronestrata.stage-result/v1",
+        "component": "orthorectify",
+        "code": "ortho.dsm_support",
+    }), encoding="utf-8")
+
+    assert colmap_engine._source_run_needs_saved_depth_recovery(tmp_path) is True
+
+
+def test_saved_depth_recovery_is_resolved_only_by_the_bound_recovered_checkpoint(
+    tmp_path: Path,
+) -> None:
+    sidecar = (
+        tmp_path / "QA" / "dense_surface_attempts" / "01-geometric-spatially-incomplete"
+        / "ortho_debug" / "stage_result.json"
+    )
+    sidecar.parent.mkdir(parents=True)
+    sidecar.write_text(json.dumps({
+        "schema": "dronestrata.stage-result/v1",
+        "component": "orthorectify",
+        "code": "ortho.dsm_support",
+    }), encoding="utf-8")
+    checkpoint = tmp_path / "checkpoints" / "post_dense" / "checkpoint.json"
+    checkpoint.parent.mkdir(parents=True)
+    checkpoint.write_text(json.dumps({"checkpoint_id": "post-dense-recovered"}), encoding="utf-8")
+    recovery = tmp_path / "QA" / "dense_surface_recovery.json"
+    recovery.write_text(json.dumps({
+        "status": "surface_recovered_product_candidate",
+        "global_surface_binding": {
+            "status": "passed",
+            "new_checkpoint_id": "post-dense-other",
+        },
+    }), encoding="utf-8")
+
+    assert colmap_engine._source_run_needs_saved_depth_recovery(tmp_path) is True
+
+    recovery.write_text(json.dumps({
+        "status": "surface_recovered_product_candidate",
+        "global_surface_binding": {
+            "status": "passed",
+            "new_checkpoint_id": "post-dense-recovered",
+        },
+    }), encoding="utf-8")
+
+    assert colmap_engine._source_run_needs_saved_depth_recovery(tmp_path) is False
 
 
 def test_sparse_geometric_fusion_recovers_with_bounded_canopy_profile(
@@ -315,7 +488,7 @@ def test_dense_crop_contract_uses_gps_footprint_and_robust_sparse_elevation(
     (model / "points3D.txt").write_text("\n".join(records) + "\n")
     manifest = tmp_path / "georeference.json"
     manifest.write_text(json.dumps({
-        "schema": "dronesuit.georeference/v1",
+        "schema": "dronestrata.georeference/v1",
         "status": "accepted",
         "ok": True,
         "anchor": {"x": 500_000.0, "y": 9_000_000.0, "z": 180.0},
@@ -352,7 +525,7 @@ def test_dense_crop_contract_unions_gps_camera_bounds_with_sparse_scene_support(
     (model / "points3D.txt").write_text("\n".join(records) + "\n")
     manifest = tmp_path / "georeference.json"
     manifest.write_text(json.dumps({
-        "schema": "dronesuit.georeference/v1",
+        "schema": "dronestrata.georeference/v1",
         "status": "accepted",
         "ok": True,
         "anchor": {"x": 500_000.0, "y": 9_000_000.0, "z": 180.0},
@@ -444,7 +617,7 @@ def test_dense_crop_rejects_a_failed_georeference_manifest(tmp_path: Path) -> No
     ))
     manifest = tmp_path / "georeference.json"
     manifest.write_text(json.dumps({
-        "schema": "dronesuit.georeference/v1",
+        "schema": "dronestrata.georeference/v1",
         "status": "failed",
         "ok": False,
         "anchor": {"x": 500_000.0, "y": 9_000_000.0, "z": 180.0},

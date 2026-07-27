@@ -1,5 +1,5 @@
 /* ============================================================
-   dronesuit Flight Planner - map-first operator UI
+   dronestrata Flight Planner - map-first operator UI
    Map-first shell. Layered overlays. No cockpit panels.
    Layers (z-index tokens — must mirror src/ui/layers.ts):
      map        :  0

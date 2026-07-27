@@ -9,7 +9,7 @@ from typing import Iterable, Optional, Tuple
 
 _DSM_LEVEL = re.compile(r"Z_Num(?P<num>\d+)_DeZoom(?P<dezoom>\d+)", re.IGNORECASE)
 _REJECTED_PARTS = {
-    ".staging", "staging", ".dronesuit-staging", "quarantine", "rejected", "_rejected",
+    ".staging", "staging", ".dronestrata-staging", "quarantine", "rejected", "_rejected",
 }
 _PIL_LOCK = threading.Lock()
 
@@ -27,7 +27,7 @@ def _raster_readable(path: Path) -> bool:
     MicMac runs in environments where GDAL's Python bindings are not always on
     ``sys.path``.  Prefer GDAL when present and use Pillow as the lightweight
     structural check otherwise.  Full CRS/geotransform validation belongs to
-    ``dronesuit.product_contract`` at the engine publication boundary.
+    ``dronestrata.product_contract`` at the engine publication boundary.
     """
     if not path.is_file() or path.stat().st_size <= 0:
         return False
@@ -137,7 +137,7 @@ def discover_outputs(
     )
     if require_utm and ortho and dsm:
         try:
-            from dronesuit.product_contract import validate_raster
+            from dronestrata.product_contract import validate_raster
 
             ortho_report = validate_raster(ortho, kind="ortho", require_utm=True)
             dsm_report = validate_raster(dsm, kind="dsm", require_utm=True)

@@ -4,9 +4,9 @@ from __future__ import annotations
 from io import BytesIO
 from pathlib import Path
 
-from dronesuit.file_access import FileAccessService, UploadItem, parse_multipart_upload
-from dronesuit.paths import WORKSPACE_ROOT
-from dronesuit.safe_ops import OperationLog
+from dronestrata.file_access import FileAccessService, UploadItem, parse_multipart_upload
+from dronestrata.paths import WORKSPACE_ROOT
+from dronestrata.safe_ops import OperationLog
 
 
 def test_file_locations_include_references_and_upload_root(tmp_path: Path) -> None:
@@ -72,7 +72,7 @@ def test_uploaded_flat_photo_selection_uses_upload_root(tmp_path: Path) -> None:
 
 
 def test_multipart_files_spool_to_managed_disk_and_fields_are_bounded(tmp_path: Path) -> None:
-    boundary = "dronesuit-test-boundary"
+    boundary = "dronestrata-test-boundary"
     body = (
         f"--{boundary}\r\nContent-Disposition: form-data; name=\"role\"\r\n\r\nphotos\r\n"
         f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"DJI_0001.JPG\"\r\n"

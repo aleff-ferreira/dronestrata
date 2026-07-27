@@ -107,7 +107,7 @@ export function validateLocal(mission: MissionPlan, state: MissionState): Valida
         undefined,
         "ready",
         "Export the segmented mission package, fly the parts in order, and process all photos together as one orthomosaic.",
-        "DJI Fly may reject a single over-limit mission, so DroneSuite packages multiple compatible missions instead."
+        "DJI Fly may reject a single over-limit mission, so DroneStrata packages multiple compatible missions instead."
       ));
     }
     if (state.settings.capture_method === "interval") {

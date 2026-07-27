@@ -7,8 +7,8 @@ from email.message import Message
 
 import pytest
 
-from dronesuit import app_server, photo_map_engine, plugins
-from dronesuit.plugins import PluginRegistry, load_plugins
+from dronestrata import app_server, photo_map_engine, plugins
+from dronestrata.plugins import PluginRegistry, load_plugins
 
 
 class _FakeEntryPoint:
@@ -36,7 +36,7 @@ class _TurboAdapter:
 
 
 def _handler_shell(path: str, *, method: str = "POST", body: bytes = b"", client: str = "203.0.113.9"):
-    handler = object.__new__(app_server.DronesuitHandler)
+    handler = object.__new__(app_server.DroneStrataHandler)
     handler.path = path
     handler.command = method
     handler.request_version = "HTTP/1.1"
@@ -73,7 +73,7 @@ def test_no_plugins_keeps_registry_empty_and_builtin_catalog_exact(monkeypatch) 
     status = app_server._project_status()
     assert status["engines"]["map_build"]["available_engines"] == ["colmap", "micmac", "odm"]
     assert status["license"] == "AGPL-3.0-or-later"
-    assert status["source_url"] == "https://github.com/aleff-ferreira/dronesuit"
+    assert status["source_url"] == "https://github.com/aleff-ferreira/dronestrata"
 
 
 def test_broken_plugin_is_logged_and_skipped_while_good_plugin_registers() -> None:
@@ -121,7 +121,7 @@ def test_plugin_discovery_failure_is_reported_not_raised() -> None:
 
 
 def _configured_security(tmp_path):
-    from dronesuit.local_security import ServerSecurity
+    from dronestrata.local_security import ServerSecurity
 
     security = ServerSecurity(token_path=tmp_path / "server_token")
     security.configure("127.0.0.1", 8877)
@@ -178,9 +178,9 @@ def test_plugin_route_dispatches_after_auth_and_unknown_path_stays_404(monkeypat
 
 def test_plugin_engine_extends_catalog_allowlist_and_multiplier(monkeypatch) -> None:
     # Resolve the live module the same way the plugin seam does at call time:
-    # another test legitimately re-imports dronesuit modules, so a binding
+    # another test legitimately re-imports dronestrata modules, so a binding
     # captured at collection time can be a stale duplicate.
-    live = importlib.import_module("dronesuit.photo_map_engine")
+    live = importlib.import_module("dronestrata.photo_map_engine")
     monkeypatch.setattr(live, "_PLUGIN_ENGINES", {})
     registry = PluginRegistry()
     registry.register_engine("turbo", _TurboAdapter())
@@ -200,7 +200,7 @@ def test_plugin_engine_extends_catalog_allowlist_and_multiplier(monkeypatch) -> 
 
 
 def test_plugin_dependency_extends_doctor_and_engine_readiness(monkeypatch) -> None:
-    dependency_doctor = importlib.import_module("dronesuit.dependency_doctor")
+    dependency_doctor = importlib.import_module("dronestrata.dependency_doctor")
     monkeypatch.setattr(dependency_doctor, "_REGISTRY", dict(dependency_doctor._REGISTRY))
     monkeypatch.setattr(dependency_doctor, "_REQUIRED_FOR", dict(dependency_doctor._REQUIRED_FOR))
     monkeypatch.setattr(dependency_doctor, "_PLUGIN_ENGINE_DEPENDENCIES", {})

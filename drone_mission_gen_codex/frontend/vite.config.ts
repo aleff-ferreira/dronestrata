@@ -22,7 +22,7 @@ export default defineConfig({
               encoding: "utf-8",
               template(dependencies) {
                 const header = [
-                  "Third-party notices for the dronesuit flight planner bundle.",
+                  "Third-party notices for the dronestrata flight planner bundle.",
                   "This file lists the open-source packages compiled into the planner",
                   "web assets, with their license texts as shipped by their authors.",
                   ""

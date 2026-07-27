@@ -1,4 +1,4 @@
-# dronesuit
+# dronestrata
 
 **Drone photos in. Defensible maps out.**
 
@@ -8,14 +8,14 @@
 ![Runs locally](https://img.shields.io/badge/processing-local-111827)
 ![Cloud account not required](https://img.shields.io/badge/cloud_account-not_required-0F766E)
 
-dronesuit is a local, browser-driven drone mapping pipeline. Point it at a
+dronestrata is a local, browser-driven drone mapping pipeline. Point it at a
 folder of geotagged photos and it guides the complete workflow: hardware
 inspection, reconstruction, true orthorectification, quality review, and export.
 It selects a CUDA COLMAP path when a compatible GPU is available and a hardened
 MicMac path on CPU-only systems. No cloud account or photogrammetry tuning is
 required.
 
-![dronesuit flight-design workspace](drone_mission_gen_codex/docs/ui_screenshot.png)
+![dronestrata flight-design workspace](drone_mission_gen_codex/docs/ui_screenshot.png)
 
 *Public demo workspace shown with mocked browser geolocation at Golden Gate Park.*
 
@@ -25,8 +25,8 @@ Python 3.11+ on 64-bit Linux or WSL2 is the supported zero-root installation
 path.
 
 ```bash
-git clone https://github.com/aleff-ferreira/dronesuit.git
-cd dronesuit
+git clone https://github.com/aleff-ferreira/dronestrata.git
+cd dronestrata
 ./start.sh
 ```
 
@@ -53,13 +53,13 @@ Every accepted run is a durable project with:
 - a locked quality baseline that can protect later rebuilds from silent regressions.
 
 Consumer-drone GPS normally supports approximate global placement, not a
-survey-grade absolute-accuracy claim. dronesuit reports that estimate separately
+survey-grade absolute-accuracy claim. dronestrata reports that estimate separately
 from relative camera alignment. Validated absolute accuracy requires suitable
 checkpoints, ground control, RTK/PPK positions, or equivalent independent
 reference evidence, and the delivered report states which evidence was actually
 available.
 
-![Forest-canopy orthomosaic produced by dronesuit](docs/figures/orthomosaic_canopy_preview.png)
+![Forest-canopy orthomosaic produced by dronestrata](docs/figures/orthomosaic_canopy_preview.png)
 
 *Autonomous reconstruction of 105 DJI photos over dense tropical canopy: one
 continuous UTM-georeferenced mosaic plus DSM and QA bundle.*
@@ -115,7 +115,7 @@ browser UI
 
 Key modules:
 
-- [`dronesuit/`](dronesuit/) - server, operator UI, project store, routing,
+- [`dronestrata/`](dronestrata/) - server, operator UI, project store, routing,
   reconstruction, orthorectification, QA, and dependency management.
 - [`orthoGEN/`](orthoGEN/) - hardened MicMac CPU pipeline and orientation
   recovery.
@@ -162,16 +162,16 @@ uploaded by default.
 
 ## Licensing
 
-dronesuit is free software under the
+dronestrata is free software under the
 [GNU AGPL-3.0-or-later](LICENSE): use, study, modify, and share it freely,
-including commercially. If you offer dronesuit — modified or not — to users
+including commercially. If you offer dronestrata — modified or not — to users
 over a network, the AGPL requires you to offer those users the complete
 corresponding source under the same license. For proprietary embedding or
 AGPL-free terms, a commercial license is available from the copyright holder:
 Aleff Ferreira Francisco, <labioprot.toxin@gmail.com>. See
 [COMMERCIAL.md](COMMERCIAL.md).
 
-The dronesuit name and icon identify the official project and may not be used
+The dronestrata name and icon identify the official project and may not be used
 to brand forks or derivatives (see [NOTICE](NOTICE)).
 
 ## Project policy
@@ -181,6 +181,6 @@ to brand forks or derivatives (see [NOTICE](NOTICE)).
 - [Citation metadata](CITATION.cff)
 - [AGPL-3.0-or-later license](LICENSE) and [commercial licensing](COMMERCIAL.md)
 
-dronesuit orchestrates, but does not bundle, [MicMac](https://github.com/micmacIGN/micmac),
+dronestrata orchestrates, but does not bundle, [MicMac](https://github.com/micmacIGN/micmac),
 [COLMAP](https://colmap.github.io/), [GDAL](https://gdal.org/),
 [PDAL](https://pdal.io/), and optional [OpenDroneMap](https://opendronemap.org/).

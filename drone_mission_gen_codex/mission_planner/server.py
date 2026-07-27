@@ -369,5 +369,5 @@ def serve(profile_path: str, host: str = "127.0.0.1", port: int = 8765) -> None:
     del profile_path, host, port
     raise RuntimeError(
         "The standalone planner server was retired because it duplicated safety-critical export and install routes. "
-        "Start the paired dronesuit UI with ./start.sh (source checkout) or the dronesuit command (installed package)."
+        "Start the paired dronestrata UI with ./start.sh (source checkout) or the dronestrata command (installed package)."
     )

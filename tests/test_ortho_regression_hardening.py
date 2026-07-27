@@ -3,8 +3,8 @@ from __future__ import annotations
 
 from copy import deepcopy
 
-from dronesuit.ortho_regression import compare
-from dronesuit.product_contract import PRODUCT_CONTRACT_SCHEMA, PRODUCT_CONTRACT_VERSION, QA_SCHEMA
+from dronestrata.ortho_regression import compare
+from dronestrata.product_contract import PRODUCT_CONTRACT_SCHEMA, PRODUCT_CONTRACT_VERSION, QA_SCHEMA
 
 
 def _metrics() -> dict:
@@ -74,7 +74,7 @@ def test_contract_binds_schema_dataset_run_extent_and_hotspots() -> None:
 def test_contract_rejects_schema_state_and_hotspot_evidence_regressions() -> None:
     baseline = _contract()
     schema_changed = deepcopy(baseline)
-    schema_changed["qa"]["schema"] = "dronesuit.qa/v2"
+    schema_changed["qa"]["schema"] = "dronestrata.qa/v2"
     assert any("schema mismatch" in failure for failure in compare(baseline, schema_changed))
 
     rejected_baseline = deepcopy(baseline)

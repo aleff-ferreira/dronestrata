@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 
-from dronesuit import colmap_engine
+from dronestrata import colmap_engine
 
 
 def _write_sparse_fixture(root: Path, *, point_count: int, track_length: int) -> tuple[Path, Path]:

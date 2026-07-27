@@ -16,17 +16,17 @@ def test_detects_portuguese_android_mtp_waypoint_path():
 
 def test_does_not_mark_real_filesystem_paths_as_mtp():
     assert not looks_like_windows_mtp_path(
-        r"C:\Users\User\AppData\Local\DroneSuite\mtp_waypoint_bridge\waypoint"
+        r"C:\Users\User\AppData\Local\DroneStrata\mtp_waypoint_bridge\waypoint"
     )
     assert not looks_like_windows_mtp_path(
-        "/mnt/c/Users/User/AppData/Local/DroneSuite/mtp_waypoint_bridge/waypoint"
+        "/mnt/c/Users/User/AppData/Local/DroneStrata/mtp_waypoint_bridge/waypoint"
     )
 
 
 def test_converts_windows_staging_path_to_wsl_mount_path():
     assert (
-        windows_path_to_wsl_path(r"C:\Users\User\AppData\Local\DroneSuite\mtp_waypoint_bridge\waypoint")
-        == "/mnt/c/Users/User/AppData/Local/DroneSuite/mtp_waypoint_bridge/waypoint"
+        windows_path_to_wsl_path(r"C:\Users\User\AppData\Local\DroneStrata\mtp_waypoint_bridge\waypoint")
+        == "/mnt/c/Users/User/AppData/Local/DroneStrata/mtp_waypoint_bridge/waypoint"
     )
 
 

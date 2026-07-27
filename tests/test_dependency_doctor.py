@@ -10,9 +10,9 @@ import threading
 import time
 from pathlib import Path
 
-import dronesuit.dependency_doctor as doctor
+import dronestrata.dependency_doctor as doctor
 import pytest
-from dronesuit.safe_ops import OperationLog
+from dronestrata.safe_ops import OperationLog
 
 
 def test_status_reports_all_registry_entries() -> None:
@@ -460,7 +460,7 @@ def test_colmap_readiness_blocks_with_approved_repair_when_aliked_is_not_ready(t
         "_colmap_learned_recovery_check",
         lambda: {"ok": False, "detail": "ALIKED recovery is not ready: models are missing."},
     )
-    import dronesuit.hardware as hardware
+    import dronestrata.hardware as hardware
 
     monkeypatch.setattr(
         hardware,
@@ -510,7 +510,7 @@ def test_colmap_learned_model_download_requires_approved_install(tmp_path: Path,
 
 
 def test_managed_cache_cleanup_and_uninstall_are_scoped(tmp_path: Path, monkeypatch) -> None:
-    tools = tmp_path / ".dronesuit_tools"
+    tools = tmp_path / ".dronestrata_tools"
     cache = tools / "cache"
     engine = tools / "env_colmap"
     cache.mkdir(parents=True)
@@ -621,7 +621,7 @@ def test_orphaned_dependency_install_becomes_retryable(tmp_path: Path, monkeypat
     doctor.atomic_write_json(
         doctor._install_status_path(),
         {
-            "schema": "dronesuit.dependency-install.v1",
+            "schema": "dronestrata.dependency-install.v1",
             "state": "running",
             "pid": 999_999_999,
             "dependency": "mm3d",

@@ -12,13 +12,13 @@ describe("DJI Fly install path helpers", () => {
   });
 
   it("does not treat real server-visible paths as MTP", () => {
-    expect(looksLikeWindowsMtpPath("/mnt/c/Users/User/Documents/DroneSuite/phone_waypoint/waypoint")).toBe(false);
-    expect(looksLikeWindowsMtpPath("C:\\Users\\User\\Documents\\DroneSuite\\phone_waypoint\\waypoint")).toBe(false);
+    expect(looksLikeWindowsMtpPath("/mnt/c/Users/User/Documents/DroneStrata/phone_waypoint/waypoint")).toBe(false);
+    expect(looksLikeWindowsMtpPath("C:\\Users\\User\\Documents\\DroneStrata\\phone_waypoint\\waypoint")).toBe(false);
   });
 
   it("converts normal Windows drive paths to WSL mount paths", () => {
-    expect(windowsDrivePathToWslPath("C:\\Users\\User\\Documents\\DroneSuite\\phone_waypoint\\waypoint"))
-      .toBe("/mnt/c/Users/User/Documents/DroneSuite/phone_waypoint/waypoint");
+    expect(windowsDrivePathToWslPath("C:\\Users\\User\\Documents\\DroneStrata\\phone_waypoint\\waypoint"))
+      .toBe("/mnt/c/Users/User/Documents/DroneStrata/phone_waypoint/waypoint");
     expect(normalizeInstallRootInput("D:\\DJI\\waypoint")).toBe("/mnt/d/DJI/waypoint");
   });
 });

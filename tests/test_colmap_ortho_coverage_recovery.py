@@ -6,13 +6,13 @@ from pathlib import Path
 
 import pytest
 
-from dronesuit import colmap_engine, orthorectify
+from dronestrata import colmap_engine, orthorectify
 
 
 def _stage_result(*, status: str = "candidate", failures: list[str] | None = None) -> dict:
     codes = ["coverage"] if failures is None else failures
     return {
-        "schema": "dronesuit.stage-result/v1",
+        "schema": "dronestrata.stage-result/v1",
         "component": "orthorectify",
         "stage": "build_orthomosaic",
         "status": status,
@@ -24,7 +24,7 @@ def _stage_result(*, status: str = "candidate", failures: list[str] | None = Non
 
 def _stats(*, retry: bool = False) -> dict:
     return {
-        "schema": "dronesuit.ortho-stats/v2",
+        "schema": "dronestrata.ortho-stats/v2",
         "dataset_fingerprint": "sha256:photos",
         "validation_status": "passed" if retry else "failed",
         "validation_failures": [] if retry else [{"code": "coverage", "overridden": False}],
@@ -301,7 +301,7 @@ def _run_fake_rasterize(
         dsm_out=dsm,
         prepared_model_txt=model,
         prepared_crop_contract={
-            "schema": "dronesuit.dense-crop/v1",
+            "schema": "dronestrata.dense-crop/v1",
             "pdal_bounds": "([-10,10],[-10,10],[-20,0])",
         },
         dsm_fill_distance_m=explicit_fill,
@@ -447,6 +447,92 @@ def test_explicit_fill_is_forwarded_and_never_automatically_retried(
     fill_index = orthorectify_commands[0].index("--dsm-fill-distance-m")
     assert orthorectify_commands[0][fill_index + 1] == "5.5"
     assert not (tmp_path / "run" / "QA" / "orthorectify_automatic_recovery.json").exists()
+
+
+def test_explicit_fill_does_not_suppress_saved_depth_surface_recovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run_dir = tmp_path / "run"
+    dense = run_dir / "dense"
+    model = run_dir / "model_txt"
+    qa = run_dir / "QA"
+    for directory in (dense, model, qa):
+        directory.mkdir(parents=True, exist_ok=True)
+    fused = dense / "fused.ply"
+    fused.write_bytes(b"weak-surface")
+    (model / "cameras.txt").write_text("# camera\n", encoding="utf-8")
+    (model / "images.txt").write_text("# images\n", encoding="utf-8")
+    ortho_runs = 0
+    recovery_calls: list[Path] = []
+    refresh_calls: list[Path] = []
+
+    def fake_stream(command, stage, current_run_dir, *, progress_stage, stop_event=None):
+        nonlocal ortho_runs
+        del stop_event
+        if "orthorectify.py" in " ".join(command):
+            ortho_runs += 1
+            fill_index = command.index("--dsm-fill-distance-m")
+            assert command[fill_index + 1] == "6"
+            if ortho_runs == 1:
+                debug = Path(command[command.index("--debug-dir") + 1])
+                debug.mkdir(parents=True, exist_ok=True)
+                (debug / "stage_result.json").write_text(json.dumps({
+                    "schema": "dronestrata.stage-result/v1",
+                    "component": "orthorectify",
+                    "stage": "build_orthomosaic",
+                    "status": "rejected",
+                    "code": "ortho.dsm_support",
+                    "exit_code": 2,
+                    "summary": "synthetic weak surface",
+                    "evidence": {},
+                }), encoding="utf-8")
+                raise colmap_engine.ExternalProcessFailure(
+                    stage,
+                    2,
+                    command,
+                    ["synthetic weak surface"],
+                    progress_stage=progress_stage,
+                )
+        yield {"status": stage, "running": True, "run_dir": str(current_run_dir)}
+
+    def fake_recovery(path, **_kwargs):
+        recovery_calls.append(Path(path))
+        Path(path).write_bytes(b"recovered-surface")
+        yield {"status": "Recovering surface", "running": True}
+        return Path(path)
+
+    def fake_refresh(path, **_kwargs):
+        refresh_calls.append(Path(path))
+        yield {"status": "Binding recovered surface", "running": True}
+        return {"checkpoint_id": "recovered"}
+
+    monkeypatch.setattr(colmap_engine, "_stream", fake_stream)
+    monkeypatch.setattr(colmap_engine, "_surface_support_recovery", fake_recovery)
+    monkeypatch.setattr(colmap_engine, "_refresh_global_surface_after_recovery", fake_refresh)
+    monkeypatch.setattr(colmap_engine, "_record_surface_recovery_product_qa", lambda _path: {})
+    monkeypatch.setattr(colmap_engine, "_validate_filtered_dense_surface", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr(colmap_engine, "_model_image_count", lambda _path: 103)
+
+    updates = list(colmap_engine._rasterize(
+        fused,
+        run_dir / ".staging" / "Orthomosaic.tif",
+        run_dir,
+        0.08,
+        dsm_out=run_dir / ".staging" / "dsm.tif",
+        prepared_model_txt=model,
+        prepared_crop_contract={
+            "schema": "dronestrata.dense-crop/v1",
+            "pdal_bounds": "([-10,10],[-10,10],[-20,0])",
+        },
+        dsm_fill_distance_m=6.0,
+        surface_recovery_workspace=tmp_path / "verified-depth-workspace",
+    ))
+
+    assert ortho_runs == 2
+    assert recovery_calls == [fused]
+    assert refresh_calls == [fused]
+    assert any(update.get("status") == "Validating recovered surface" for update in updates)
 
 
 @pytest.mark.parametrize("value", [0.0, 0.09, 50.01, float("nan"), float("inf")])

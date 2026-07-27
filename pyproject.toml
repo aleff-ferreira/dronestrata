@@ -3,7 +3,7 @@ requires = ["setuptools==80.9.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "dronesuit"
+name = "dronestrata"
 version = "1.0.0"
 description = "Native drone flight design and map building suite."
 requires-python = ">=3.11"
@@ -21,21 +21,21 @@ dependencies = [
 test = ["pytest==9.1.1"]
 
 [project.urls]
-Repository = "https://github.com/aleff-ferreira/dronesuit"
+Repository = "https://github.com/aleff-ferreira/dronestrata"
 
 [project.scripts]
-dronesuit = "dronesuit.safe_ops:launcher_main"
+dronestrata = "dronestrata.safe_ops:launcher_main"
 
 [tool.setuptools]
 include-package-data = false
 
 [tool.setuptools.packages.find]
-include = ["dronesuit*", "drone_mission_gen_codex*", "orthoGEN*"]
+include = ["dronestrata*", "drone_mission_gen_codex*", "orthoGEN*"]
 exclude = ["orthoGEN.micmac*"]
 namespaces = false
 
 [tool.setuptools.package-data]
-dronesuit = ["web/*.html", "web/*.js", "web/*.css", "web/media/*.png"]
+dronestrata = ["web/*.html", "web/*.js", "web/*.css", "web/media/*.png"]
 drone_mission_gen_codex = ["profiles/*.json", "profiles/*.md", "web/*.html", "web/assets/*.js", "web/assets/*.css", "web/assets/*.png", "web/assets/*.txt"]
 orthoGEN = ["README.md", "requirements.txt"]
 

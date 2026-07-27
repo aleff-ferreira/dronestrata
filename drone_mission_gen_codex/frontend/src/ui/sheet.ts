@@ -733,9 +733,9 @@ export class Sheet {
         </div>
         ${previewReady && !rollbackSupported ? `<p class="tinyHint strongHint warnText">This connection can verify the phone write but cannot create a restorable backup. Reconnect through a mounted filesystem to require rollback.</p>` : ""}
         <details class="installDetails remoteAccessHelp">
-          <summary>Phone is connected to Windows while DroneSuite runs in WSL</summary>
+          <summary>Phone is connected to Windows while DroneStrata runs in WSL</summary>
           <p>If Windows exposes the waypoint folder through a normal drive or copied folder, browse to it from WSL as <code>/mnt/c/...</code> and select <code>Android/data/dji.go.v5/files/waypoint</code>.</p>
-          <p>If Windows shows the phone only as <code>This PC\\Operator's phone\\Internal storage</code> or another Portable Device/MTP location, paste that path directly. DroneSuite will use the Windows MTP bridge when available: copy the phone waypoint folder into a staging path, run dry-run/apply there, copy changed mission files back to the phone, and verify the phone copy.</p>
+          <p>If Windows shows the phone only as <code>This PC\\Operator's phone\\Internal storage</code> or another Portable Device/MTP location, paste that path directly. DroneStrata will use the Windows MTP bridge when available: copy the phone waypoint folder into a staging path, run dry-run/apply there, copy changed mission files back to the phone, and verify the phone copy.</p>
           <p>Browser folder upload is useful for profile analysis, but it is a copied upload on the server; it is not the live phone folder for one-click install.</p>
         </details>
         ${segmented ? `<p class="tinyHint strongHint">One-click placeholder replacement is disabled for segmented automatic capture. Export the mission set ZIP and load each numbered KMZ into DJI Fly separately.</p>` : ""}

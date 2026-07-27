@@ -4,7 +4,15 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from dronesuit.raster_integrity import fragmentation_analysis_masks, fragmentation_metrics
+from dronestrata.raster_integrity import _block_counts, fragmentation_analysis_masks, fragmentation_metrics
+
+
+def test_partial_bottom_right_block_uses_its_true_unsigned_safe_area() -> None:
+    counts, totals = _block_counts(np.ones((5, 6), dtype=bool), factor=4)
+
+    assert counts.tolist() == [[16, 8], [4, 2]]
+    assert totals.tolist() == [[16, 8], [4, 2]]
+    assert int(totals.max()) <= 16
 
 
 def test_irregular_exterior_nodata_is_not_internal_fragmentation() -> None:
@@ -96,3 +104,46 @@ def test_analysis_masks_use_the_same_interior_domain_as_metrics() -> None:
 
     assert int(masks["internal_nodata"].sum()) == result["internal_fully_missing_component_count"] * 400
     assert masks["valid_density"][40, 40] == 0
+
+
+def test_deep_edge_notch_is_reported_as_boundary_shortfall_not_internal_hole() -> None:
+    expected = np.ones((200, 240), dtype=bool)
+    valid = expected.copy()
+    valid[60:140, :90] = False
+
+    result = fragmentation_metrics(valid, expected, pixel_size_m=0.5, analysis_max_dimension=240)
+    masks = fragmentation_analysis_masks(valid, expected, pixel_size_m=0.5, analysis_max_dimension=240)
+
+    assert result["valid_rgb_fraction_within_expected_footprint"] < 0.9
+    assert result["internal_missing_pixel_count"] == 0
+    assert result["internal_fully_missing_component_count"] == 0
+    assert result["boundary_connected_missing_pixel_count"] == 80 * 90
+    assert result["largest_boundary_connected_gap_area_m2"] == pytest.approx(80 * 90 * 0.25)
+    assert int(masks["internal_nodata"].sum()) == 0
+    assert int(masks["boundary_connected_nodata"].sum()) == 80 * 90
+
+
+def test_enclosed_hole_remains_fatal_when_boundary_shortfall_also_exists() -> None:
+    expected = np.ones((300, 300), dtype=bool)
+    valid = expected.copy()
+    valid[80:220, :35] = False
+    valid[110:190, 110:190] = False
+
+    result = fragmentation_metrics(valid, expected, pixel_size_m=0.25, analysis_max_dimension=300)
+
+    assert result["boundary_connected_missing_pixel_count"] == 140 * 35
+    assert result["internal_fully_missing_component_count"] == 1
+    assert result["largest_internal_hole_area_m2"] == pytest.approx(80 * 80 * 0.25**2)
+    assert "large_internal_nodata_island" in result["reason_codes"]
+
+
+def test_enclosed_gap_inside_edge_margin_is_not_reported_as_an_internal_hole() -> None:
+    expected = np.ones((100, 100), dtype=bool)
+    valid = expected.copy()
+    valid[1:3, 40:60] = False
+
+    result = fragmentation_metrics(valid, expected, pixel_size_m=0.5, analysis_max_dimension=100)
+
+    assert result["internal_missing_pixel_count"] == 0
+    assert result["internal_fully_missing_component_count"] == 0
+    assert result["largest_internal_hole_area_m2"] == 0.0

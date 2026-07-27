@@ -9,10 +9,10 @@ import numpy as np
 import pytest
 from PIL import Image, ImageFilter
 
-from dronesuit import colmap_engine, photo_preflight
-from dronesuit.app_server import _map_georeference_preflight
-from dronesuit.orthorectify import relative_evidence_confidence
-from dronesuit.photo_map_engine import config_from_payload, inspect_photo_set, suggest_map_build
+from dronestrata import colmap_engine, photo_preflight
+from dronestrata.app_server import _map_georeference_preflight
+from dronestrata.orthorectify import relative_evidence_confidence
+from dronestrata.photo_map_engine import config_from_payload, inspect_photo_set, suggest_map_build
 
 
 def _pattern(path: Path, seed: int, *, blurred: bool = False) -> None:
@@ -36,7 +36,7 @@ def test_preflight_finds_only_verified_duplicate_for_safe_exclusion(tmp_path: Pa
     first = photo_preflight.assess_photo_set(photos, names)
     second = photo_preflight.assess_photo_set(photos, names)
 
-    assert first["schema"] == "dronesuit.photo-preflight/v1"
+    assert first["schema"] == "dronestrata.photo-preflight/v1"
     assert first["summary"]["exact_duplicate_count"] == 1
     assert first["recommended_exclusions"] == ["IMG_0003.JPG"]
     assert first["summary"]["usable_count"] == 3
@@ -188,8 +188,8 @@ def test_colmap_mixed_dimensions_receive_independent_shared_calibrations(tmp_pat
 
 def test_ui_exposes_preflight_evidence_selection_override_and_confidence_artifact() -> None:
     root = Path(__file__).resolve().parents[1]
-    index = (root / "dronesuit" / "web" / "index.html").read_text(encoding="utf-8")
-    script = (root / "dronesuit" / "web" / "app.js").read_text(encoding="utf-8")
+    index = (root / "dronestrata" / "web" / "index.html").read_text(encoding="utf-8")
+    script = (root / "dronestrata" / "web" / "app.js").read_text(encoding="utf-8")
 
     for identifier in ("qualityReadiness", "qualitySignals", "qualityFindings", "photo_selection_policy"):
         assert identifier in index + script

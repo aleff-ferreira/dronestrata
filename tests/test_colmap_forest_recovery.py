@@ -14,8 +14,8 @@ from pathlib import Path
 
 import pytest
 
-from dronesuit import colmap_engine, dependency_doctor, georeference
-from dronesuit.photo_map_engine import MapBuildManager, config_from_payload
+from dronestrata import colmap_engine, dependency_doctor, georeference
+from dronestrata.photo_map_engine import MapBuildManager, config_from_payload
 
 
 def _command_tail(command: list[str]) -> list[str]:
@@ -48,7 +48,10 @@ def test_forest_profile_is_affine_and_capped_without_dsp_or_standard_command_cha
         "--image_path",
         str(images),
         "--ImageReader.camera_model",
-        "SIMPLE_RADIAL",
+        # RADIAL (k1,k2): SIMPLE_RADIAL's single term cannot represent raw
+        # wide-angle optics and self-calibration then bends the block
+        # (Fazenda Boa Fé RTK benchmark, 2026-07-26).
+        "RADIAL",
         "--ImageReader.single_camera",
         "1",
         "--FeatureExtraction.use_gpu",
@@ -1122,7 +1125,7 @@ def test_component_contract_and_ranking_require_defensible_sparse_geometry(
 
 def test_sparse_geometry_preflight_failure_is_measured_and_overrideable() -> None:
     geometry = {
-        "schema": "dronesuit.sparse-geometry/v1",
+        "schema": "dronestrata.sparse-geometry/v1",
         "status": "weak",
         "recovery_recommended": True,
         "mean_track_length": 2.00849,
@@ -1794,7 +1797,7 @@ def test_database_isolation_failure_is_not_swallowed_by_optional_recovery(
             for index, path in enumerate(paths)
         ]
         colmap_engine._write_json_atomic(evidence_path, {
-            "schema": "dronesuit.georeference-preflight/v1",
+            "schema": "dronestrata.georeference-preflight/v1",
             "ok": True,
             "status": "passed",
             "source_image_count": len(paths),
@@ -1936,13 +1939,13 @@ def test_map_manager_persists_memory_safety_stop_as_a_distinct_terminal_state(
     assert safety["reason_code"] == "group_rss_limit"
     assert safety["automatic_fallback"] is False
     assert safety["operator_choices"] == ["retry", "change_expert_settings", "select_cpu_engine"]
-    assert "DroneSuit will not change those choices automatically" in snapshot["message"]
-    assert snapshot["failure"]["schema"] == "dronesuit.pipeline-failure/v1"
+    assert "DroneStrata will not change those choices automatically" in snapshot["message"]
+    assert snapshot["failure"]["schema"] == "dronestrata.pipeline-failure/v1"
     assert snapshot["failure"]["category"] == "resource"
     assert snapshot["failure"]["code"] == "memory_safety_stop"
     assert snapshot["failure"]["stage"] == "match_photos"
     assert snapshot["failure"]["evidence"]["reason_code"] == "group_rss_limit"
-    marker = json.loads((Path(snapshot["run_dir"]) / "dronesuit_map_run.json").read_text(encoding="utf-8"))
+    marker = json.loads((Path(snapshot["run_dir"]) / "dronestrata_map_run.json").read_text(encoding="utf-8"))
     assert marker["memory_safety"] == safety
     assert marker["failure"] == snapshot["failure"]
     assert marker["status"] == "memory_safety_stopped"
@@ -1966,12 +1969,12 @@ def test_system_memory_sizing_honors_finite_cgroup_limit(
     meminfo = tmp_path / "meminfo"
     meminfo.write_text("MemTotal:       16777216 kB\n", encoding="ascii")
     membership = tmp_path / "cgroup"
-    membership.write_text("0::/dronesuit.slice/session.scope\n", encoding="ascii")
+    membership.write_text("0::/dronestrata.slice/session.scope\n", encoding="ascii")
     cgroup_root = tmp_path / "cgroups"
-    parent_limit = cgroup_root / "dronesuit.slice" / "memory.max"
+    parent_limit = cgroup_root / "dronestrata.slice" / "memory.max"
     parent_limit.parent.mkdir(parents=True)
     parent_limit.write_text(str(8 * 1024**3), encoding="ascii")
-    leaf_limit = cgroup_root / "dronesuit.slice" / "session.scope" / "memory.max"
+    leaf_limit = cgroup_root / "dronestrata.slice" / "session.scope" / "memory.max"
     leaf_limit.parent.mkdir()
     leaf_limit.write_text("max", encoding="ascii")
     cgroup_limit = colmap_engine._cgroup_memory_limit_bytes
@@ -1989,12 +1992,12 @@ def test_system_memory_sizing_honors_finite_cgroup_limit(
 
 def test_cgroup_v2_selects_smallest_finite_ancestor_limit(tmp_path: Path) -> None:
     membership = tmp_path / "cgroup"
-    membership.write_text("0::/dronesuit.slice/session.scope\n", encoding="ascii")
+    membership.write_text("0::/dronestrata.slice/session.scope\n", encoding="ascii")
     cgroup_root = tmp_path / "cgroups"
-    leaf_limit = cgroup_root / "dronesuit.slice" / "session.scope" / "memory.max"
+    leaf_limit = cgroup_root / "dronestrata.slice" / "session.scope" / "memory.max"
     leaf_limit.parent.mkdir(parents=True)
     leaf_limit.write_text(str(900 * 1024**2), encoding="ascii")
-    parent_limit = cgroup_root / "dronesuit.slice" / "memory.max"
+    parent_limit = cgroup_root / "dronestrata.slice" / "memory.max"
     parent_limit.write_text(str(700 * 1024**2), encoding="ascii")
     root_limit = cgroup_root / "memory.max"
     root_limit.write_text(str(1024**3), encoding="ascii")
@@ -2010,15 +2013,15 @@ def test_cgroup_v1_ignores_unlimited_leaf_and_selects_finite_ancestor_minimum(
 ) -> None:
     membership = tmp_path / "cgroup"
     membership.write_text(
-        "7:cpu,cpuacct:/dronesuit.slice/session.scope\n"
-        "5:memory:/dronesuit.slice/session.scope\n",
+        "7:cpu,cpuacct:/dronestrata.slice/session.scope\n"
+        "5:memory:/dronestrata.slice/session.scope\n",
         encoding="ascii",
     )
     memory_root = tmp_path / "cgroups" / "memory"
-    leaf_limit = memory_root / "dronesuit.slice" / "session.scope" / "memory.limit_in_bytes"
+    leaf_limit = memory_root / "dronestrata.slice" / "session.scope" / "memory.limit_in_bytes"
     leaf_limit.parent.mkdir(parents=True)
     leaf_limit.write_text("9223372036854771712", encoding="ascii")
-    parent_limit = memory_root / "dronesuit.slice" / "memory.limit_in_bytes"
+    parent_limit = memory_root / "dronestrata.slice" / "memory.limit_in_bytes"
     parent_limit.write_text(str(800 * 1024**2), encoding="ascii")
     root_limit = memory_root / "memory.limit_in_bytes"
     root_limit.write_text(str(640 * 1024**2), encoding="ascii")
@@ -2340,7 +2343,7 @@ def _install_component_selection_run_fakes(
             for index, path in enumerate(paths)
         ]
         colmap_engine._write_json_atomic(evidence_path, {
-            "schema": "dronesuit.georeference-preflight/v1",
+            "schema": "dronestrata.georeference-preflight/v1",
             "ok": True,
             "status": "passed",
             "source_image_count": len(paths),

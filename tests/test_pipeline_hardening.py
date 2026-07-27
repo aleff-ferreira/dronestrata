@@ -14,8 +14,8 @@ from pathlib import Path
 import pytest
 from PIL import Image, TiffImagePlugin
 
-from dronesuit import colmap_engine, odm_engine, product_contract
-from dronesuit.product_contract import build_product_contract, fingerprint_dataset
+from dronestrata import colmap_engine, odm_engine, product_contract
+from dronestrata.product_contract import build_product_contract, fingerprint_dataset
 from orthoGEN import neighbors
 from orthoGEN.outputs import discover_outputs
 from orthoGEN.pipeline import restart_support as micmac_restart_support
@@ -122,7 +122,7 @@ def test_colmap_stream_exposes_a_typed_memory_safety_stop(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     diagnostic = (
-        "dronesuit process guard: memory safety stop: [system_memory_reserve] "
+        "dronestrata process guard: memory safety stop: [system_memory_reserve] "
         "system memory headroom fell below the configured reserve"
     )
 
@@ -194,7 +194,7 @@ def test_colmap_stream_retains_bounded_diagnostics_for_external_failure(
 def test_orthorectifier_sidecar_becomes_actionable_typed_failure(tmp_path: Path) -> None:
     sidecar = tmp_path / "stage_result.json"
     sidecar.write_text(json.dumps({
-        "schema": "dronesuit.stage-result/v1",
+        "schema": "dronestrata.stage-result/v1",
         "component": "orthorectify",
         "stage": "build_orthomosaic",
         "status": "action_required",
@@ -234,7 +234,7 @@ def test_surface_failure_explains_weak_geometry_and_distinguishes_recovery_modes
     qa = tmp_path / "QA"
     qa.mkdir()
     (qa / "dense_mvs_preflight.json").write_text(json.dumps({
-        "schema": "dronesuit.dense-mvs-preflight/v1",
+        "schema": "dronestrata.dense-mvs-preflight/v1",
         "sparse_quality": {
             "geometry_contract": {
                 "status": "weak",
@@ -244,7 +244,7 @@ def test_surface_failure_explains_weak_geometry_and_distinguishes_recovery_modes
         },
     }))
     (qa / "dense_fusion.json").write_text(json.dumps({
-        "schema": "dronesuit.dense-fusion/v1",
+        "schema": "dronestrata.dense-fusion/v1",
         "selected_strategy": "canopy_tolerant_photometric",
         "selected_point_count": 3_590_970,
     }))
@@ -285,7 +285,7 @@ def test_surface_failure_uses_legacy_checkpoint_sparse_geometry(
     qa = tmp_path / "QA"
     qa.mkdir()
     (qa / "dense_mvs_preflight.json").write_text(json.dumps({
-        "schema": "dronesuit.dense-mvs-preflight/v1",
+        "schema": "dronestrata.dense-mvs-preflight/v1",
         "sparse_quality": {
             "weak_covisibility": True,
             "mean_track_length": 2.00849,
@@ -316,7 +316,7 @@ def test_external_process_failure_becomes_a_durable_terminal_payload(tmp_path: P
 
     failure = colmap_engine._unexpected_pipeline_failure(error)
 
-    assert failure["schema"] == "dronesuit.pipeline-failure/v1"
+    assert failure["schema"] == "dronestrata.pipeline-failure/v1"
     assert failure["stage"] == "build_surface"
     assert failure["evidence"]["process_stage_label"] == "COLMAP stereo fusion"
     assert failure["code"] == "colmap.external_process_failed"
@@ -402,7 +402,7 @@ def test_colmap_publication_commits_one_content_bound_delivery_bundle(tmp_path: 
     preview_image = Image.new("RGBA", (7, 5), (12, 34, 56, 255))
     preview_pixels = preview_image.tobytes()
     metrics["preview"] = {
-        "schema": "dronesuit.raster-preview/v1",
+        "schema": "dronestrata.raster-preview/v1",
         "source": "final_orthomosaic_rgb_and_alpha",
         "sampling": "nearest_pixel_at_fixed_stride",
         "downsample_factor": 2,
@@ -462,7 +462,7 @@ def test_colmap_utm_affine_includes_grid_rotation_and_scale(tmp_path: Path) -> N
         gdal_bin=str(colmap_engine.COLMAP_ENV / "bin"),
         env=env,
     )
-    from dronesuit.product_contract import validate_raster
+    from dronestrata.product_contract import validate_raster
 
     report = validate_raster(raster, kind="ortho")
     assert report["crs"]["epsg"] == 32610

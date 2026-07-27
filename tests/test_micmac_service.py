@@ -9,8 +9,8 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
-from dronesuit import photo_map_engine as pme
-from dronesuit.photo_map_engine import (
+from dronestrata import photo_map_engine as pme
+from dronestrata.photo_map_engine import (
     MapBuildConfig,
     ArtifactRegistry,
     MapBuildManager,
@@ -40,7 +40,7 @@ def test_dataset_suggestion_switches_to_chunked_for_large_sets(tmp_path: Path) -
 
 
 def test_hardware_detection_reports_cpu_and_gpu_usability() -> None:
-    from dronesuit.hardware import detect_hardware
+    from dronestrata.hardware import detect_hardware
 
     hw = detect_hardware()
     assert hw["cpu"]["logical_cores"] >= 1
@@ -69,8 +69,8 @@ def test_hardware_detection_reports_cpu_and_gpu_usability() -> None:
 
 
 def test_suggestion_adopts_ram_safe_cpu_worker_budget(monkeypatch) -> None:
-    import dronesuit.hardware as hardware
-    from dronesuit.photo_map_engine import PhotoSetInspection
+    import dronestrata.hardware as hardware
+    from dronestrata.photo_map_engine import PhotoSetInspection
 
     monkeypatch.setattr(
         hardware,
@@ -223,7 +223,7 @@ def test_georef_command_construction_for_gcp_and_exif() -> None:
     assert exif[1]["cmd"][:2] == ["mm3d", "XifGps2Xml"]
     assert "RAWGNSS_N" in exif[2]["cmd"]
     assert "EmGPS=[RAWGNSS_N,2.5]" in exif[-2]["cmd"]
-    assert exif[-1]["cmd"][:2] == ["dronesuit", "fit-utm-controls"]
+    assert exif[-1]["cmd"][:2] == ["dronestrata", "fit-utm-controls"]
 
 
 def test_gps_georef_alias_normalizes_to_exif(tmp_path: Path) -> None:
@@ -560,7 +560,7 @@ def test_map_build_manager_preserves_typed_resource_failure_and_stage() -> None:
     assert snapshot["running"] is False
     assert snapshot["finished_at"]
     assert snapshot["failure"] == {
-        "schema": "dronesuit.pipeline-failure/v1",
+        "schema": "dronestrata.pipeline-failure/v1",
         "category": "resource_preflight",
         "code": "memory_preflight",
         "stage": "build_orthomosaic",
@@ -647,15 +647,15 @@ def test_orthorectify_math_self_check() -> None:
     import subprocess
 
     root = Path(__file__).resolve().parent.parent
-    env = root / ".dronesuit_tools" / "env_colmap"
-    mamba = root / ".dronesuit_tools" / "micromamba"
+    env = root / ".dronestrata_tools" / "env_colmap"
+    mamba = root / ".dronestrata_tools" / "micromamba"
     if not (env / "bin" / "python").exists() or not mamba.exists():
         import pytest
 
         pytest.skip("COLMAP env not installed")
     code = (
         "import importlib.util, numpy as np\n"
-        f"spec = importlib.util.spec_from_file_location('orth', r'{root / 'dronesuit' / 'orthorectify.py'}')\n"
+        f"spec = importlib.util.spec_from_file_location('orth', r'{root / 'dronestrata' / 'orthorectify.py'}')\n"
         "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
         "assert np.allclose(m.qvec2rotmat(1,0,0,0), np.eye(3))\n"
         "R = m.qvec2rotmat(np.cos(np.pi/4),0,0,np.sin(np.pi/4))\n"
@@ -669,7 +669,7 @@ def test_orthorectify_math_self_check() -> None:
     )
     import os
 
-    run_env = dict(os.environ, MAMBA_ROOT_PREFIX=str(root / ".dronesuit_tools" / "mamba_root"), QT_QPA_PLATFORM="offscreen")
+    run_env = dict(os.environ, MAMBA_ROOT_PREFIX=str(root / ".dronestrata_tools" / "mamba_root"), QT_QPA_PLATFORM="offscreen")
     proc = subprocess.run([str(mamba), "run", "-p", str(env), "python", "-c", code],
                           capture_output=True, text=True, timeout=120, env=run_env, cwd=str(root))
     assert proc.returncode == 0, proc.stdout + proc.stderr
@@ -677,7 +677,7 @@ def test_orthorectify_math_self_check() -> None:
 
 
 def test_ortho_regression_gate() -> None:
-    from dronesuit.ortho_regression import compare
+    from dronestrata.ortho_regression import compare
 
     baseline = {
         "coverage_within_footprint_union": 0.999, "coverage_of_canvas": 0.965,
@@ -705,7 +705,7 @@ def test_ortho_regression_gate() -> None:
 def test_colmap_engine_routing_reports_cleanly_when_unavailable(tmp_path: Path, monkeypatch) -> None:
     for idx in range(3):
         Image.new("RGB", (20, 10), (idx, idx, idx)).save(tmp_path / f"IMG_{idx:04d}.JPG")
-    from dronesuit import colmap_engine
+    from dronestrata import colmap_engine
 
     # Force the "not installed" path regardless of the host, and verify the manager
     # routes engine=colmap there and returns a clean, actionable error (never a crash).

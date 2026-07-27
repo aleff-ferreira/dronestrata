@@ -5,7 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 
-from dronesuit.dense_ablation import ABLATION_SCHEMA, _record_terminal_failure
+from dronestrata.dense_ablation import ABLATION_SCHEMA, _record_terminal_failure
 
 
 def test_terminal_failure_updates_primary_ablation_manifest(tmp_path: Path) -> None:

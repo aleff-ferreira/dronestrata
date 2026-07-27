@@ -5,7 +5,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-WEB = ROOT / "dronesuit" / "web"
+WEB = ROOT / "dronestrata" / "web"
 
 
 def _sources() -> tuple[str, str]:
@@ -44,10 +44,10 @@ def test_first_run_photo_workspace_uses_a_real_orthomosaic_visual() -> None:
 def test_dashboard_uses_the_packaged_brand_mark_on_desktop_and_mobile() -> None:
     index, _ = _sources()
     styles = (WEB / "styles.css").read_text(encoding="utf-8")
-    icon = WEB / "media" / "dronesuit_icon.png"
+    icon = WEB / "media" / "dronestrata_icon.png"
 
-    assert index.count('src="/media/dronesuit_icon.png"') == 2
-    assert 'rel="icon" type="image/png" href="/media/dronesuit_icon.png"' in index
+    assert index.count('src="/media/dronestrata_icon.png"') == 2
+    assert 'rel="icon" type="image/png" href="/media/dronestrata_icon.png"' in index
     assert 'class="mobileBrandMark"' in index
     assert ".mobileBrandMark { display: block; }" in styles
     assert "--brand-cyan:" in styles
@@ -70,7 +70,7 @@ def test_automatic_build_sends_only_explicit_overrides() -> None:
     assert "state.overrides = { ...state.overrides, qa_overrides: qaOverrides }" in script
     assert "mapConfig()" not in script
     assert "sampleFlightPayload" not in script
-    assert "dronesuit_native_demo" not in script
+    assert "dronestrata_native_demo" not in script
 
 
 def test_resource_recommendation_prefills_a_real_resolution_override() -> None:
@@ -212,7 +212,7 @@ def test_published_preview_is_hash_verified_and_pixel_contract_bound() -> None:
     _, script = _sources()
     styles = (WEB / "styles.css").read_text(encoding="utf-8")
 
-    assert "dronesuit.preview-render-contract/v1" in script
+    assert "dronestrata.preview-render-contract/v1" in script
     assert "previewRenderContract.preview_content_sha256 === expectedDigest" in script
     assert 'window.crypto.subtle.digest("SHA-256", bytes)' in script
     assert "async function verifyDecodedPreview(image, renderContract)" in script
@@ -247,7 +247,7 @@ def test_memory_safety_stop_is_distinct_actionable_and_operator_controlled() -> 
     assert '"Build stopped safely"' in script
     assert "Free memory and Retry" in script
     assert "change the engine or settings in Expert controls" in script
-    assert "DroneSuit will not choose for you" in script
+    assert "DroneStrata will not choose for you" in script
     assert "memory_safety: durable.memory_safety || status.memory_safety" in script
     assert "memory_safety: run.memory_safety || null" in script
 
@@ -265,7 +265,7 @@ def test_resource_preflight_has_durable_action_ui_and_no_qa_override_path() -> N
     assert "failure: durable.failure || status.failure" in script
     assert "failure: run.failure || null" in script
     assert ".failureResolution" in styles
-    assert 'schema: "dronesuit.pipeline-failure/v1"' in script
+    assert 'schema: "dronestrata.pipeline-failure/v1"' in script
     assert 'terminalStatus === "memory_safety_stopped"' in script
     assert 'code: memorySafety.code || "memory_safety_stop"' in script
     assert "function retryAllowedFor(status, run, product)" in script
@@ -312,7 +312,7 @@ def test_about_dialog_surfaces_the_agpl_source_offer_from_project_status() -> No
 
     assert 'id="aboutButton"' in index
     assert 'id="aboutDialog"' in index
-    assert 'href="https://github.com/aleff-ferreira/dronesuit"' in index
+    assert 'href="https://github.com/aleff-ferreira/dronestrata"' in index
     assert 'href="/assets/THIRD-PARTY-NOTICES.txt"' in index
     assert 'aria-label="Close about dialog"' in index
     assert "GNU AGPL-3.0-or-later" in index
@@ -354,7 +354,7 @@ def test_embedded_flight_designer_can_use_device_location() -> None:
 
     assert 'id="plannerFrame"' in index
     assert 'allow="geolocation"' in index
-    assert 'type: "dronesuit:planner-visibility", visible' in script
+    assert 'type: "dronestrata:planner-visibility", visible' in script
     assert "notifyPlannerVisibility(false)" in script
 
 

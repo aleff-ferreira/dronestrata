@@ -3,7 +3,7 @@
 ## Reporting a vulnerability
 
 Report security issues through a
-[private GitHub security advisory](https://github.com/aleff-ferreira/dronesuit/security/advisories/new).
+[private GitHub security advisory](https://github.com/aleff-ferreira/dronestrata/security/advisories/new).
 Do not open a public issue containing credentials, survey imagery, flight
 coordinates, controller exports, or reproducible exploit details.
 
@@ -13,7 +13,7 @@ will be assessed against the latest `main` branch and the current release.
 
 ## Security boundary
 
-dronesuit is a local operator console. Its default loopback binding, paired LAN
+dronestrata is a local operator console. Its default loopback binding, paired LAN
 links, artifact capabilities, path sandboxing, and explicit dependency approvals
 are security controls, not substitutes for host or network access control. Do
 not expose the plaintext server to an untrusted network or install dependencies

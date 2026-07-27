@@ -225,9 +225,9 @@ def _run_powershell(shell: str, script: str, variables: dict[str, str], *, timeo
     variables_path = bridge_dir / f"{token}.json"
     bootstrap = r'''
 param([string]$VariablesJson)
-$__DroneSuiteVars = Get-Content -LiteralPath $VariablesJson -Raw -Encoding UTF8 | ConvertFrom-Json
-foreach ($__DroneSuiteProp in $__DroneSuiteVars.PSObject.Properties) {
-  Set-Variable -Name $__DroneSuiteProp.Name -Value ([string]$__DroneSuiteProp.Value) -Scope Local
+$__DroneStrataVars = Get-Content -LiteralPath $VariablesJson -Raw -Encoding UTF8 | ConvertFrom-Json
+foreach ($__DroneStrataProp in $__DroneStrataVars.PSObject.Properties) {
+  Set-Variable -Name $__DroneStrataProp.Name -Value ([string]$__DroneStrataProp.Value) -Scope Local
 }
 '''
     try:
@@ -265,9 +265,9 @@ foreach ($__DroneSuiteProp in $__DroneSuiteVars.PSObject.Properties) {
 def _powershell_bridge_dir() -> Path:
     user = Path.home().name
     candidates = [
-        Path("/mnt/c/Users") / user / "AppData/Local/DroneSuite/mtp_waypoint_bridge/powershell",
-        Path("/mnt/c/Windows/Temp/DroneSuite/mtp_waypoint_bridge/powershell"),
-        Path("/tmp/dronesuit_mtp_powershell"),
+        Path("/mnt/c/Users") / user / "AppData/Local/DroneStrata/mtp_waypoint_bridge/powershell",
+        Path("/mnt/c/Windows/Temp/DroneStrata/mtp_waypoint_bridge/powershell"),
+        Path("/tmp/dronestrata_mtp_powershell"),
     ]
     for candidate in candidates:
         try:
@@ -364,7 +364,7 @@ foreach ($item in @($pc.Items())) {
           path = "$mtpStoragePath\Android\data\dji.go.v5\files\waypoint"
           source = "windows_mtp"
           kind = "dji_waypoint_folder"
-          description = "DJI Fly waypoint folder found on $storageName. DroneSuite can stage and copy back through Windows MTP."
+          description = "DJI Fly waypoint folder found on $storageName. DroneStrata can stage and copy back through Windows MTP."
           selectable = $true
           recommended = $true
         }
@@ -381,10 +381,10 @@ foreach ($item in @($pc.Items())) {
     }
   }
 }
-$stage = Join-Path $env:LOCALAPPDATA "DroneSuite\mtp_waypoint_bridge"
+$stage = Join-Path $env:LOCALAPPDATA "DroneStrata\mtp_waypoint_bridge"
 if (Test-Path -LiteralPath $stage) {
   $candidates += @{
-    label = "DroneSuite MTP staging"
+    label = "DroneStrata MTP staging"
     path = $stage
     windows_path = $stage
     source = "windows_staging"
@@ -407,10 +407,10 @@ if (Test-Path -LiteralPath $stage) {
       }
     }
 }
-$doc = Join-Path $env:USERPROFILE "Documents\DroneSuite"
+$doc = Join-Path $env:USERPROFILE "Documents\DroneStrata"
 if (Test-Path -LiteralPath $doc) {
   $candidates += @{
-    label = "Documents DroneSuite"
+    label = "Documents DroneStrata"
     path = $doc
     windows_path = $doc
     source = "windows_documents"
@@ -453,7 +453,7 @@ function ResolveMtpPath([string]$path) {
   return $item
 }
 $item = ResolveMtpPath $MtpPath
-$base = Join-Path $env:LOCALAPPDATA "DroneSuite\mtp_waypoint_bridge"
+$base = Join-Path $env:LOCALAPPDATA "DroneStrata\mtp_waypoint_bridge"
 $parent = Join-Path $base ($Slug + "_" + $Purpose)
 $target = Join-Path $parent "waypoint"
 if (Test-Path -LiteralPath $parent) { Remove-Item -LiteralPath $parent -Recurse -Force }
@@ -562,7 +562,7 @@ function NewFallbackMissionInsert($waypointItem, [string]$mirrorWindowsPath, [st
   if (!(Test-Path -LiteralPath $sourceKmz)) {
     return @{ ok=$false; folder_name=$insertId; reason="staged mission KMZ missing"; source_kmz=$sourceKmz }
   }
-  $base = Join-Path $env:LOCALAPPDATA "DroneSuite\mtp_waypoint_bridge\insert_build"
+  $base = Join-Path $env:LOCALAPPDATA "DroneStrata\mtp_waypoint_bridge\insert_build"
   $buildRoot = Join-Path $base $insertId
   if (Test-Path -LiteralPath $buildRoot) { Remove-Item -LiteralPath $buildRoot -Recurse -Force }
   New-Item -ItemType Directory -Force -Path $buildRoot | Out-Null

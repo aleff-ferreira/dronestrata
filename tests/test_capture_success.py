@@ -5,9 +5,9 @@ from pathlib import Path
 
 import pytest
 
-from dronesuit.capture_success import _extract_dji_xmp_metadata, _extract_photo_point
-from dronesuit.capture_success import PhotoPoint, analyze_capture_points
-from dronesuit.flight_package import FlightPackageService
+from dronestrata.capture_success import _extract_dji_xmp_metadata, _extract_photo_point
+from dronestrata.capture_success import PhotoPoint, analyze_capture_points
+from dronestrata.flight_package import FlightPackageService
 from mission_planner.mission_io import mission_from_dict
 
 

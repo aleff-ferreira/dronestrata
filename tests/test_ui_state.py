@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 from __future__ import annotations
 
-from dronesuit.operator_journey import ProjectLifecycle, readiness_cards, transition
+from dronestrata.operator_journey import ProjectLifecycle, readiness_cards, transition
 
 
 def test_workflow_blocks_out_of_order_processing_completion() -> None:

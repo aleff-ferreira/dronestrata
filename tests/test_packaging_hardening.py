@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from dronesuit.safe_ops import RuntimeInstanceLock, select_server_port
+from dronestrata.safe_ops import RuntimeInstanceLock, select_server_port
 
 
 def test_wheel_configuration_contains_runtime_siblings_and_assets() -> None:
@@ -19,12 +19,12 @@ def test_wheel_configuration_contains_runtime_siblings_and_assets() -> None:
     package_data = setuptools["package-data"]
 
     assert setuptools["include-package-data"] is False
-    assert {"dronesuit*", "drone_mission_gen_codex*", "orthoGEN*"} <= set(package_find["include"])
+    assert {"dronestrata*", "drone_mission_gen_codex*", "orthoGEN*"} <= set(package_find["include"])
     assert "orthoGEN.micmac*" in package_find["exclude"]
     assert "profiles/*.json" in package_data["drone_mission_gen_codex"]
     assert "web/assets/*.js" in package_data["drone_mission_gen_codex"]
     assert "web/assets/*.png" in package_data["drone_mission_gen_codex"]
-    assert "web/media/*.png" in package_data["dronesuit"]
+    assert "web/media/*.png" in package_data["dronestrata"]
     assert Path("drone_mission_gen_codex/__init__.py").is_file()
     assert Path("orthoGEN/__init__.py").is_file()
     assert "CleanBuildPy" in Path("setup.py").read_text(encoding="utf-8")
@@ -63,18 +63,18 @@ def test_project_is_agpl_dual_licensed() -> None:
 
 def test_console_entry_uses_friendly_launcher() -> None:
     config = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
-    assert config["project"]["scripts"]["dronesuit"] == "dronesuit.safe_ops:launcher_main"
+    assert config["project"]["scripts"]["dronestrata"] == "dronestrata.safe_ops:launcher_main"
 
 
 def test_module_entry_is_import_safe(monkeypatch: pytest.MonkeyPatch) -> None:
-    import dronesuit.safe_ops as safe_ops
+    import dronestrata.safe_ops as safe_ops
 
     def unexpected_launch(*_args: object, **_kwargs: object) -> int:
-        raise AssertionError("importing dronesuit.__main__ launched the UI")
+        raise AssertionError("importing dronestrata.__main__ launched the UI")
 
     monkeypatch.setattr(safe_ops, "launcher_main", unexpected_launch)
-    sys.modules.pop("dronesuit.__main__", None)
-    module = importlib.import_module("dronesuit.__main__")
+    sys.modules.pop("dronestrata.__main__", None)
+    module = importlib.import_module("dronestrata.__main__")
 
     assert callable(module.main)
 
@@ -107,7 +107,7 @@ def test_runtime_instance_lock_prevents_two_mutable_servers(tmp_path: Path) -> N
 
 
 def test_launcher_requires_explicit_plaintext_lan_override() -> None:
-    from dronesuit.safe_ops import launcher_main
+    from dronestrata.safe_ops import launcher_main
 
     assert launcher_main(["--host", "0.0.0.0", "--no-open"]) == 2
 

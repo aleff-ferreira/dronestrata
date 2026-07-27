@@ -8,9 +8,9 @@ from pathlib import Path
 import pytest
 from PIL import Image, TiffImagePlugin
 
-from dronesuit import colmap_engine, odm_engine, product_contract
-from dronesuit.photo_map_engine import MapBuildConfig, build_map_command_plan
-from dronesuit.product_contract import build_product_contract, fingerprint_dataset
+from dronestrata import colmap_engine, odm_engine, product_contract
+from dronestrata.photo_map_engine import MapBuildConfig, build_map_command_plan
+from dronestrata.product_contract import build_product_contract, fingerprint_dataset
 from orthoGEN.pipeline import MicMacPipeline
 
 
@@ -187,8 +187,8 @@ def test_odm_container_command_carries_run_scoped_cleanup_identity(
     command = odm_engine.build_odm_command(tmp_path, project)
 
     labels = [command[index + 1] for index, value in enumerate(command[:-1]) if value == "--label"]
-    assert "io.dronesuit.managed=true" in labels
-    assert f"io.dronesuit.run-id={project.name}" in labels
+    assert "io.dronestrata.managed=true" in labels
+    assert f"io.dronestrata.run-id={project.name}" in labels
     cid_index = command.index("--cidfile")
     assert command[cid_index + 1] == str(project / ".odm-container.cid")
 

@@ -1,9 +1,9 @@
 # orthoGEN Headless Map Engine
 
-`orthoGEN` is retained as the legacy MicMac/mm3d processing source for dronesuit. The old Gradio application has been removed from the supported runtime path; run the native dronesuit application instead:
+`orthoGEN` is retained as the legacy MicMac/mm3d processing source for dronestrata. The old Gradio application has been removed from the supported runtime path; run the native dronestrata application instead:
 
 ```bash
-python -m dronesuit serve --host 127.0.0.1 --port 8877
+python -m dronestrata serve --host 127.0.0.1 --port 8877
 ```
 
 ## Prerequisites
@@ -19,7 +19,7 @@ The headless pipeline still supports standard and large-dataset processing:
 2. Run `mm3d Tapioca`, `Tapas`, and `Campari` for tie points, camera orientation, and bundle adjustment.
 3. Optionally georeference with EXIF GPS/trajectory data or GCP files.
 4. Build dense outputs with `Malt` or `C3DC`, then render the orthomosaic with `Tawny`.
-5. Discover previews, DSM/orthomosaic outputs, logs, manifests, and reports for dronesuit QC cards.
+5. Discover previews, DSM/orthomosaic outputs, logs, manifests, and reports for dronestrata QC cards.
 
 ## Files
 
@@ -30,4 +30,4 @@ The headless pipeline still supports standard and large-dataset processing:
 - `outputs.py` - artifact discovery and packaging helpers.
 - `utils.py` - path, subprocess, GPU, and mm3d helpers.
 
-The archived Gradio file is in `.dronesuit_ops/rollback/orthoGEN_app_gradio_legacy.py.txt` for rollback reference only; it is not imported by dronesuit.
+The archived Gradio file is in `.dronestrata_ops/rollback/orthoGEN_app_gradio_legacy.py.txt` for rollback reference only; it is not imported by dronestrata.

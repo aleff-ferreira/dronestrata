@@ -113,7 +113,7 @@ export function accuracyCircleGeojson(fix: UserLocationFix | null, steps = 72): 
 
 export function locationUnavailableMessage(error: GeolocationPositionError | { code?: number; message?: string } | null, secureContext: boolean): string {
   if (!secureContext) {
-    return "Precise location needs HTTPS or localhost. On Android, open dronesuit through a secure URL before using GPS.";
+    return "Precise location needs HTTPS or localhost. On Android, open dronestrata through a secure URL before using GPS.";
   }
   if (!error) return "Could not get your current location.";
   if (error.code === 1) {

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One-command installer for dronesuit.
+# One-command installer for dronestrata.
 #
 #   ./install.sh              install the runtime into ./.venv
 #   ./install.sh --with-test  also install the developer test runner
@@ -17,9 +17,9 @@ say()  { printf '\033[1;32m==>\033[0m %s\n' "$*"; }
 fail() { printf '\033[1;31mERROR:\033[0m %s\n' "$*" >&2; exit 1; }
 
 # Do not strand tools/projects created by older portable checkouts. A clean
-# clone still follows XDG_DATA_HOME unless the operator sets DRONESUIT_HOME.
-if [ -z "${DRONESUIT_HOME:-}" ] && { [ -d "$HERE/.dronesuit_ops" ] || [ -d "$HERE/.dronesuit_tools" ]; }; then
-    export DRONESUIT_HOME="$HERE"
+# clone still follows XDG_DATA_HOME unless the operator sets DRONESTRATA_HOME.
+if [ -z "${DRONESTRATA_HOME:-}" ] && { [ -d "$HERE/.dronestrata_ops" ] || [ -d "$HERE/.dronestrata_tools" ]; }; then
+    export DRONESTRATA_HOME="$HERE"
 fi
 
 EXTRAS=""
@@ -41,7 +41,7 @@ SYSTEM="$(uname -s)"
 MACHINE="$(uname -m)"
 if [ "$SYSTEM" != "Linux" ] || { [ "$MACHINE" != "x86_64" ] && [ "$MACHINE" != "amd64" ]; }; then
     say "The UI supports $SYSTEM $MACHINE; automatic map-engine installation is not verified on this platform"
-    say "You can still start dronesuit and connect a compatible MicMac, COLMAP, or ODM engine"
+    say "You can still start dronestrata and connect a compatible MicMac, COLMAP, or ODM engine"
 fi
 
 # Leave enough room for the application, wheel build, and normal runtime state.
@@ -112,8 +112,8 @@ if ! "$VENV/bin/python" -m pip --version >/dev/null 2>&1; then
     rm -f "$VENV/get-pip.py"
 fi
 
-# --- 3. Install dronesuit ----------------------------------------------------
-say "Installing dronesuit${EXTRAS} into .venv"
+# --- 3. Install dronestrata ----------------------------------------------------
+say "Installing dronestrata${EXTRAS} into .venv"
 "$VENV/bin/python" -m pip install --quiet --disable-pip-version-check --no-cache-dir ".${EXTRAS:+$EXTRAS}" \
     || fail "Python package installation failed. Check the network connection and the messages above, then re-run this command."
 
@@ -124,14 +124,14 @@ trap 'rm -rf "$VERIFY_DIR"' EXIT
 cd "$VERIFY_DIR"
 PYTHONPATH="" "$VENV/bin/python" -P - <<PYEOF
 from pathlib import Path
-import dronesuit
-from dronesuit.dependency_doctor import dependency_status
-from dronesuit.paths import DEFAULT_PROFILE_PATH, LEGACY_ORTHO_ROOT, LEGACY_PLANNER_WEB, SUITE_WEB
+import dronestrata
+from dronestrata.dependency_doctor import dependency_status
+from dronestrata.paths import DEFAULT_PROFILE_PATH, LEGACY_ORTHO_ROOT, LEGACY_PLANNER_WEB, SUITE_WEB
 
 venv = Path("$VENV").resolve()
-module_path = Path(dronesuit.__file__).resolve()
+module_path = Path(dronestrata.__file__).resolve()
 if not module_path.is_relative_to(venv):
-    raise SystemExit(f"Wheel verification imported dronesuit from {module_path}, not the private environment {venv}.")
+    raise SystemExit(f"Wheel verification imported dronestrata from {module_path}, not the private environment {venv}.")
 
 required_assets = [
     SUITE_WEB / "index.html",

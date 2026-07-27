@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from dronesuit.flight_package import FlightPackageService, demo_flight_payload
+from dronestrata.flight_package import FlightPackageService, demo_flight_payload
 from mission_planner.generators import manual_waypoint_path
 from mission_planner.kmz import build_kmz_bytes, sha256_data
 from mission_planner.models import (

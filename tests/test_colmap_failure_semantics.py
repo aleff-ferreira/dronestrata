@@ -6,8 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from dronesuit import colmap_engine, georeference, hardware
-from dronesuit.photo_map_engine import MapBuildManager, config_from_payload
+from dronestrata import colmap_engine, georeference, hardware
+from dronestrata.photo_map_engine import MapBuildManager, config_from_payload
 
 
 def _gpu_option(command: list[str], option: str) -> str:
@@ -129,7 +129,7 @@ def test_georeference_error_retains_original_code_context_and_evidence_paths(tmp
 
     failure = colmap_engine._unexpected_pipeline_failure(error, run_dir=tmp_path)
 
-    assert failure["schema"] == "dronesuit.pipeline-failure/v1"
+    assert failure["schema"] == "dronestrata.pipeline-failure/v1"
     assert failure["status"] == "action_required"
     assert failure["category"] == "georeference"
     assert failure["stage"] == "georeference"
@@ -186,7 +186,7 @@ def test_run_emits_original_georeference_failure_instead_of_generic_runtime_erro
         colmap_engine,
         "_resolve_cuda_routing",
         lambda: {
-            "schema": "dronesuit.cuda-routing/v1",
+            "schema": "dronestrata.cuda-routing/v1",
             "status": "selected",
             "source": "test",
             "operator_override": False,
@@ -199,7 +199,7 @@ def test_run_emits_original_georeference_failure_instead_of_generic_runtime_erro
 
     def fail_preflight(_paths, evidence_path):
         colmap_engine._write_json_atomic(evidence_path, {
-            "schema": "dronesuit.georeference-preflight/v1",
+            "schema": "dronestrata.georeference-preflight/v1",
             "ok": False,
             "status": "failed",
             "failure": error.to_json(),

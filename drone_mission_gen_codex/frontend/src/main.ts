@@ -60,7 +60,7 @@ import {
 } from "./ui/location";
 
 // ============================================================ DOM
-const dronesuitIconUrl = new URL("./assets/dronesuit_icon.png", import.meta.url).href;
+const dronestrataIconUrl = new URL("./assets/dronestrata_icon.png", import.meta.url).href;
 const root = document.querySelector<HTMLDivElement>("#app")!;
 root.innerHTML = `
   <div class="appShell" role="application">
@@ -73,9 +73,9 @@ root.innerHTML = `
     </div>
 
     <div class="topBar">
-      <div class="brandPill" role="img" aria-label="dronesuit Flight Planner" title="dronesuit Flight Planner for Mini 5 Pro">
-        <span class="brandMark" aria-hidden="true"><img src="${dronesuitIconUrl}" alt="" width="512" height="512" /></span>
-        <span class="brandText"><strong>dronesuit</strong><small>Flight planner</small></span>
+      <div class="brandPill" role="img" aria-label="dronestrata Flight Planner" title="dronestrata Flight Planner for Mini 5 Pro">
+        <span class="brandMark" aria-hidden="true"><img src="${dronestrataIconUrl}" alt="" width="512" height="512" /></span>
+        <span class="brandText"><strong>dronestrata</strong><small>Flight planner</small></span>
       </div>
 
       <div class="searchPanel" id="searchPanel">
@@ -991,13 +991,13 @@ document.getElementById("moreBtn")!.addEventListener("click", () => {
         ]
       },
       {
-        title: "About dronesuit",
+        title: "About dronestrata",
         items: [
           {
             label: "Free software - AGPL-3.0-or-later",
             sub: "Source code and license on GitHub",
             icon: "◆",
-            action: () => { window.open("https://github.com/aleff-ferreira/dronesuit", "_blank", "noopener"); }
+            action: () => { window.open("https://github.com/aleff-ferreira/dronestrata", "_blank", "noopener"); }
           },
           {
             label: "Third-party notices",
@@ -1054,7 +1054,7 @@ window.addEventListener("online", () => {
 });
 window.addEventListener("message", (event) => {
   if (event.origin !== window.location.origin || event.source !== window.parent) return;
-  if (event.data?.type !== "dronesuit:planner-visibility" || typeof event.data.visible !== "boolean") return;
+  if (event.data?.type !== "dronestrata:planner-visibility" || typeof event.data.visible !== "boolean") return;
   plannerActive = event.data.visible;
   if (plannerActive) {
     window.requestAnimationFrame(() => {
@@ -1249,8 +1249,8 @@ function openInstallRootBrowser(): void {
     <div class="modalCard serverPathPicker" role="dialog" aria-modal="true" aria-labelledby="serverPathPickerTitle">
       <div class="modalHeader">
         <div>
-          <h2 id="serverPathPickerTitle" class="modalTitle">Choose waypoint folder visible to DroneSuite</h2>
-          <p class="modalSubtitle">Find a server-visible waypoint folder, or select a Windows Android MTP phone folder that DroneSuite can stage and copy back through the Windows bridge.</p>
+          <h2 id="serverPathPickerTitle" class="modalTitle">Choose waypoint folder visible to DroneStrata</h2>
+          <p class="modalSubtitle">Find a server-visible waypoint folder, or select a Windows Android MTP phone folder that DroneStrata can stage and copy back through the Windows bridge.</p>
         </div>
         <button class="modalClose" id="serverPathPickerClose" aria-label="Close">x</button>
       </div>
@@ -1323,7 +1323,7 @@ async function loadServerPath(path: string): Promise<void> {
   const message = overlay.querySelector<HTMLDivElement>("#serverPathPickerMessage")!;
   if (looksLikeWindowsMtpPath(path)) {
     input.value = path.trim();
-    message.textContent = "Windows MTP bridge path selected. Click Use current folder to scan it; DroneSuite will stage and verify it automatically.";
+    message.textContent = "Windows MTP bridge path selected. Click Use current folder to scan it; DroneStrata will stage and verify it automatically.";
     return;
   }
   const normalizedPath = normalizeInstallRootInput(path);
@@ -1415,7 +1415,7 @@ async function discoverInstallRoots(): Promise<void> {
 function prepareInstallRootBeforeServerCall(): boolean {
   const raw = state.installTool.waypointRoot;
   if (looksLikeWindowsMtpPath(raw)) {
-    showToast("Using Windows MTP bridge: DroneSuite will stage the phone waypoint folder before scanning.");
+    showToast("Using Windows MTP bridge: DroneStrata will stage the phone waypoint folder before scanning.");
     return false;
   }
   const normalized = normalizeInstallRootInput(raw);
@@ -1441,20 +1441,20 @@ function showMtpPathGuidance(rawPath: string): void {
       <div class="modalHeader">
         <div>
           <h2 id="mtpPathGuidanceTitle" class="modalTitle">Android phone folder is not visible to WSL</h2>
-          <p class="modalSubtitle">This is a Windows Portable Device/MTP path. DroneSuite can bridge it through Windows when PowerShell can see the phone.</p>
+          <p class="modalSubtitle">This is a Windows Portable Device/MTP path. DroneStrata can bridge it through Windows when PowerShell can see the phone.</p>
         </div>
         <button class="modalClose" id="mtpPathGuidanceClose" aria-label="Close">x</button>
       </div>
       <div class="modalBody">
         <div class="reportPlain compact">
           <p><strong>Path pasted:</strong> <code>${esc(displayPath)}</code></p>
-          <p>DroneSuite will copy the phone waypoint folder into a Windows staging folder, run the normal dry-run/apply/verification there, then copy changed mission files back to the phone through Windows MTP.</p>
+          <p>DroneStrata will copy the phone waypoint folder into a Windows staging folder, run the normal dry-run/apply/verification there, then copy changed mission files back to the phone through Windows MTP.</p>
         </div>
         <ol class="mtpSteps">
           <li>Keep the phone unlocked and set USB mode to file transfer.</li>
           <li>Paste this MTP path in the waypoint folder field.</li>
           <li>Run <strong>Detect storage</strong> or <strong>Dry run</strong>. The report will show the staging path and MTP bridge status.</li>
-          <li>Run <strong>Apply verified plan</strong>. DroneSuite updates the staged copy, copies the changed files back, and re-checks the phone copy. MTP cannot provide a restorable rollback backup.</li>
+          <li>Run <strong>Apply verified plan</strong>. DroneStrata updates the staged copy, copies the changed files back, and re-checks the phone copy. MTP cannot provide a restorable rollback backup.</li>
         </ol>
         <div class="tinyHint strongHint">If Windows stops exposing the phone to PowerShell, fall back to copying the waypoint folder to <code>/mnt/c/...</code>. The bridge never edits DJI capability files.</div>
         <div class="modalActions">

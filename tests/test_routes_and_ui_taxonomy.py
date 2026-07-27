@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from dronesuit.app_server import PRIMARY_ROUTES
+from dronestrata.app_server import PRIMARY_ROUTES
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -23,7 +23,7 @@ def test_primary_routes_use_native_lifecycle_names() -> None:
     assert "/api/map/command-plan" in all_routes
     assert "/api/dji-fly/preview-load" in all_routes
     assert "/api/package/export" in all_routes
-    assert "/media/dronesuit_icon.png" in PRIMARY_ROUTES["GET"]
+    assert "/media/dronestrata_icon.png" in PRIMARY_ROUTES["GET"]
     assert "/media/orthomosaic-canopy.png" in PRIMARY_ROUTES["GET"]
     assert "/api/micmac/plan" not in all_routes
     assert "/api/dataset/analyze" not in all_routes
@@ -31,16 +31,16 @@ def test_primary_routes_use_native_lifecycle_names() -> None:
 
 
 def test_main_ui_media_route_is_exactly_allowlisted() -> None:
-    server = (ROOT / "dronesuit" / "app_server.py").read_text(encoding="utf-8")
+    server = (ROOT / "dronestrata" / "app_server.py").read_text(encoding="utf-8")
 
-    assert 'parsed.path == "/media/dronesuit_icon.png"' in server
+    assert 'parsed.path == "/media/dronestrata_icon.png"' in server
     assert 'parsed.path == "/media/orthomosaic-canopy.png"' in server
     assert 'parsed.path.startswith("/media/")' not in server
 
 
 def test_native_ui_does_not_use_old_primary_labels_or_routes() -> None:
-    index = (ROOT / "dronesuit" / "web" / "index.html").read_text(encoding="utf-8")
-    script = (ROOT / "dronesuit" / "web" / "app.js").read_text(encoding="utf-8")
+    index = (ROOT / "dronestrata" / "web" / "index.html").read_text(encoding="utf-8")
+    script = (ROOT / "dronestrata" / "web" / "app.js").read_text(encoding="utf-8")
     combined = index + "\n" + script
 
     for label in [
@@ -63,8 +63,8 @@ def test_native_ui_does_not_use_old_primary_labels_or_routes() -> None:
 
 
 def test_native_ui_exposes_independent_task_modes() -> None:
-    index = (ROOT / "dronesuit" / "web" / "index.html").read_text(encoding="utf-8")
-    script = (ROOT / "dronesuit" / "web" / "app.js").read_text(encoding="utf-8")
+    index = (ROOT / "dronestrata" / "web" / "index.html").read_text(encoding="utf-8")
+    script = (ROOT / "dronestrata" / "web" / "app.js").read_text(encoding="utf-8")
     combined = index + "\n" + script
 
     for label in ["Mission Only", "Orthomosaic Only", "Full Workflow"]:
@@ -78,8 +78,8 @@ def test_native_ui_exposes_independent_task_modes() -> None:
 
 
 def test_native_ui_explains_remote_and_browser_file_sources() -> None:
-    index = (ROOT / "dronesuit" / "web" / "index.html").read_text(encoding="utf-8")
-    script = (ROOT / "dronesuit" / "web" / "app.js").read_text(encoding="utf-8")
+    index = (ROOT / "dronestrata" / "web" / "index.html").read_text(encoding="utf-8")
+    script = (ROOT / "dronestrata" / "web" / "app.js").read_text(encoding="utf-8")
 
     for text in [
         "Browse server",
@@ -105,8 +105,8 @@ def test_native_ui_explains_remote_and_browser_file_sources() -> None:
 
 
 def test_native_ui_exposes_capture_success_without_requiring_mission_design() -> None:
-    index = (ROOT / "dronesuit" / "web" / "index.html").read_text(encoding="utf-8")
-    script = (ROOT / "dronesuit" / "web" / "app.js").read_text(encoding="utf-8")
+    index = (ROOT / "dronestrata" / "web" / "index.html").read_text(encoding="utf-8")
+    script = (ROOT / "dronestrata" / "web" / "app.js").read_text(encoding="utf-8")
     combined = index + "\n" + script
 
     assert "Compare against a planned mission" in index

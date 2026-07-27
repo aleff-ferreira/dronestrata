@@ -112,7 +112,7 @@ def build_parser() -> argparse.ArgumentParser:
     install.add_argument("--confirm", action="store_true", help="Required after reviewing hashes/backups and matching filename.")
     install.set_defaults(func=cmd_install)
 
-    serve = sub.add_parser("serve", help="Show the migration path to the paired dronesuit UI.")
+    serve = sub.add_parser("serve", help="Show the migration path to the paired dronestrata UI.")
     serve.add_argument("--profile", required=True)
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8765)

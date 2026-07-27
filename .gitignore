@@ -11,10 +11,12 @@ dist/
 **/playwright-report/
 
 # Runtime state and generated artifacts
-.dronesuit_ops/
-.dronesuit_tools/
-.dronesuit_runtime/*
-!.dronesuit_runtime/start_server.py
+.dronestrata_ops/
+.dronestrata_tools/
+# The no-slash form also covers the local compatibility symlink.
+.dronestrata_tools
+.dronestrata_runtime/*
+!.dronestrata_runtime/start_server.py
 mm3d-LogFile.txt
 
 # Node (legacy planner frontend source)
@@ -25,16 +27,16 @@ drone_mission_gen_codex/frontend/node_modules/
 *Zone.Identifier
 ChatGPT Image*
 
-# Icon master lives in dronesuit/web/media/ and frontend/src/assets/ only
-/dronesuit_icon.png
+# Icon master lives in dronestrata/web/media/ and frontend/src/assets/ only
+/dronestrata_icon.png
 
 # Private survey data and local reference material (never publish)
 references/
 orthophotos_*/
 drone_mission_gen_codex/waypoint/
 drone_mission_gen_codex/flightplan/
-.dronesuit_runtime/operation_log.jsonl
-.dronesuit_runtime/uploads/
+.dronestrata_runtime/operation_log.jsonl
+.dronestrata_runtime/uploads/
 
 # Vendored MicMac tree (2.3 GB; install separately - see README "Engines")
 orthoGEN/micmac/
@@ -43,3 +45,13 @@ orthoGEN/runs/
 
 # MicMac crash dumps
 MM-Error-*.txt
+
+# Pre-rename (dronesuit) runtime state kept as on-disk compatibility bridges:
+# .dronesuit_tools stays physical so managed conda envs keep valid shebangs.
+.dronesuit_tools/
+.dronesuit_ops
+.dronesuit_data/
+
+# Survey ground-truth reference data (LiDAR clouds, professional ortho, CAD):
+# multi-GB local evidence, never repository content.
+reference_orthomosaic_and_lidar/

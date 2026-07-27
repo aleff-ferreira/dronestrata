@@ -154,7 +154,7 @@ def _segmented_instructions_html(manifest: dict[str, object]) -> str:
     <li>Copy or import the KMZ files from the <strong>missions</strong> folder into DJI Fly in numeric order.</li>
     <li>Open each mission in DJI Fly and inspect route, altitude, speed, RTH, gimbal, and every Take Photo action before flight.</li>
     <li>Fly the parts in order. Battery swaps between parts are expected.</li>
-    <li>Process the complete photo folder together in DroneSuite Build Map.</li>
+    <li>Process the complete photo folder together in DroneStrata Build Map.</li>
   </ol>
   <table>
     <thead><tr><th>Order</th><th>KMZ</th><th>Waypoints</th><th>Take Photo</th><th>SHA-256</th></tr></thead>
@@ -212,7 +212,7 @@ def build_segmented_export_bundle(
         segment_entries.append(entry)
         rendered.append((kmz_path, mission, report, manifest, kmz))
     set_manifest: dict[str, object] = {
-        "tool": "dronesuit",
+        "tool": "dronestrata",
         "manifest_version": 1,
         "mission_set_type": "segmented_wpml_stop_and_shoot",
         "profile_name": profile.profile_name,
@@ -225,7 +225,7 @@ def build_segmented_export_bundle(
             "Fly the numbered KMZ missions in order.",
             "All photos belong to one orthomosaic dataset; battery swaps between mission parts are normal.",
             "Open each segment in DJI Fly and inspect waypoint count, altitude, speed, gimbal angle, camera settings, and Take Photo actions before flight.",
-            "Process the complete photo set together in DroneSuite Build Map.",
+            "Process the complete photo set together in DroneStrata Build Map.",
         ],
         "user_acknowledgements": user_acknowledgements,
         "obstacle_avoidance": obstacle_avoidance,

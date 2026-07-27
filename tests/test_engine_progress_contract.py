@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from dronesuit import colmap_engine, odm_engine, photo_map_engine
+from dronestrata import colmap_engine, odm_engine, photo_map_engine
 
 
 def test_colmap_canonical_progress_keys_match_orchestrator_contract() -> None:
@@ -93,7 +93,10 @@ def test_aliked_recovery_uses_the_refinement_progress_stage() -> None:
     assert recovery.count('progress_stage="refine_alignment"') == 3
 
     orchestration = source[source.index("needs_aliked_recovery = ("):source.index("all_candidates.sort", source.index("needs_aliked_recovery = (") + 1)]
-    assert orchestration.count('"stage": "refine_alignment"') == 2
+    # Two emissions belong to ALIKED orchestration; the GPS-prior alignment
+    # refinement block that follows it reuses the same canonical stage for
+    # its status and containment yields.
+    assert orchestration.count('"stage": "refine_alignment"') == 4
 
 
 def test_odm_log_phase_decoder_is_monotonic() -> None:

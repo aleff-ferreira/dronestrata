@@ -11,12 +11,12 @@ import pytest
 import numpy as np
 from PIL import Image, TiffImagePlugin
 
-from dronesuit import orthorectify
-from dronesuit.product_contract import build_product_contract, validate_raster
+from dronestrata import orthorectify
+from dronestrata.product_contract import build_product_contract, validate_raster
 
 
-GDAL_PYTHON = Path(".dronesuit_tools/env_colmap/bin/python").resolve()
-GDALINFO = Path(".dronesuit_tools/env_colmap/bin/gdalinfo").resolve()
+GDAL_PYTHON = Path(".dronestrata_tools/env_colmap/bin/python").resolve()
+GDALINFO = Path(".dronestrata_tools/env_colmap/bin/gdalinfo").resolve()
 
 
 def _managed_gdal_env() -> dict[str, str]:
@@ -30,7 +30,7 @@ def _managed_gdal_env() -> dict[str, str]:
 
 def _manifest(path: Path, *, status: str = "accepted", ok: bool = True) -> Path:
     path.write_text(json.dumps({
-        "schema": "dronesuit.georeference/v1",
+        "schema": "dronestrata.georeference/v1",
         "status": status,
         "ok": ok,
         "epsg": 32720,
@@ -333,7 +333,7 @@ from osgeo import gdal
 import json
 import numpy as np
 import sys
-from dronesuit import orthorectify
+from dronestrata import orthorectify
 
 path = sys.argv[1]
 dataset = gdal.GetDriverByName("GTiff").Create(path, 3, 2, 1, gdal.GDT_Float32)
@@ -658,7 +658,7 @@ def test_unaccepted_or_incomplete_georef_manifest_fails_closed(tmp_path: Path) -
 
     missing_anchor = tmp_path / "missing-anchor.json"
     missing_anchor.write_text(json.dumps({
-        "schema": "dronesuit.georeference/v1",
+        "schema": "dronestrata.georeference/v1",
         "status": "accepted",
         "ok": True,
         "epsg": 32720,
@@ -839,8 +839,8 @@ ortho = driver.Create(ortho_path, 12, 8, 4, gdal.GDT_Byte, options=["TILED=YES",
 ortho.SetGeoTransform(gt)
 ortho.SetProjection(wkt)
 ortho.SetMetadataItem("AREA_OR_POINT", "Area")
-ortho.SetMetadataItem("DRONESUIT_NODATA_MODE", "ALPHA")
-ortho.SetMetadataItem("DRONESUIT_ALPHA_NODATA_VALUE", "0")
+ortho.SetMetadataItem("DRONESTRATA_NODATA_MODE", "ALPHA")
+ortho.SetMetadataItem("DRONESTRATA_ALPHA_NODATA_VALUE", "0")
 for index, interpretation in enumerate((gdal.GCI_RedBand, gdal.GCI_GreenBand, gdal.GCI_BlueBand), 1):
     band = ortho.GetRasterBand(index)
     band.Fill(index * 30)
@@ -939,7 +939,7 @@ open(wkt_path, "w", encoding="utf-8").write(srs.ExportToWkt())
     )
     georef = tmp_path / "georef.json"
     georef.write_text(json.dumps({
-        "schema": "dronesuit.georeference/v1",
+        "schema": "dronestrata.georeference/v1",
         "status": "accepted",
         "ok": True,
         "epsg": 32720,

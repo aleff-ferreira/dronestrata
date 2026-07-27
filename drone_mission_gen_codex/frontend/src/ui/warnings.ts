@@ -219,7 +219,7 @@ const TRANSLATIONS: Record<string, Omit<FriendlyWarning, "id" | "raw" | "categor
   "automatic-capture-segmented-mission-set": {
     severity: "good",
     title: "Automatic capture will be split",
-    detail: "DroneSuite will export several DJI Fly missions with overlapping handoff points so every Take Photo action stays under the waypoint limit.",
+    detail: "DroneStrata will export several DJI Fly missions with overlapping handoff points so every Take Photo action stays under the waypoint limit.",
     why: "DJI Fly can reject one oversized stop-and-shoot mission. Segmenting keeps automatic photo capture deterministic without forcing manual interval shooting.",
     actions: [
       { label: "Review export", action: "focus-export", primary: true },

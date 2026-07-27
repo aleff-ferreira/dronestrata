@@ -82,7 +82,7 @@ validation passes.
 cd .. && ./start.sh
 ```
 
-Open `http://127.0.0.1:8877`. The planner is embedded in the paired dronesuit operator workflow:
+Open `http://127.0.0.1:8877`. The planner is embedded in the paired dronestrata operator workflow:
 top mission actions, left drawing palette, full-screen map, right guided wizard,
 bottom mission summary/table/validation/profile drawer, and a persistent
 validation badge.

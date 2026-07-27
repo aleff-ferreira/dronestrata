@@ -126,3 +126,17 @@ def test_prebuilt_route_accepts_frontend_extra_stats_fields() -> None:
     )
     assert mission.stats is not None
     assert mission.stats.estimated_image_count == 4
+
+
+def test_single_orientation_grid_carries_calibration_advisory(fake_profile) -> None:
+    from mission_planner import generators
+
+    settings = MissionSettings(name="grid", altitude_m=60, speed_mps=4)
+    square = [Point(0.0, 0.0, 60), Point(0.0, 0.002, 60), Point(0.002, 0.002, 60), Point(0.002, 0.0, 60)]
+    grid = generators.polygon_grid_mapping(square, settings, fake_profile)
+    codes = {issue.code for issue in validate_mission(grid, fake_profile).issues}
+    assert "single-orientation-calibration-risk" in codes
+
+    crosshatch = generators.crosshatch_grid_mapping(square, settings, fake_profile)
+    codes = {issue.code for issue in validate_mission(crosshatch, fake_profile).issues}
+    assert "single-orientation-calibration-risk" not in codes

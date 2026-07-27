@@ -5,7 +5,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-WEB = ROOT / "dronesuit" / "web"
+WEB = ROOT / "dronestrata" / "web"
 
 
 def _sources() -> tuple[str, str, str]:
@@ -40,7 +40,7 @@ def test_legacy_fictional_percent_and_eta_are_withheld() -> None:
     _, script, _ = _sources()
 
     progress = script[script.index("function renderProgress(status)"):script.index("function engineEvidenceSignature")]
-    assert 'progress.schema === "dronesuit.build-progress/v2"' in progress
+    assert 'progress.schema === "dronestrata.build-progress/v2"' in progress
     assert 'status.running ? "In progress"' in progress
     assert 'status.running ? "Time remaining unavailable"' in progress
     assert '"Legacy estimate withheld"' in script

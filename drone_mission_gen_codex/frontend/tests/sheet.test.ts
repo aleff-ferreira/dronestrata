@@ -165,7 +165,7 @@ describe("Sheet capture workflow", () => {
     expect(text).toContain("Export KMZ with advisory report");
     expect(text).toContain("How to load this mission in DJI Fly");
     expect(text).toContain("Install generated mission into DJI Fly");
-    expect(text).toContain("Phone is connected to Windows while DroneSuite runs in WSL");
+    expect(text).toContain("Phone is connected to Windows while DroneStrata runs in WSL");
     expect(text).toContain("Browse server path");
     expect(text).toContain("Operator's phone");
     expect(text).toContain("Portable Device/MTP");

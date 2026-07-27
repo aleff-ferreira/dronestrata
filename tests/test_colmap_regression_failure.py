@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from dronesuit import colmap_engine
+from dronestrata import colmap_engine
 
 
 def _metrics(*, regressed: bool = False) -> dict[str, object]:
@@ -34,7 +34,7 @@ def _process_failure(
     command = [
         "/managed/python",
         "-m",
-        "dronesuit.ortho_regression",
+        "dronestrata.ortho_regression",
         "--baseline",
         str(baseline),
         "--candidate",
@@ -117,7 +117,7 @@ def test_regression_translation_is_limited_to_the_exact_gate(tmp_path: Path) -> 
     process = colmap_engine.ExternalProcessFailure(
         "Some other Python stage",
         1,
-        ["python", "-m", "dronesuit.ortho_regression", "--baseline", str(baseline), "--candidate", str(candidate)],
+        ["python", "-m", "dronestrata.ortho_regression", "--baseline", str(baseline), "--candidate", str(candidate)],
         ["failed"],
         progress_stage="build_orthomosaic",
     )
@@ -140,7 +140,7 @@ def test_invalid_regression_evidence_is_not_labeled_as_measured_regression(tmp_p
     command = [
         "python",
         "-m",
-        "dronesuit.ortho_regression",
+        "dronestrata.ortho_regression",
         "--baseline",
         str(baseline),
         "--candidate",
@@ -249,7 +249,7 @@ def test_rasterize_raises_typed_regression_without_publishing(tmp_path: Path, mo
             dsm_out=dsm,
             prepared_model_txt=model,
             prepared_crop_contract={
-                "schema": "dronesuit.dense-crop/v1",
+                "schema": "dronestrata.dense-crop/v1",
                 "pdal_bounds": "([-10,10],[-10,10],[-20,0])",
             },
             dsm_fill_distance_m=6.0,

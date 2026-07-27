@@ -11,9 +11,9 @@ from pathlib import Path
 import pytest
 from PIL import Image, TiffImagePlugin
 
-from dronesuit import product_contract
-from dronesuit.incident_audit import AUDIT_SCHEMA, supersede_fragmented_contract
-from dronesuit.product_contract import (
+from dronestrata import product_contract
+from dronestrata.incident_audit import AUDIT_SCHEMA, supersede_fragmented_contract
+from dronestrata.product_contract import (
     QA_REQUIRED_METRICS,
     build_product_contract,
     commit_product_directory,
@@ -80,12 +80,12 @@ def _attach_companion_bundle(contract: dict, root: Path, *, metric_version: str)
         "source_orthomosaic_sha256": contract["artifacts"]["ortho"]["content_sha256"],
     }
     contract["bundle"] = {
-        "schema": "dronesuit.product-bundle/v1",
+        "schema": "dronestrata.product-bundle/v1",
         "run_id": contract["run_id"],
         "source_orthomosaic_sha256": contract["artifacts"]["ortho"]["content_sha256"],
         "metric_definition_version": metric_version,
         "preview_render_contract": {
-            "schema": "dronesuit.preview-render-contract/v1",
+            "schema": "dronestrata.preview-render-contract/v1",
             "source_orthomosaic_sha256": contract["artifacts"]["ortho"]["content_sha256"],
             "preview_content_sha256": companions["preview"]["content_sha256"],
             "dimensions_px": [preview_image.width, preview_image.height],
@@ -218,7 +218,7 @@ def test_product_inspector_capture_is_guarded_and_cancellable(monkeypatch: pytes
         timer.cancel()
         timer.join()
 
-    assert launched and getattr(launched[0], "_dronesuit_guarded", False) is (sys.platform != "win32")
+    assert launched and getattr(launched[0], "_dronestrata_guarded", False) is (sys.platform != "win32")
     assert time.monotonic() - started < 5
 
 

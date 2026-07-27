@@ -114,7 +114,7 @@ def _probe_mission(name: str, profile: CompatibilityProfile, origin: Point, *, a
     points = _probe_points(origin, altitude_m)
     settings = MissionSettings(
         name=name,
-        author="dronesuit-capability-probe",
+        author="dronestrata-capability-probe",
         mission_type="manual",
         altitude_m=altitude_m,
         speed_mps=speed_mps,
@@ -142,7 +142,7 @@ def _probe_mission(name: str, profile: CompatibilityProfile, origin: Point, *, a
         )
         for index, point in enumerate(points)
     ]
-    return MissionPlan(settings=settings, waypoints=waypoints, source="dronesuit_device_capability_probe")
+    return MissionPlan(settings=settings, waypoints=waypoints, source="dronestrata_device_capability_probe")
 
 
 def _with_interval_trigger(kmz: bytes, trigger_type: str, trigger_param: float) -> bytes:
@@ -183,7 +183,7 @@ def _readme_html(manifest: dict[str, Any]) -> str:
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <title>DroneSuite Device Capability Probe</title>
+  <title>DroneStrata Device Capability Probe</title>
   <style>
     body {{ font-family: system-ui, -apple-system, Segoe UI, sans-serif; max-width: 920px; margin: 32px auto; padding: 0 18px; line-height: 1.5; color: #17201b; }}
     table {{ border-collapse: collapse; width: 100%; margin-top: 18px; }}
@@ -199,7 +199,7 @@ def _readme_html(manifest: dict[str, Any]) -> str:
   <ol>
     <li>Import or load the numbered KMZ files one at a time in DJI Fly.</li>
     <li>For each probe, record whether DJI Fly opens it, preserves the camera action, shows the gimbal command, or rejects the route.</li>
-    <li>After DJI Fly saves any accepted probe, analyze the full waypoint folder again in DroneSuite.</li>
+    <li>After DJI Fly saves any accepted probe, analyze the full waypoint folder again in DroneStrata.</li>
     <li>Use the normal mission export only after support is verified from DJI Fly behavior.</li>
   </ol>
   <table>
@@ -281,7 +281,7 @@ def build_capability_probe_package(
                 "kmz_sha256": sha256_data(kmz),
             })
         manifest: dict[str, Any] = {
-            "tool": "dronesuit",
+            "tool": "dronestrata",
             "manifest_version": 1,
             "package_type": "device_capability_probe",
             "created_at": datetime.now(timezone.utc).isoformat(),

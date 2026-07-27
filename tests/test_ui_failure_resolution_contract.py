@@ -5,8 +5,8 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = (ROOT / "dronesuit" / "web" / "app.js").read_text(encoding="utf-8")
-STYLES = (ROOT / "dronesuit" / "web" / "styles.css").read_text(encoding="utf-8")
+SCRIPT = (ROOT / "dronestrata" / "web" / "app.js").read_text(encoding="utf-8")
+STYLES = (ROOT / "dronestrata" / "web" / "styles.css").read_text(encoding="utf-8")
 
 
 def _section(start: str, end: str) -> str:
@@ -96,6 +96,26 @@ def test_coverage_recovery_evidence_uses_decision_first_actual_payload_shape() -
     assert "[object Object]" not in SCRIPT
 
 
+def test_targeted_infill_is_last_resort_and_renders_a_numeric_estimate() -> None:
+    helpers = _section("function targetedInfillPlanFor", "function completeMapCandidateExists")
+    recovery = _section("function recoveryActionNotes", "function renderProduct")
+    qa_recovery = _section("function qaFailureRecoveryDescription", "function renderQa")
+
+    assert "source.targeted_infill_plan" in helpers
+    assert "source.software_recovery" in helpers
+    assert '["available", "in_progress"]' in helpers
+    assert "measurement.targeted_infill_plan" in helpers
+    assert "context.targeted_infill_plan" in helpers
+    assert "additional photos" in helpers
+    assert "min capture" in helpers
+    assert "battery segment" in helpers
+    assert "mapped gap" in helpers
+    assert 'add("Targeted infill"' in helpers
+    assert 'add("Flight decision"' in helpers
+    assert "only after saved-depth repair and justified rebuild recovery are exhausted" in recovery
+    assert "Targeted infill is available only after software recovery is exhausted" in qa_recovery
+
+
 def test_coverage_recovery_operator_action_is_rendered_as_preflight_stop() -> None:
     preflight = _section("function rasterPreflightStopped", "function recoveryActionNotes")
 
@@ -145,7 +165,7 @@ def test_dsm_fill_recovery_is_confirmed_and_attempt_scoped() -> None:
 
 
 def test_dsm_fill_action_keeps_generic_recovery_choices_visible() -> None:
-    index = (ROOT / "dronesuit" / "web" / "index.html").read_text(encoding="utf-8")
+    index = (ROOT / "dronestrata" / "web" / "index.html").read_text(encoding="utf-8")
     render = _section("function renderPipelineFailure", "function renderProduct")
     listeners = _section("function bindEvents", "bootstrap();")
 
@@ -169,16 +189,31 @@ def test_mobile_build_status_cannot_widen_the_page() -> None:
     assert ".bandHeading > .buildControls" in mobile
     assert ".buildControls { min-width: 0; }" in mobile
     assert "overflow-wrap: anywhere;" in mobile
+    assert ".topbar { position: relative;" in mobile
+    assert ".diagnosticianSection { scroll-margin-block: 16px 70px; }" in mobile
 
 
 def test_qa_exception_action_truthfully_starts_a_full_rebuild() -> None:
     qa = _section("function renderQa", "function mergeFailures")
+    recovery = _section("function qaFailureRecoveryDescription", "function renderQa")
     dialog = _section("function openQaOverride", "async function submitQaOverride")
     submit = _section("async function submitQaOverride", "function openExportDialog")
 
-    assert "No complete map candidate exists" in qa
+    assert "No complete map candidate exists" in recovery
     assert "Rebuild with exception" in qa
     assert "This does not publish the stopped run" in dialog
     assert "alignment, georeferencing, dense reconstruction, DSM, orthomosaic, and QA all run again" in dialog
     assert "Record exception and rebuild" in dialog
     assert "await retryRun(run.run_id);" in submit
+
+
+def test_rejected_qa_product_exposes_the_local_diagnostician() -> None:
+    selector = _section("function diagnosticIssueFor", "function retryAllowedFor")
+    product = _section("function renderProduct", "function renderQa")
+
+    assert '["rejected", "invalid", "unreferenced"].includes(productStatus)' in selector
+    assert "status.qa_failures || []" in selector
+    assert "run.qa_failures || []" in selector
+    assert 'schema: "dronestrata.diagnostic-issue/v1"' in selector
+    assert "diagnosticIssueFor(productStatus, pipelineFailure, status, run, product)" in product
+    assert "renderDiagnostician(status, run, diagnosticIssue)" in product

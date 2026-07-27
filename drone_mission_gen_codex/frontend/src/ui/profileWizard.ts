@@ -282,7 +282,7 @@ export class ProfileWizard {
       this.render();
     } catch (err) {
       this.error = {
-        message: `Could not reach the paired dronesuit backend: ${(err as Error).message}. Start it with \`./start.sh\` and try again.`
+        message: `Could not reach the paired dronestrata backend: ${(err as Error).message}. Start it with \`./start.sh\` and try again.`
       };
       this.state = "error";
       this.render();

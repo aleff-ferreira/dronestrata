@@ -1,22 +1,22 @@
 # Commercial licensing
 
-dronesuit is dual-licensed.
+dronestrata is dual-licensed.
 
 ## Free under AGPL-3.0-or-later
 
-For everyone, dronesuit is available under the terms of the
+For everyone, dronestrata is available under the terms of the
 [GNU Affero General Public License, version 3 or later](LICENSE). You can use,
 study, modify, and share it freely, including commercially, as long as you meet
-the AGPL conditions. In particular, if you distribute dronesuit or offer a
-modified dronesuit to users over a network, you must offer those users the
+the AGPL conditions. In particular, if you distribute dronestrata or offer a
+modified dronestrata to users over a network, you must offer those users the
 complete corresponding source of your version under the same license.
 
 ## Commercial license
 
 If the AGPL conditions do not fit your product or organization — for example:
 
-- embedding dronesuit in a proprietary or closed-source product,
-- offering dronesuit-based functionality as a service without publishing your
+- embedding dronestrata in a proprietary or closed-source product,
+- offering dronestrata-based functionality as a service without publishing your
   modifications, or
 - distribution terms that your legal or procurement policies cannot reconcile
   with the AGPL,

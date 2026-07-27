@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from dronesuit import photo_map_engine
+from dronestrata import photo_map_engine
 from orthoGEN import pipeline as micmac_pipeline
 
 

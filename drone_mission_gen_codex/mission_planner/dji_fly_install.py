@@ -25,8 +25,8 @@ from .wpml import photo_actions_enabled
 DJI_WAYPOINT_RELATIVE = Path("Android/data/dji.go.v5/files/waypoint")
 BACKUP_DIR_NAME = ".mission_planner_backups"
 BACKUP_MANIFEST_NAME = "backup_manifest.json"
-PREIMAGE_SCHEMA = "dronesuit.dji-preimage.v1"
-BACKUP_SCHEMA = "dronesuit.dji-backup.v1"
+PREIMAGE_SCHEMA = "dronestrata.dji-preimage.v1"
+BACKUP_SCHEMA = "dronestrata.dji-backup.v1"
 
 _ROOT_LOCKS: dict[str, threading.RLock] = {}
 _ROOT_LOCKS_GUARD = threading.Lock()
@@ -124,7 +124,7 @@ def _lock_directory() -> Path:
         os.environ.get("USERNAME") or os.environ.get("USERPROFILE") or "default-user"
     )
     suffix = _sha256_bytes(user_identity.encode("utf-8"))[:16]
-    directory = Path(tempfile.gettempdir()) / f"dronesuit-dji-fly-locks-{suffix}"
+    directory = Path(tempfile.gettempdir()) / f"dronestrata-dji-fly-locks-{suffix}"
     if directory.exists() and _is_linklike(directory):
         raise ValueError("DJI transaction lock directory cannot be a symbolic link.")
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)

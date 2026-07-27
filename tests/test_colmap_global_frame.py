@@ -12,8 +12,8 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from dronesuit import colmap_engine
-from dronesuit import georeference
+from dronestrata import colmap_engine
+from dronestrata import georeference
 
 
 PDAL = colmap_engine.COLMAP_ENV / "bin" / "pdal"
@@ -306,6 +306,115 @@ def test_global_dense_pipeline_rejects_unpublishable_reference(
         )
 
 
+def test_surface_recovery_validates_new_global_cloud_before_atomic_replacement(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run_dir = tmp_path / "run"
+    staging = run_dir / ".staging"
+    qa = run_dir / "QA"
+    staging.mkdir(parents=True)
+    qa.mkdir()
+    old_cloud = staging / "DenseCloud.laz"
+    old_cloud.write_bytes(b"geometric-cloud")
+    fused = run_dir / "dense" / "fused.ply"
+    fused.parent.mkdir()
+    fused.write_bytes(b"recovered-surface")
+    georef_manifest = qa / "georeference.json"
+    georef_manifest.write_text(json.dumps({
+        "ok": True,
+        "accepted": True,
+        "epsg": 32720,
+        "anchor": {"x": 442_000.0, "y": 9_111_000.0, "z": 170.0},
+        "projected_gps_footprint": [441_990.0, 9_110_990.0, 442_010.0, 9_111_010.0],
+        "expected_horizontal_accuracy_m": 5.0,
+        "validation": {},
+    }), encoding="utf-8")
+    observed_validation_path: list[Path] = []
+
+    def fake_export(_pdal, _fused, destination, *_args, **_kwargs):
+        assert destination != old_cloud
+        destination.write_bytes(b"recovered-global-cloud")
+        yield {"status": "exported", "running": True}
+
+    def fake_validate(_pdal, destination, **_kwargs):
+        observed_validation_path.append(destination)
+        assert destination.read_bytes() == b"recovered-global-cloud"
+        return {"status": "passed", "point_count": 1_000_000}
+
+    monkeypatch.setattr(colmap_engine, "_export_global_dense", fake_export)
+    monkeypatch.setattr(colmap_engine, "_validate_global_dense", fake_validate)
+    debug = run_dir / "ortho_debug"
+    debug.mkdir()
+    (debug / "georeference_publication.json").write_text(json.dumps({
+        "validation": {"dense_cloud": {"point_count": 10}},
+    }), encoding="utf-8")
+    (debug / "stats.json").write_text(json.dumps({
+        "georeference": {"validation": {"dense_cloud": {"point_count": 10}}},
+    }), encoding="utf-8")
+
+    updates = list(colmap_engine._refresh_global_surface_after_recovery(
+        fused,
+        run_dir=run_dir,
+        georef_manifest=georef_manifest,
+        source_manifest=None,
+        crop_contract={
+            "bounds_local": {
+                "x": [-10.0, 10.0],
+                "y": [-10.0, 10.0],
+                "z": [-100.0, 100.0],
+            },
+            "pdal_bounds": "([-10,10],[-10,10],[-100,100])",
+        },
+        registered_images=103,
+        stop_event=None,
+    ))
+
+    assert updates
+    assert observed_validation_path[0].name.startswith(".DenseCloud.surface-recovery-")
+    assert old_cloud.read_bytes() == b"recovered-global-cloud"
+    superseded = qa / "dense_surface_attempts" / "01-geometric-spatially-incomplete" / "DenseCloud.laz"
+    assert superseded.read_bytes() == b"geometric-cloud"
+    recovery = json.loads((qa / "dense_surface_recovery.json").read_text(encoding="utf-8"))
+    assert recovery["global_surface_binding"]["superseded_dense_cloud"] == str(superseded)
+    published_georef = json.loads((debug / "georeference_publication.json").read_text(encoding="utf-8"))
+    published_stats = json.loads((debug / "stats.json").read_text(encoding="utf-8"))
+    assert published_georef["validation"]["dense_cloud"]["point_count"] == 1_000_000
+    assert published_stats["georeference"]["validation"]["dense_cloud"]["point_count"] == 1_000_000
+
+
+def test_surface_recovery_does_not_call_a_qa_candidate_passed(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run"
+    (run_dir / "QA").mkdir(parents=True)
+    (run_dir / "ortho_debug").mkdir()
+    (run_dir / "QA" / "dense_surface_recovery.json").write_text(
+        json.dumps({"status": "candidate_selected"}), encoding="utf-8"
+    )
+    (run_dir / "QA" / "dense_fusion.json").write_text(
+        json.dumps({"spatial_recovery": {"status": "provisional"}}), encoding="utf-8"
+    )
+    (run_dir / "ortho_debug" / "stage_result.json").write_text(json.dumps({
+        "status": "candidate",
+        "evidence": {
+            "failures": [{
+                "code": "local_misregistration",
+                "message": "fixed-domain displacement is above tolerance",
+                "overrideable": True,
+                "overridden": False,
+            }],
+        },
+    }), encoding="utf-8")
+
+    result = colmap_engine._record_surface_recovery_product_qa(run_dir)
+
+    assert result["status"] == "candidate"
+    recovery = json.loads((run_dir / "QA" / "dense_surface_recovery.json").read_text(encoding="utf-8"))
+    assert recovery["status"] == "surface_recovered_product_candidate"
+    assert recovery["product_qa"]["active_failures"][0]["code"] == "local_misregistration"
+    fusion = json.loads((run_dir / "QA" / "dense_fusion.json").read_text(encoding="utf-8"))
+    assert fusion["spatial_recovery"]["status"] == "passed_spatial_support_product_qa_candidate"
+
+
 def test_sparse_transform_uses_colmap_model_transformer(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -483,7 +592,7 @@ def test_rasterizer_forwards_the_accepted_georeference_manifest(
     fused.write_bytes(b"ply")
     manifest = tmp_path / "QA" / "georeference.json"
     manifest.parent.mkdir()
-    manifest.write_text('{"schema":"dronesuit.georeference/v1","ok":true}', encoding="utf-8")
+    manifest.write_text('{"schema":"dronestrata.georeference/v1","ok":true}', encoding="utf-8")
     commands: list[list[str]] = []
 
     def fake_stream(command, stage, run_dir, *, progress_stage, stop_event=None):
@@ -496,7 +605,7 @@ def test_rasterizer_forwards_the_accepted_georeference_manifest(
 
     monkeypatch.setattr(colmap_engine, "_stream", fake_stream)
     monkeypatch.setattr(colmap_engine, "_dense_crop_contract", lambda *_args: {
-        "schema": "dronesuit.dense-crop/v1",
+        "schema": "dronestrata.dense-crop/v1",
         "pdal_bounds": "([-10,10],[-10,10],[-20,0])",
     })
 

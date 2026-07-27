@@ -5,7 +5,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-WEB = ROOT / "dronesuit" / "web"
+WEB = ROOT / "dronestrata" / "web"
 
 
 def test_live_build_has_distinct_engine_and_transport_activity_state() -> None:

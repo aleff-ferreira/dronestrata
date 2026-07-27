@@ -8,8 +8,8 @@ from pathlib import Path
 
 from PIL import Image
 
-from dronesuit import colmap_engine, odm_engine
-from dronesuit import photo_map_engine as pme
+from dronestrata import colmap_engine, odm_engine
+from dronestrata import photo_map_engine as pme
 
 
 def _manager_with_progress(
@@ -673,6 +673,32 @@ def test_resume_plan_uses_a_post_dense_runtime_estimate() -> None:
     assert sum(int(phase["budget_seconds"]) for phase in resumed.phase_plan) == resumed.estimated_total_seconds
 
 
+def test_colmap_counters_follow_source_symlinks_and_report_depth_semantics(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(pme, "_COUNTERS_TTL_SECONDS", 0.0)
+    source = tmp_path / "source.JPG"
+    source.write_bytes(b"photo")
+    images = tmp_path / "images"
+    images.mkdir()
+    (images / "source.JPG").symlink_to(source)
+    # A product raster at run root is not an input photo.
+    (tmp_path / "dsm_raw.tif").write_bytes(b"raster")
+    depth_dir = tmp_path / "dense" / "stereo" / "depth_maps"
+    depth_dir.mkdir(parents=True)
+    (depth_dir / "source.JPG.photometric.bin").write_bytes(b"depth")
+    (depth_dir / "source.JPG.geometric.bin").write_bytes(b"depth")
+    (depth_dir / "partial.JPG.photometric.bin").write_bytes(b"depth")
+
+    counters = pme._run_counters(tmp_path, image_count_hint=2)
+
+    assert counters["source_images"] == 1
+    assert counters["working_images"] == 1
+    assert counters["photometric_depth_views"] == 2
+    assert counters["geometric_depth_views"] == 1
+    assert counters["depth_views_ready"] == 1
+    assert counters["depth_products"] == 3
+    assert counters["depth_maps"] == 3
+
+
 def test_failures_retain_last_achievement_and_product_contracts_reach_100(monkeypatch) -> None:
     monkeypatch.setattr(pme, "_run_counters", lambda *_args, **_kwargs: {"image_count": 100})
     manager = _manager_with_progress()
@@ -751,7 +777,7 @@ def test_all_engine_start_paths_publish_valid_weighted_progress_plans(tmp_path: 
 
     for status in starts:
         progress = status["progress"]
-        assert progress["schema"] == "dronesuit.build-progress/v2"
+        assert progress["schema"] == "dronestrata.build-progress/v2"
         assert progress["stage_index"] == 1
         assert progress["stage_count"] == len(progress["phase_plan"])
         assert 1 <= progress["overall_stage_index"] <= progress["stage_count"]

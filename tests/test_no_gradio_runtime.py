@@ -28,33 +28,33 @@ def test_core_imports_raise_if_gradio_is_touched(monkeypatch) -> None:
 
     def guarded_import(name, globals=None, locals=None, fromlist=(), level=0):  # type: ignore[no-untyped-def]
         if name == "gradio" or name.startswith("gradio."):
-            raise AssertionError("dronesuit runtime attempted to import Gradio")
+            raise AssertionError("dronestrata runtime attempted to import Gradio")
         return real_import(name, globals, locals, fromlist, level)
 
     for module_name in [
-        "dronesuit.photo_map_engine",
-        "dronesuit.capture_success",
-        "dronesuit.app_server",
-        "dronesuit.flight_package",
-        "dronesuit.operator_journey",
+        "dronestrata.photo_map_engine",
+        "dronestrata.capture_success",
+        "dronestrata.app_server",
+        "dronestrata.flight_package",
+        "dronestrata.operator_journey",
     ]:
         sys.modules.pop(module_name, None)
 
     monkeypatch.setattr(builtins, "__import__", guarded_import)
 
     for module_name in [
-        "dronesuit.photo_map_engine",
-        "dronesuit.capture_success",
-        "dronesuit.app_server",
-        "dronesuit.flight_package",
-        "dronesuit.operator_journey",
+        "dronestrata.photo_map_engine",
+        "dronestrata.capture_success",
+        "dronestrata.app_server",
+        "dronestrata.flight_package",
+        "dronestrata.operator_journey",
     ]:
         importlib.import_module(module_name)
 
 
 def test_cli_help_runs_without_gradio() -> None:
     result = subprocess.run(
-        [sys.executable, "-m", "dronesuit", "--help"],
+        [sys.executable, "-m", "dronestrata", "--help"],
         cwd=ROOT,
         text=True,
         stdout=subprocess.PIPE,
