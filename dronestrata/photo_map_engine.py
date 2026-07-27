@@ -163,8 +163,14 @@ def resolve_colmap_ortho_resolution_m(
         return float(config.ortho_resolution_m)
     assessment = inspection.gsd_assessment if inspection is not None else {}
     estimate = assessment.get("estimated_cm_per_pixel") if isinstance(assessment, Mapping) else None
+    # Native camera detail by default: the photos' own ground sampling
+    # distance is the highest resolution the data can support, so rendering
+    # coarser discards recorded detail. Memory pressure is still handled
+    # downstream (recommend_tiled_resolution_m plus the change_resolution
+    # recovery action), and the operator chooses the detail level in the UI
+    # before the build starts.
     try:
-        return max(0.08, float(estimate) / 100.0 * 2.0) if estimate else 0.15
+        return min(0.25, max(0.02, round(float(estimate) / 100.0, 3))) if estimate else 0.15
     except (TypeError, ValueError):
         return 0.2
 

@@ -715,6 +715,7 @@ function renderDataset() {
     ...(rawCount ? [metricCard("DNG conversion", `${rawCount} required`, "bad")] : [])
   ].join("");
   renderPhotoQuality(inspection);
+  renderMapDetailChooser();
 
   const warnings = Array.isArray(inspection.warnings) ? inspection.warnings : [];
   const segment = inspection.segment_assessment || {};
@@ -1550,6 +1551,46 @@ async function recoverActiveBuildAfterStartError(error) {
   }
 }
 
+
+const MAP_DETAIL_SCALES = { maximum: 1.0, high: 1.5, balanced: 3.0 };
+
+function renderMapDetailChooser() {
+  const chooser = $("mapDetailChooser");
+  const gsd = (state.inspection && state.inspection.gsd_assessment) || {};
+  const native = Number(gsd.estimated_cm_per_pixel);
+  if (!Number.isFinite(native) || native <= 0) {
+    chooser.hidden = true;
+    state.mapDetailResolution = null;
+    return;
+  }
+  const notes = {
+    maximum: ["detailMaximumNote", "Native camera detail"],
+    high: ["detailHighNote", "coarser, faster"],
+    balanced: ["detailBalancedNote", "coarser, fastest"],
+  };
+  Object.entries(MAP_DETAIL_SCALES).forEach(([key, scale]) => {
+    const cm = Math.round(native * scale * 10) / 10;
+    const [noteId, suffix] = notes[key];
+    $(noteId).textContent = key === "maximum"
+      ? `${cm} cm/px — everything the camera captured`
+      : `${cm} cm/px — ${suffix}`;
+  });
+  chooser.hidden = false;
+  applyMapDetailChoice();
+}
+
+function applyMapDetailChoice() {
+  const gsd = (state.inspection && state.inspection.gsd_assessment) || {};
+  const native = Number(gsd.estimated_cm_per_pixel);
+  const selected = document.querySelector('input[name="mapDetail"]:checked');
+  if (!Number.isFinite(native) || native <= 0 || !selected) {
+    state.mapDetailResolution = null;
+    return;
+  }
+  const scale = MAP_DETAIL_SCALES[selected.value] || 1.0;
+  state.mapDetailResolution = Math.min(0.25, Math.max(0.02, Math.round(native * scale * 10) / 1000));
+}
+
 async function startBuild() {
   if (!state.inspection) return inspectPhotos();
   let started = false;
@@ -1558,9 +1599,14 @@ async function startBuild() {
     showActivity("Verifying photo identity", null, "Hashing the selected photos before a new run is created.");
     renderPendingBuildStart();
     $("buildBand").scrollIntoView({ behavior: "smooth", block: "start" });
+    const detailConfig = { ...state.overrides };
+    if (state.mapDetailResolution && detailConfig.ortho_resolution_m === undefined) {
+      // The operator's pre-render detail choice; an explicit expert override wins.
+      detailConfig.ortho_resolution_m = state.mapDetailResolution;
+    }
     const payload = {
       photos_dir: $("photosDir").value.trim(),
-      config: { ...state.overrides },
+      config: detailConfig,
       acknowledgements: currentAcknowledgements(),
       strong_fingerprint: true
     };
@@ -4263,6 +4309,7 @@ function bindEvents() {
   $("cancelPhotoActivity").addEventListener("click", () => { if (state.uploadRequest) state.uploadRequest.abort(); });
   $("cancelDependencyInstall").addEventListener("click", cancelDependencyInstall);
   $("buildMapButton").addEventListener("click", startBuild);
+  $$('input[name="mapDetail"]').forEach((radio) => radio.addEventListener("change", applyMapDetailChoice));
   $("storageOverrideButton").addEventListener("click", acknowledgeLowDiskAndBuild);
   $("stopBuildButton").addEventListener("click", stopBuild);
   $("retryButton").addEventListener("click", () => retryRun($("retryButton").dataset.runId));

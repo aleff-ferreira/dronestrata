@@ -221,6 +221,16 @@
               <span id="preflightActionElapsed" class="preflightActionElapsed"></span>
             </div>
 
+            <fieldset id="mapDetailChooser" class="mapDetailChooser" hidden>
+              <legend>Map detail<span class="detailHint">Chosen by you before rendering. Finer detail keeps more of what the camera captured; the file gets larger and the render longer.</span></legend>
+              <label class="detailOption"><input type="radio" name="mapDetail" value="maximum" checked />
+                <span><strong>Maximum</strong><em id="detailMaximumNote">Native camera detail</em></span></label>
+              <label class="detailOption"><input type="radio" name="mapDetail" value="high" />
+                <span><strong>High</strong><em id="detailHighNote">1.5&times; coarser, faster</em></span></label>
+              <label class="detailOption"><input type="radio" name="mapDetail" value="balanced" />
+                <span><strong>Balanced</strong><em id="detailBalancedNote">3&times; coarser, fastest</em></span></label>
+            </fieldset>
+
             <div class="primaryActionRow">
               <div class="actionContext">
                 <strong id="buildEstimate">Ready for preflight</strong>

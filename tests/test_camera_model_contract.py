@@ -273,3 +273,32 @@ def test_product_contract_carries_tier_without_touching_state(tmp_path: Path) ->
         line for line in open(pc.__file__).read().splitlines()
         if "def _derive_state" in line or line.strip().startswith("state =")
     )
+
+
+def test_ortho_resolution_defaults_to_native_gsd() -> None:
+    from dronestrata.photo_map_engine import MapBuildConfig, resolve_colmap_ortho_resolution_m
+
+    class _Inspection:
+        gsd_assessment = {"estimated_cm_per_pixel": 3.4}
+
+    resolved = resolve_colmap_ortho_resolution_m(MapBuildConfig(), _Inspection())
+    assert resolved == pytest.approx(0.034)  # native, not 2x, no 8 cm floor
+
+    class _NoEstimate:
+        gsd_assessment = {}
+
+    assert resolve_colmap_ortho_resolution_m(MapBuildConfig(), _NoEstimate()) == pytest.approx(0.15)
+    explicit = MapBuildConfig(ortho_resolution_m=0.08)
+    assert resolve_colmap_ortho_resolution_m(explicit, _Inspection()) == pytest.approx(0.08)
+
+
+def test_map_detail_chooser_is_a_pre_render_user_step() -> None:
+    index = Path("dronestrata/web/index.html").read_text()
+    script = Path("dronestrata/web/app.js").read_text()
+    # The chooser exists, sits before the Build Map action, defaults to Maximum.
+    assert 'id="mapDetailChooser"' in index
+    assert index.index('id="mapDetailChooser"') < index.index('id="buildMapButton"')
+    assert 'value="maximum" checked' in index
+    # The choice feeds the build config, and an explicit expert override wins.
+    assert "state.mapDetailResolution" in script
+    assert "detailConfig.ortho_resolution_m === undefined" in script
