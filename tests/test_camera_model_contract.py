@@ -427,3 +427,58 @@ def test_memory_trace_probe_records_monotonic_peaks() -> None:
     assert [entry["phase"] for entry in trace] == ["a", "b"]
     assert all(entry["peak_rss_mib"] >= 1 for entry in trace)
     assert trace[1]["peak_rss_mib"] >= trace[0]["peak_rss_mib"]
+
+
+def test_projection_surface_kernels_are_metric() -> None:
+    ortho = _ortho()
+    assert ortho.projection_surface_kernels(0.5) == (1, 2)     # historical 3x3 + 5x5
+    assert ortho.projection_surface_kernels(0.264) == (2, 4)
+    assert ortho.projection_surface_kernels(0.2) == (2, 5)
+    assert ortho.projection_surface_kernels(0.0) == (1, 2)     # degenerate-safe
+
+
+def test_nan_box_mean_matches_naive_reference() -> None:
+    import numpy as np
+
+    ortho = _ortho()
+    rng = np.random.default_rng(2)
+    z = rng.normal(90, 3, (24, 31)).astype(np.float32)
+    z[rng.random(z.shape) < 0.15] = np.nan
+    half = 3
+    fast = ortho._nan_box_mean(z, half)
+    h, w = z.shape
+    for row, col in ((0, 0), (5, 7), (23, 30), (12, 15)):
+        y0, y1 = max(0, row - half), min(h, row + half + 1)
+        x0, x1 = max(0, col - half), min(w, col + half + 1)
+        window = z[y0:y1, x0:x1]
+        expected = np.nanmean(window) if np.isfinite(window).any() else np.nan
+        assert fast[row, col] == pytest.approx(expected, rel=1e-5) or (
+            np.isnan(fast[row, col]) and np.isnan(expected)
+        )
+
+
+def test_nan_median_filter_matches_naive_reference() -> None:
+    import numpy as np
+
+    ortho = _ortho()
+    rng = np.random.default_rng(4)
+    z = rng.normal(90, 3, (20, 25)).astype(np.float32)
+    z[3, 4] = np.nan
+    half = 2
+    fast = ortho._nan_median_filter(z, half, chunk_rows=7)
+    padded = np.pad(z, half, mode="edge")
+    for row, col in ((0, 0), (3, 4), (10, 12), (19, 24)):
+        window = padded[row:row + 2 * half + 1, col:col + 2 * half + 1]
+        assert fast[row, col] == pytest.approx(float(np.nanmedian(window)), rel=1e-5)
+
+
+def test_mosaic_coherence_gates_are_wired() -> None:
+    ortho = _ortho()
+    source = Path(ortho.__file__).read_text()
+    assert ortho.MAX_WINNER_BOUNDARY_CROSSINGS_PER_M == pytest.approx(2.5)
+    assert ortho.MAX_WARP_FOLD_FRACTION == pytest.approx(0.05)
+    for code in ("winner_regions_fragmented", "warp_field_incoherent"):
+        assert f'"{code}"' in source or f"'{code}'" in source
+    # The collectors that feed the gates exist in the render path.
+    assert '"boundary_crossings_per_m"' in source
+    assert '"fold_fraction"' in source

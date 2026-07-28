@@ -169,6 +169,14 @@ def solve_radiometric_block_adjustment(
 # Camera models this product stage can sample texture through.  The
 # reconstruction engine must not emit models outside this set; the contract is
 # locked by tests/test_camera_model_contract.py.
+# Source-view mosaic-coherence gates, calibrated on the Fazenda Boa Fe
+# benchmark: healthy builds measure 1.3-1.8 winner-boundary crossings per
+# metre while the visually broken native build measured 3.05; fold-over above
+# the floor duplicates real content and is never acceptable at scale. The
+# fold bound is a first calibration: healthy 6.6 cm canopy measures 1.9%.
+MAX_WINNER_BOUNDARY_CROSSINGS_PER_M = 2.5
+MAX_WARP_FOLD_FRACTION = 0.05
+
 SUPPORTED_CAMERA_MODELS = ("PINHOLE", "SIMPLE_PINHOLE", "SIMPLE_RADIAL", "RADIAL")
 
 
@@ -451,6 +459,65 @@ def _evaluate_bounded_fill_for_coverage(
         "selected_max_achievable_coverage_fraction": selected_fraction,
         "render_warranted": selected_fraction >= required_coverage_fraction,
     }
+
+
+def _nan_median_filter(z: np.ndarray, half: int, *, chunk_rows: int = 512) -> np.ndarray:
+    """Nan-aware square median filter, row-chunked to bound the layer stack."""
+
+    window = 2 * half + 1
+    out = np.empty_like(z, dtype=np.float32)
+    padded = np.pad(z, half, mode="edge")
+    for row0 in range(0, z.shape[0], chunk_rows):
+        row1 = min(z.shape[0], row0 + chunk_rows)
+        block = padded[row0:row1 + 2 * half]
+        stack = np.stack([
+            block[dy:dy + (row1 - row0), dx:dx + z.shape[1]]
+            for dy in range(window) for dx in range(window)
+        ])
+        with warnings.catch_warnings(), np.errstate(all="ignore"):
+            warnings.simplefilter("ignore", category=RuntimeWarning)
+            out[row0:row1] = np.nanmedian(stack, axis=0).astype(np.float32)
+    return out
+
+
+def _nan_box_mean(z: np.ndarray, half: int) -> np.ndarray:
+    """Nan-aware square box mean via integral images (O(1) memory in kernel)."""
+
+    finite = np.isfinite(z)
+    values = np.where(finite, z, 0.0).astype(np.float64)
+    sums = np.pad(values.cumsum(axis=0).cumsum(axis=1), ((1, 0), (1, 0)))
+    counts = np.pad(finite.astype(np.float64).cumsum(axis=0).cumsum(axis=1), ((1, 0), (1, 0)))
+    height, width = z.shape
+    y0 = np.clip(np.arange(height) - half, 0, height)
+    y1 = np.clip(np.arange(height) + half + 1, 0, height)
+    x0 = np.clip(np.arange(width) - half, 0, width)
+    x1 = np.clip(np.arange(width) + half + 1, 0, width)
+    total = sums[y1][:, x1] - sums[y0][:, x1] - sums[y1][:, x0] + sums[y0][:, x0]
+    number = counts[y1][:, x1] - counts[y0][:, x1] - counts[y1][:, x0] + counts[y0][:, x0]
+    with np.errstate(invalid="ignore", divide="ignore"):
+        result = np.where(number > 0, total / np.maximum(number, 1), np.nan)
+    return result.astype(np.float32)
+
+
+def projection_surface_kernels(dsm_cell_m: float) -> tuple[int, int]:
+    """Metric kernel half-widths for the projection-surface regularization.
+
+    Cell-based kernels silently lose physical reach on finer DSM grids; the
+    residual sub-metre surface wobble is multiplied by view geometry into
+    visible warp at native GSD (melted texture, fold-over duplication, torn
+    winner regions). Radii are fixed in METRES — 0.5 m median, 1.0 m mean —
+    so every output resolution projects through an equally regular surface.
+    At the validated 0.5 m grid this reproduces the historical 3x3 median
+    and 5x5 mean exactly. Projection surface only; texture is untouched.
+    """
+
+    if not math.isfinite(dsm_cell_m) or dsm_cell_m <= 0:
+        return 1, 2
+    return (
+        max(1, int(round(0.5 / dsm_cell_m))),
+        max(2, int(round(1.0 / dsm_cell_m))),
+    )
+
 
 
 def smooth_dsm(z: np.ndarray) -> np.ndarray:
@@ -2600,24 +2667,12 @@ def _main() -> int:
             f"{float(args.min_coverage):.0%}"
         )
     level = 0 if args.no_dsm_smooth else args.dsm_smooth_level
+    median_half, mean_half = projection_surface_kernels(float(abs(gt[1])))
     if level >= 1:
-        zp = np.pad(z_dsm, 1, mode="edge")
-        stack = np.stack([zp[dy:dy + z_dsm.shape[0], dx:dx + z_dsm.shape[1]] for dy in range(3) for dx in range(3)])
-        with warnings.catch_warnings(), np.errstate(all="ignore"):
-            warnings.simplefilter("ignore", category=RuntimeWarning)
-            z_dsm = np.nanmedian(stack, axis=0).astype(np.float32)
+        z_dsm = _nan_median_filter(z_dsm, median_half)
         z_dsm[~bounded_support] = np.nan
     for _ in range(0 if level < 2 else (1 if level == 2 else 3)):
-        zp2 = np.pad(z_dsm, 2, mode="edge")
-        acc = np.zeros_like(z_dsm, dtype=np.float32)
-        counts = np.zeros_like(z_dsm, dtype=np.float32)
-        for dy in range(5):
-            for dx in range(5):
-                sample = zp2[dy:dy + z_dsm.shape[0], dx:dx + z_dsm.shape[1]]
-                finite = np.isfinite(sample)
-                acc += np.where(finite, sample, 0.0)
-                counts += finite
-        z_dsm = np.where(counts > 0, acc / np.maximum(counts, 1), np.nan).astype(np.float32)
+        z_dsm = _nan_box_mean(z_dsm, mean_half)
         z_dsm[~bounded_support] = np.nan
     print(
         f"[ortho] DSM {z_dsm.shape[1]}x{z_dsm.shape[0]} @ {gt[1]:g}m, "
@@ -2829,6 +2884,9 @@ def _main() -> int:
     # -- 4b. Warp + blend every image ------------------------------------------
     stats_images = []
     stats_radiometry = dict(radiometric_evidence)
+    warp_fold_px = 0
+    warp_tear_px = 0
+    warp_step_px = 0
     footprints = []
     for idx, img in enumerate(images, 1):
         cam = cams[img["camera_id"]]
@@ -2927,6 +2985,23 @@ def _main() -> int:
         for rr0 in range(r0, r1, tile_rows):
             rr1 = min(r1, rr0 + tile_rows)
             XX, YY, ZZ, u, v, Pc_z, projected = project_rows(rr0, rr1)
+            # Source-view warp-field coherence: adjacent output cells must map
+            # to smoothly advancing source coordinates. A sign reversal is a
+            # fold-over (the same source content sampled twice = duplicated
+            # texture); a step far above the local median is a tear.
+            adjacent = projected[:, 1:] & projected[:, :-1]
+            if adjacent.any():
+                steps = np.diff(u, axis=1)[adjacent]
+                median_step = float(np.median(steps))
+                direction = 1.0 if median_step >= 0 else -1.0
+                magnitude = max(1e-6, abs(median_step))
+                warp_step_px += int(steps.size)
+                # Absolute source-pixel floors: legitimate crown-scale relief
+                # produces small reversals against the tile median; only a
+                # multi-pixel backward jump duplicates content, and only a
+                # multi-pixel spike tears it.
+                warp_fold_px += int((steps * direction < -max(1.5, 0.5 * magnitude)).sum())
+                warp_tear_px += int((np.abs(steps) > max(6.0, 8.0 * magnitude)).sum())
             inside = np.zeros_like(projected, dtype=bool)
             if projected.any():
                 ix = np.clip((u[projected] / visibility_bin).astype(np.int64), 0, grid_w - 1)
@@ -3051,7 +3126,10 @@ def _main() -> int:
             # in spatially coherent regions only (box-blurred decision field, no
             # per-pixel speckle). Seams migrate into well-aligned content; output
             # colour still comes from a single view, so sharpness is untouched.
-            k = 4  # ~1 m coherence radius at 0.12 m cells
+            # Metric coherence radius (~0.5 m): a cell-count radius shatters
+            # winner regions at fine output grids (measured 3.05 vs 1.75
+            # boundary crossings per metre at 3.3 vs 6.6 cm).
+            k = max(4, int(round(0.5 / res)))
             score = store.allocate("consensus_score", (H, W), np.float32)
             eligible_map = store.allocate("consensus_eligible", (H, W), np.bool_)
             threshold_map = store.allocate("consensus_threshold", (H, W), np.float32, 6.0)
@@ -3251,6 +3329,29 @@ def _main() -> int:
             union_mask,
             height=H, width=W, tile_rows=tile_rows,
         )
+        winner_boundary_px = 0
+        winner_valid_px = 0
+        previous_edge = None
+        for row0 in range(0, H, tile_rows):
+            row1 = min(H, row0 + tile_rows)
+            ids_tile = np.asarray(best_id[row0:row1])
+            valid_tile = np.asarray(valid[row0:row1], dtype=bool)
+            winner_valid_px += int(valid_tile.sum())
+            horizontal = (ids_tile[:, 1:] != ids_tile[:, :-1]) & valid_tile[:, 1:] & valid_tile[:, :-1]
+            vertical = (ids_tile[1:, :] != ids_tile[:-1, :]) & valid_tile[1:, :] & valid_tile[:-1, :]
+            winner_boundary_px += int(horizontal.sum()) + int(vertical.sum())
+            if previous_edge is not None:
+                edge_ids, edge_valid = previous_edge
+                seam_row = (ids_tile[0] != edge_ids) & valid_tile[0] & edge_valid
+                winner_boundary_px += int(seam_row.sum())
+            previous_edge = (ids_tile[-1].copy(), valid_tile[-1].copy())
+        seam_stats["winner_topology"] = {
+            "boundary_px": winner_boundary_px,
+            "valid_px": winner_valid_px,
+            "boundary_crossings_per_m": (
+                winner_boundary_px / max(1, winner_valid_px) / res
+            ),
+        }
         if disk_backed:
             store.flush(release=True)
         _memory_trace_probe(memory_trace, "occlusion_fill_done")
@@ -3518,6 +3619,11 @@ def _main() -> int:
         "per_image": stats_images,
         "radiometry": stats_radiometry,
         "memory_trace": memory_trace,
+        "warp_field": {
+            "sampled_px": warp_step_px,
+            "fold_fraction": warp_fold_px / max(1, warp_step_px),
+            "tear_fraction": warp_tear_px / max(1, warp_step_px),
+        },
     }
     if georef_manifest is not None:
         georeference_validation = dict(georef_manifest.get("validation") or {})
@@ -3982,6 +4088,22 @@ def _main() -> int:
     seam_ratio = stats.get("seam_visibility_ratio")
     if isinstance(seam_ratio, (int, float)) and seam_ratio > 2.5:
         fail("seam_visibility", f"seam boundary contrast is {seam_ratio:.2f}x interior texture")
+    winner_topology = stats.get("winner_topology") or {}
+    boundary_per_m = winner_topology.get("boundary_crossings_per_m")
+    if isinstance(boundary_per_m, (int, float)) and boundary_per_m > MAX_WINNER_BOUNDARY_CROSSINGS_PER_M:
+        fail(
+            "winner_regions_fragmented",
+            f"winner-view regions cross a boundary {boundary_per_m:.2f} times per metre "
+            f"(limit {MAX_WINNER_BOUNDARY_CROSSINGS_PER_M}); the mosaic is stitched from speckle-scale pieces",
+        )
+    warp_field = stats.get("warp_field") or {}
+    fold_fraction = warp_field.get("fold_fraction")
+    if isinstance(fold_fraction, (int, float)) and fold_fraction > MAX_WARP_FOLD_FRACTION:
+        fail(
+            "warp_field_incoherent",
+            f"{fold_fraction:.2%} of adjacent output cells re-sample already-used source content "
+            f"(fold-over duplication; limit {MAX_WARP_FOLD_FRACTION:.2%})",
+        )
     # Raw winner/runner disagreement is deliberately not an acceptance gate.
     # In tall canopy it includes real parallax between different leaves even
     # when the selected WTA mosaic has invisible seams and registered texture.
