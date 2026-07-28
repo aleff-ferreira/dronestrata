@@ -341,3 +341,89 @@ def test_pinhole_closure_declines_when_speckle_is_fragmentation() -> None:
     )
     assert evidence["status"] == "declined_fraction_bound"
     assert np.array_equal(valid, before)
+
+
+def test_occlusion_relaxed_fill_uses_real_candidates_with_provenance() -> None:
+    import numpy as np
+
+    ortho = _ortho()
+    h, w = 40, 40
+    rgb = np.zeros((h, w, 3), np.float32)
+    ids = np.full((h, w), -1, np.int16)
+    weights = np.zeros((h, w), np.float32)
+    valid = np.zeros((h, w), bool)
+    valid[:, :36] = True                 # a 4-column strict-visibility hole
+    expected = np.ones((h, w), bool)
+    occ_rgb = np.full((h, w, 3), 120.0, np.float32)
+    occ_w = np.zeros((h, w), np.float32)
+    occ_w[:, 36] = 0.4                   # real candidates for one column (2.5%)
+    occ_id = np.full((h, w), 7, np.int16)
+    occ_filled = np.zeros((h, w), bool)
+    evidence = ortho.apply_occlusion_relaxed_fill(
+        rgb, ids, weights, valid, occ_rgb, occ_w, occ_id, occ_filled,
+        expected, height=h, width=w, tile_rows=16,
+    )
+    assert evidence["status"] == "filled"
+    assert evidence["filled_px"] == 40
+    assert valid[:, 36].all() and occ_filled[:, 36].all()
+    assert (ids[:, 36] == 7).all()
+    assert not valid[:, 37:].any()      # no candidate -> honest nodata stays
+    assert not occ_filled[:, :36].any() # strict pixels never re-tagged
+
+
+def test_occlusion_relaxed_fill_declines_capture_deficits() -> None:
+    import numpy as np
+
+    ortho = _ortho()
+    h, w = 20, 20
+    valid = np.zeros((h, w), bool)   # nothing rendered: 100% candidates
+    expected = np.ones((h, w), bool)
+    occ_w = np.full((h, w), 0.3, np.float32)
+    occ_filled = np.zeros((h, w), bool)
+    evidence = ortho.apply_occlusion_relaxed_fill(
+        np.zeros((h, w, 3), np.float32),
+        np.full((h, w), -1, np.int16), np.zeros((h, w), np.float32), valid,
+        np.zeros((h, w, 3), np.float32), occ_w, np.full((h, w), 3, np.int16),
+        occ_filled, expected, height=h, width=w, tile_rows=8,
+    )
+    assert evidence["status"] == "declined_fraction_bound"
+    assert not valid.any() and not occ_filled.any()
+
+
+def _vm_rss_mib() -> int:
+    with open("/proc/self/status") as handle:
+        for line in handle:
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1]) // 1024
+    return 0
+
+
+def test_array_store_release_returns_resident_pages(tmp_path: Path) -> None:
+    import sys
+
+    if not sys.platform.startswith("linux"):
+        pytest.skip("RSS accounting is Linux-specific")
+    import numpy as np
+
+    ortho = _ortho()
+    store = ortho._ArrayStore(tmp_path / "store", disk_backed=True)
+    array = store.allocate("big", (2048, 2048, 12), np.float32)  # ~192 MiB
+    before = _vm_rss_mib()
+    array[...] = 1.0            # touch every page
+    float(np.asarray(array).sum())
+    touched = _vm_rss_mib()
+    store.flush(release=True)
+    released = _vm_rss_mib()
+    store.close()
+    assert touched - before > 120          # the sweep really was resident
+    assert touched - released > 100        # release handed most of it back
+
+
+def test_memory_trace_probe_records_monotonic_peaks() -> None:
+    ortho = _ortho()
+    trace: list = []
+    ortho._memory_trace_probe(trace, "a")
+    ortho._memory_trace_probe(trace, "b")
+    assert [entry["phase"] for entry in trace] == ["a", "b"]
+    assert all(entry["peak_rss_mib"] >= 1 for entry in trace)
+    assert trace[1]["peak_rss_mib"] >= trace[0]["peak_rss_mib"]

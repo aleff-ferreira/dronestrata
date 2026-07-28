@@ -529,6 +529,100 @@ def estimate_tiled_scratch_bytes(width: int, height: int, blend: str) -> int:
     return int(width) * int(height) * bytes_per_pixel
 
 
+def apply_occlusion_relaxed_fill(
+    rgb,
+    ids,
+    weights,
+    valid,
+    occ_rgb,
+    occ_w,
+    occ_id,
+    occ_filled,
+    expected,
+    *,
+    height: int,
+    width: int,
+    tile_rows: int = 256,
+    maximum_fill_fraction: float = 0.05,
+) -> dict:
+    """Fill strict-visibility holes with the best real occluded candidate.
+
+    On steep relief (canopy flanks, facades) entire regions can fail the
+    strict per-view visibility certificate although several photos imaged
+    them; a true-orthophoto without any policy for those cells fragments at
+    fine ground sampling. This fill uses only genuine photo texture that was
+    sampled and quality-ranked during the warp — never interpolation — and
+    every filled cell is recorded in the ``occ_filled`` provenance mask, the
+    debug raster, the stats block, and a confidence downgrade. It runs after
+    the displacement instrument has measured and snapshotted the strict
+    mosaic, and it declines entirely when the candidate area exceeds the
+    fraction bound: gaps at that scale are a capture deficit for the audit
+    and the flight planner, not an occlusion artefact.
+    """
+
+    candidate_px = 0
+    expected_px = 0
+    for row0 in range(0, height, tile_rows):
+        row1 = min(height, row0 + tile_rows)
+        expected_tile = np.asarray(expected[row0:row1], dtype=bool)
+        fillable = (
+            ~np.asarray(valid[row0:row1], dtype=bool)
+            & expected_tile
+            & (np.asarray(occ_w[row0:row1]) > 0)
+        )
+        candidate_px += int(fillable.sum())
+        expected_px += int(expected_tile.sum())
+    if expected_px == 0 or candidate_px == 0:
+        return {"status": "no_candidates", "filled_px": 0, "candidate_px": candidate_px}
+    fraction = candidate_px / expected_px
+    if fraction > maximum_fill_fraction:
+        return {
+            "status": "declined_fraction_bound",
+            "candidate_px": candidate_px,
+            "candidate_fraction_of_expected": fraction,
+            "maximum_fill_fraction": maximum_fill_fraction,
+            "filled_px": 0,
+        }
+    filled = 0
+    for row0 in range(0, height, tile_rows):
+        row1 = min(height, row0 + tile_rows)
+        fillable = (
+            ~np.asarray(valid[row0:row1], dtype=bool)
+            & np.asarray(expected[row0:row1], dtype=bool)
+            & (np.asarray(occ_w[row0:row1]) > 0)
+        )
+        if not fillable.any():
+            continue
+        tile_rgb = rgb[row0:row1]
+        tile_ids = ids[row0:row1]
+        tile_w = weights[row0:row1]
+        tile_valid = valid[row0:row1]
+        tile_mask = occ_filled[row0:row1]
+        tile_rgb[fillable] = np.asarray(occ_rgb[row0:row1])[fillable]
+        tile_ids[fillable] = np.asarray(occ_id[row0:row1])[fillable]
+        tile_w[fillable] = np.asarray(occ_w[row0:row1])[fillable]
+        tile_valid[fillable] = True
+        tile_mask[fillable] = True
+        rgb[row0:row1] = tile_rgb
+        ids[row0:row1] = tile_ids
+        weights[row0:row1] = tile_w
+        valid[row0:row1] = tile_valid
+        occ_filled[row0:row1] = tile_mask
+        filled += int(fillable.sum())
+    return {
+        "status": "filled" if filled else "no_candidates",
+        "filled_px": filled,
+        "filled_fraction_of_expected": filled / expected_px,
+        "maximum_fill_fraction": maximum_fill_fraction,
+        "semantics": (
+            "best in-frustum photo texture whose strict visibility could not "
+            "be certified; real content with a weaker occlusion guarantee, "
+            "recorded per-cell in the occlusion provenance mask"
+        ),
+    }
+
+
+
 def close_isolated_pinholes(
     rgb,
     ids,
@@ -619,6 +713,30 @@ def close_isolated_pinholes(
         "maximum_fill_fraction": maximum_fill_fraction,
         "neighbour_rule": "at_least_6_of_8_measured",
     }
+
+
+
+def _memory_trace_probe(trace: list, label: str) -> None:
+    """Record peak and current RSS at a pipeline phase boundary.
+
+    Canvas-scale memory regressions are invisible until a large site trips
+    the external guard; this trace makes every phase's footprint part of the
+    run evidence so the responsible phase is named, not guessed.
+    """
+
+    try:
+        import resource
+
+        peak_mib = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1024
+        current_mib = 0
+        with open("/proc/self/status", encoding="ascii") as handle:
+            for line in handle:
+                if line.startswith("VmRSS:"):
+                    current_mib = int(line.split()[1]) // 1024
+                    break
+        trace.append({"phase": label, "peak_rss_mib": int(peak_mib), "rss_mib": int(current_mib)})
+    except Exception:
+        pass
 
 
 
@@ -2001,6 +2119,8 @@ def _main() -> int:
         f"temporary disk {disk_required / 1024**3:.1f} GiB"
     )
 
+    memory_trace: list = []
+    _memory_trace_probe(memory_trace, "preflight_done")
     # -- 2. DSM: bounded interpolation, preserving unsupported cells as nodata --
     z_raw_value = band.ReadAsArray()
     if z_raw_value is None:
@@ -2558,12 +2678,20 @@ def _main() -> int:
         second_rgb = store.allocate("second_rgb", (H, W, 3), np.float32)
         second_w = store.allocate("second_w", (H, W), np.float32)
         second_id = store.allocate("second_id", (H, W), np.int16, -1)
+        # Best candidate that projected inside a photo but failed the strict
+        # visibility certificate: real photo texture held back for the
+        # provenance-tagged occlusion fill (never interpolation).
+        occ_rgb = store.allocate("occ_rgb", (H, W, 3), np.float32)
+        occ_w = store.allocate("occ_w", (H, W), np.float32)
+        occ_id = store.allocate("occ_id", (H, W), np.int16, -1)
+        occ_filled = store.allocate("occ_filled", (H, W), np.bool_)
         if consensus:
             # Feathered multi-view mean, used ONLY as a consensus reference for
             # seam placement — never as output colour (that would smear).
             cons_rgb = store.allocate("cons_rgb", (H, W, 3), np.float32)
             cons_w = store.allocate("cons_w", (H, W), np.float32)
     else:
+        occ_filled = None
         sum_rgb = store.allocate("sum_rgb", (H, W, 3), np.float32)
         sum_w = store.allocate("sum_w", (H, W), np.float32)
     overlap = store.allocate("overlap", (H, W), np.uint8)
@@ -2571,6 +2699,7 @@ def _main() -> int:
     footprint_overlap = store.allocate("footprint_overlap", (H, W), np.uint8)
     z_med = float(np.nanmedian(z_dsm))
 
+    _memory_trace_probe(memory_trace, "dsm_prepared")
     # -- 4a. Exposure pre-pass: per-image gain vs global median ---------------
     means: dict[str, float] = {}
     for img in images:
@@ -2696,6 +2825,7 @@ def _main() -> int:
                     np.clip(math.sqrt(value / median_sharpness), 0.6, 1.0)
                 )
 
+    _memory_trace_probe(memory_trace, "radiometry_solved")
     # -- 4b. Warp + blend every image ------------------------------------------
     stats_images = []
     stats_radiometry = dict(radiometric_evidence)
@@ -2808,8 +2938,8 @@ def _main() -> int:
             occluded_total += int((projected & ~inside).sum())
             if not inside.any():
                 continue
-            uu = np.where(inside, u, 0).astype(np.float32)
-            vv = np.where(inside, v, 0).astype(np.float32)
+            uu = np.where(projected, u, 0).astype(np.float32)
+            vv = np.where(projected, v, 0).astype(np.float32)
             colors = bilinear(rgb, uu, vv)
             if band_gain is not None:
                 colors = np.clip(colors * band_gain + band_offset, 0.0, 255.0)
@@ -2852,6 +2982,20 @@ def _main() -> int:
                 if consensus:
                     cons_rgb[sl] += colors * wgt[..., None]
                     cons_w[sl] += wgt
+                occluded = projected & ~inside
+                if occluded.any():
+                    occ_quality = np.where(occluded, quality, 0.0).astype(np.float32)
+                    o_w = occ_w[sl]
+                    o_better = occ_quality > o_w
+                    if o_better.any():
+                        o_rgb = occ_rgb[sl]
+                        o_id = occ_id[sl]
+                        o_rgb[o_better] = colors[o_better]
+                        o_w[o_better] = occ_quality[o_better]
+                        o_id[o_better] = idx
+                        occ_rgb[sl] = o_rgb
+                        occ_w[sl] = o_w
+                        occ_id[sl] = o_id
             else:
                 sum_rgb[sl] += colors * wgt[..., None]
                 sum_w[sl] += wgt
@@ -2859,6 +3003,8 @@ def _main() -> int:
                 overlap[sl].astype(np.uint16) + inside.astype(np.uint16), 255,
             ).astype(np.uint8)
         del rgb, z_buffer
+        if disk_backed and idx % 10 == 0:
+            store.flush(release=True)
         stats_images.append({
             "name": img["name"],
             "projected_px": projected_total,
@@ -2873,6 +3019,7 @@ def _main() -> int:
             store.flush(release=True)
         print(f"[ortho] warped {idx}/{len(images)} images; current={img['name']}")
 
+    _memory_trace_probe(memory_trace, "warp_blend_done")
     # -- 5. Compose + export ------------------------------------------------------
     seam_stats: dict = {}
     valid = store.allocate("valid", (H, W), np.bool_)
@@ -2936,6 +3083,12 @@ def _main() -> int:
                     f"[ortho] seam evidence {window_index}/{len(score_windows)} windows; "
                     f"rows={row0 + 1}-{row1}"
                 )
+                if disk_backed and window_index % 3 == 0:
+                    # Bounded page-cache footprint: without periodic release a
+                    # full-canvas sweep keeps every touched memmap page
+                    # resident and the external memory guard (which can only
+                    # see RSS) stops large renders that are actually healthy.
+                    store.flush(release=True)
             if disk_backed:
                 store.flush(release=True)
             swap_count = 0
@@ -2963,6 +3116,8 @@ def _main() -> int:
                     f"[ortho] seam selection {window_index}/{len(swap_windows)} windows; "
                     f"rows={row0 + 1}-{row1}"
                 )
+                if disk_backed and window_index % 3 == 0:
+                    store.flush(release=True)
             seam_stats["consensus_swapped_fraction"] = round(swap_count / max(1, W * H), 4)
             if disk_backed:
                 store.flush(release=True)
@@ -2999,6 +3154,8 @@ def _main() -> int:
                     f"[ortho] seam-opt {window_index}/{len(refine_windows)} windows; "
                     f"rows={row0 + 1}-{row1}"
                 )
+                if disk_backed and window_index % 3 == 0:
+                    store.flush(release=True)
             seam_stats["seam_opt_version"] = SEAM_OPT_VERSION
             seam_stats["seam_opt_swapped_fraction"] = round(refine_count / max(1, W * H), 5)
             if disk_backed:
@@ -3056,6 +3213,7 @@ def _main() -> int:
         seam_stats["seam_visibility_ratio"] = round(boundary_grad / interior_grad, 3) if interior_grad > 0 else None
         # Fixed source-footprint-overlap grid. Measurement locations do not
         # disappear when a candidate drops difficult RGB or runner-up pixels.
+        _memory_trace_probe(memory_trace, "seam_consensus_done")
         displacement = fixed_domain_displacement_metrics(
             best_rgb,
             second_rgb,
@@ -3080,10 +3238,22 @@ def _main() -> int:
         # Pinhole closure runs strictly AFTER the displacement instrument has
         # measured and snapshotted the raw views: interpolated cells must
         # never enter the alignment evidence.
+        if disk_backed:
+            store.flush(release=True)
+        _memory_trace_probe(memory_trace, "displacement_measured")
         seam_stats["pinhole_closure"] = close_isolated_pinholes(
             best_rgb, best_id, best_w, valid,
             height=H, width=W, tile_rows=tile_rows,
         )
+        seam_stats["occlusion_relaxed_fill"] = apply_occlusion_relaxed_fill(
+            best_rgb, best_id, best_w, valid,
+            occ_rgb, occ_w, occ_id, occ_filled,
+            union_mask,
+            height=H, width=W, tile_rows=tile_rows,
+        )
+        if disk_backed:
+            store.flush(release=True)
+        _memory_trace_probe(memory_trace, "occlusion_fill_done")
         seam_stats["fixed_domain_displacement"] = displacement
         displacement_quantiles = displacement["quantiles"]
         for source_name, target_name in (
@@ -3165,11 +3335,19 @@ def _main() -> int:
                 best_view_weight=best_w[row0:row1] if wta else None,
                 multiview_difference=difference,
             )
+            if occ_filled is not None:
+                # Occlusion-filled texture carries a weaker visibility
+                # guarantee; halve its relative-evidence confidence.
+                occ_tile = np.asarray(occ_filled[row0:row1], dtype=bool)
+                if occ_tile.any():
+                    tile = np.where(occ_tile, np.maximum(tile // 2, 1).astype(tile.dtype), tile)
             confidence[row0:row1] = tile
             values = tile[tile > 0]
             if values.size:
                 confidence_histogram += np.bincount(values, minlength=101)[:101]
                 confidence_sum += int(values.sum(dtype=np.int64))
+            if disk_backed and window_index % 3 == 0:
+                store.flush(release=True)
                 confidence_count += int(values.size)
                 low_confidence_count += int((values < 50).sum())
             valid_tile = valid[row0:row1]
@@ -3233,6 +3411,9 @@ def _main() -> int:
     out.FlushCache()
     out = None
 
+    if disk_backed:
+        store.flush(release=True)
+    _memory_trace_probe(memory_trace, "compose_export_done")
     # -- 6. Debug artifacts ------------------------------------------------------
     image_metrics = tiled_image_metrics(rgb8, valid, overlap, union_mask, tile_rows=tile_rows)
     cov_in_union = float(image_metrics["coverage_within_footprint_union"])
@@ -3336,6 +3517,7 @@ def _main() -> int:
         **seam_stats,
         "per_image": stats_images,
         "radiometry": stats_radiometry,
+        "memory_trace": memory_trace,
     }
     if georef_manifest is not None:
         georeference_validation = dict(georef_manifest.get("validation") or {})
@@ -3457,6 +3639,20 @@ def _main() -> int:
                 "DRONESTRATA_MASK_SEMANTICS": "EXPECTED_REGISTERED_SOURCE_FOOTPRINT_UNION",
             },
         )
+        if occ_filled is not None:
+            _write_debug_raster_atomic(
+                drv,
+                debug_dir / "occlusion_filled.tif",
+                np.where(occ_filled, 1, 0).astype(np.uint8),
+                gdal.GDT_Byte,
+                ortho_output_gt,
+                output_projection,
+                nodata=None,
+                description=(
+                    "Occlusion-relaxed fill provenance: 1=real photo texture "
+                    "whose strict visibility could not be certified, 0=strict"
+                ),
+            )
         _write_debug_raster_atomic(
             drv,
             debug_dir / "rgb_validity.tif",
@@ -3669,6 +3865,9 @@ def _main() -> int:
         + json.dumps({k: v for k, v in stats.items() if k != "per_image"}, default=_json_scalar)
     )
 
+    if disk_backed:
+        store.flush(release=True)
+    _memory_trace_probe(memory_trace, "debug_artifacts_done")
     # -- 7. Validation gates ------------------------------------------------------
     failures: list[dict] = []
 
