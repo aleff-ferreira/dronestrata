@@ -237,6 +237,7 @@ def parse_images_txt(path: Path) -> list[dict]:
         t = np.array([float(v) for v in p[5:8]], dtype=np.float64)
         R = qvec2rotmat(qw, qx, qy, qz)
         images.append({
+            "image_id": int(p[0]),
             "name": p[9] if len(p) > 9 else p[-1],
             "camera_id": int(p[8]),
             "R": R,
@@ -268,6 +269,130 @@ def footprint_on_plane(img: dict, cam: dict, z_plane: float, max_reach_m: float 
             p = C + s * scale * d_world
         quad.append([p[0], p[1]])
     return np.array(quad, dtype=np.float64)
+
+
+def _distorted_pixels_on_plane(
+    img: dict,
+    cam: dict,
+    pixels: tuple[tuple[float, float], ...],
+    z_plane: float,
+    *,
+    max_reach_m: float,
+) -> np.ndarray | None:
+    """Inverse-project distorted source pixels onto one horizontal plane."""
+    rotation = np.asarray(img["R"], dtype=np.float64)
+    center = np.asarray(img["center"], dtype=np.float64)
+    footprint: list[list[float]] = []
+    for source_u, source_v in pixels:
+        distorted_x = (source_u - float(cam["cx"])) / float(cam["fx"])
+        distorted_y = (source_v - float(cam["cy"])) / float(cam["fy"])
+        distorted_radius = math.hypot(distorted_x, distorted_y)
+        undistorted_radius = distorted_radius
+        if distorted_radius > 1e-12:
+            k1 = float(cam["k1"])
+            k2 = float(cam["k2"])
+            for _ in range(12):
+                radius2 = undistorted_radius * undistorted_radius
+                polynomial = 1.0 + k1 * radius2 + k2 * radius2 * radius2
+                residual = undistorted_radius * polynomial - distorted_radius
+                derivative = 1.0 + 3.0 * k1 * radius2 + 5.0 * k2 * radius2 * radius2
+                if not math.isfinite(derivative) or abs(derivative) < 1e-9:
+                    return None
+                update = residual / derivative
+                undistorted_radius = max(0.0, undistorted_radius - update)
+                if abs(update) < 1e-12:
+                    break
+            scale = undistorted_radius / distorted_radius
+            normalized_x = distorted_x * scale
+            normalized_y = distorted_y * scale
+        else:
+            normalized_x = distorted_x
+            normalized_y = distorted_y
+        direction_world = rotation.T @ np.asarray(
+            [normalized_x, normalized_y, 1.0],
+            dtype=np.float64,
+        )
+        if abs(float(direction_world[2])) < 1e-9:
+            return None
+        distance = (float(z_plane) - float(center[2])) / float(direction_world[2])
+        if distance <= 0.0:
+            return None
+        point = center + distance * direction_world
+        horizontal_reach = math.hypot(
+            float(point[0] - center[0]),
+            float(point[1] - center[1]),
+        )
+        if horizontal_reach > max_reach_m:
+            point = center + (
+                max_reach_m / horizontal_reach
+            ) * distance * direction_world
+        footprint.append([float(point[0]), float(point[1])])
+    return np.asarray(footprint, dtype=np.float64)
+
+
+def distorted_footprint_on_plane(
+    img: dict,
+    cam: dict,
+    z_plane: float,
+    max_reach_m: float = 600.0,
+) -> np.ndarray | None:
+    """Intersect the four inverse-RADIAL source-domain corners with a plane.
+
+    COLMAP's continuous image domain spans ``[0, width] x [0, height]``.
+    Retaining those bounds also makes the zero-distortion result exactly
+    equivalent to :func:`footprint_on_plane`; using ``width - 1`` here
+    silently contracts the registered-camera support domain by one sample.
+    """
+
+    corners_px = (
+        (0.0, 0.0),
+        (float(cam["w"]), 0.0),
+        (float(cam["w"]), float(cam["h"])),
+        (0.0, float(cam["h"])),
+    )
+    return _distorted_pixels_on_plane(
+        img,
+        cam,
+        corners_px,
+        z_plane,
+        max_reach_m=max_reach_m,
+    )
+
+
+def distorted_image_boundary_on_plane(
+    img: dict,
+    cam: dict,
+    z_plane: float,
+    *,
+    samples_per_edge: int = 33,
+    max_reach_m: float = 600.0,
+) -> np.ndarray | None:
+    """Sample the curved inverse-RADIAL source boundary on a plane.
+
+    Four corners are enough for a pinhole camera, but radial undistortion
+    curves each image edge.  Bounds derived from corners alone can miss an
+    edge extremum and recreate a smaller axis-aligned processing clip.  The
+    caller pads the sampled bounds by at least one DSM cell.
+    """
+
+    if samples_per_edge < 2:
+        raise ValueError("A distorted boundary needs at least two samples per edge")
+    width = float(cam["w"])
+    height = float(cam["h"])
+    unit = np.linspace(0.0, 1.0, samples_per_edge, endpoint=False)
+    pixels = tuple(
+        [(float(value * width), 0.0) for value in unit]
+        + [(width, float(value * height)) for value in unit]
+        + [(float((1.0 - value) * width), height) for value in unit]
+        + [(0.0, float((1.0 - value) * height)) for value in unit]
+    )
+    return _distorted_pixels_on_plane(
+        img,
+        cam,
+        pixels,
+        z_plane,
+        max_reach_m=max_reach_m,
+    )
 
 
 def fill_holes(z: np.ndarray, nodata_mask: np.ndarray, max_iter: int = 8) -> np.ndarray:
@@ -590,41 +715,30 @@ def estimate_tiled_scratch_bytes(width: int, height: int, blend: str) -> int:
     """Worst-case uncompressed scratch storage used by tiled accumulation."""
     if width <= 0 or height <= 0:
         raise ValueError("Raster dimensions must be positive")
-    # WTA consensus persistent arrays: two RGB candidates, three weights, two
-    # image ids, consensus RGB, overlap, footprint union, validity and RGB.
-    bytes_per_pixel = 70 if blend in ("wta-consensus", "seam-opt") else 44 if blend == "wta" else 26
+    # Includes strict/projected counts, occlusion candidates, publication and
+    # invalidation provenance, confidence, and peak seam-decision scratch.
+    # Compression is deliberately not credited.
+    bytes_per_pixel = 90 if blend in ("wta-consensus", "seam-opt") else 56 if blend == "wta" else 30
     return int(width) * int(height) * bytes_per_pixel
 
 
-def apply_occlusion_relaxed_fill(
-    rgb,
-    ids,
-    weights,
+def audit_occlusion_candidates(
     valid,
-    occ_rgb,
     occ_w,
-    occ_id,
-    occ_filled,
     expected,
     *,
     height: int,
     width: int,
     tile_rows: int = 256,
-    maximum_fill_fraction: float = 0.05,
 ) -> dict:
-    """Fill strict-visibility holes with the best real occluded candidate.
+    """Count hidden-ray candidates without publishing their source pixels.
 
-    On steep relief (canopy flanks, facades) entire regions can fail the
-    strict per-view visibility certificate although several photos imaged
-    them; a true-orthophoto without any policy for those cells fragments at
-    fine ground sampling. This fill uses only genuine photo texture that was
-    sampled and quality-ranked during the warp — never interpolation — and
-    every filled cell is recorded in the ``occ_filled`` provenance mask, the
-    debug raster, the stats block, and a confidence downgrade. It runs after
-    the displacement instrument has measured and snapshotted the strict
-    mosaic, and it declines entirely when the candidate area exceeds the
-    fraction bound: gaps at that scale are a capture deficit for the audit
-    and the flight planner, not an occlusion artefact.
+    A source-image sample is not evidence for an output cell when that view's
+    z-buffer assigns the ray to a nearer surface.  The RGB is a real
+    photograph value, but it depicts the foreground owner of the ray rather
+    than the hidden target cell; copying it can duplicate crowns and facade
+    texture.  Keep the best candidate ID and weight as invalidation evidence,
+    but leave the output NoData unless a strictly visible observation exists.
     """
 
     candidate_px = 0
@@ -639,107 +753,19 @@ def apply_occlusion_relaxed_fill(
         )
         candidate_px += int(fillable.sum())
         expected_px += int(expected_tile.sum())
-    if expected_px == 0 or candidate_px == 0:
-        return {"status": "no_candidates", "filled_px": 0, "candidate_px": candidate_px}
-    fraction = candidate_px / expected_px
-    if fraction > maximum_fill_fraction:
-        return {
-            "status": "declined_fraction_bound",
-            "candidate_px": candidate_px,
-            "candidate_fraction_of_expected": fraction,
-            "maximum_fill_fraction": maximum_fill_fraction,
-            "filled_px": 0,
-        }
-    filled = 0
-    for row0 in range(0, height, tile_rows):
-        row1 = min(height, row0 + tile_rows)
-        fillable = (
-            ~np.asarray(valid[row0:row1], dtype=bool)
-            & np.asarray(expected[row0:row1], dtype=bool)
-            & (np.asarray(occ_w[row0:row1]) > 0)
-        )
-        if not fillable.any():
-            continue
-        tile_rgb = rgb[row0:row1]
-        tile_ids = ids[row0:row1]
-        tile_w = weights[row0:row1]
-        tile_valid = valid[row0:row1]
-        tile_mask = occ_filled[row0:row1]
-        tile_rgb[fillable] = np.asarray(occ_rgb[row0:row1])[fillable]
-        tile_ids[fillable] = np.asarray(occ_id[row0:row1])[fillable]
-        tile_w[fillable] = np.asarray(occ_w[row0:row1])[fillable]
-        tile_valid[fillable] = True
-        tile_mask[fillable] = True
-        rgb[row0:row1] = tile_rgb
-        ids[row0:row1] = tile_ids
-        weights[row0:row1] = tile_w
-        valid[row0:row1] = tile_valid
-        occ_filled[row0:row1] = tile_mask
-        filled += int(fillable.sum())
     return {
-        "status": "filled" if filled else "no_candidates",
-        "filled_px": filled,
-        "filled_fraction_of_expected": filled / expected_px,
-        "maximum_fill_fraction": maximum_fill_fraction,
+        "status": "withheld_hidden_rays" if candidate_px else "no_candidates",
+        "candidate_px": candidate_px,
+        "candidate_fraction_of_expected": (
+            candidate_px / expected_px if expected_px else 0.0
+        ),
+        "filled_px": 0,
         "semantics": (
-            "best in-frustum photo texture whose strict visibility could not "
-            "be certified; real content with a weaker occlusion guarantee, "
-            "recorded per-cell in the occlusion provenance mask"
+            "best in-frustum source whose ray failed the strict z-buffer; "
+            "retained as invalidation evidence and never published as the "
+            "hidden output cell"
         ),
     }
-
-
-
-
-def withhold_low_density_blocks(
-    valid,
-    footprint_overlap,
-    *,
-    height,
-    width,
-    resolution_m,
-    block_size_m=3.2,
-    minimum_density=0.75,
-):
-    """Drop whole low-support blocks from the publication footprint.
-
-    A block whose rendered density inside the >=2-view domain falls below
-    ``minimum_density`` is dominated by holes and ragged hole borders;
-    withholding it converts an interior defect into footprint boundary.
-    Returns the number of valid pixels withheld. Operates chunk-wise so
-    memmap-backed masks stay bounded.
-    """
-    block = max(32, int(round(block_size_m / float(resolution_m))))
-    withheld = 0
-    for row0 in range(0, height, block):
-        row1 = min(height, row0 + block)
-        v_rows = np.asarray(valid[row0:row1], dtype=bool)
-        o_rows = np.asarray(footprint_overlap[row0:row1]) >= 2
-        blocks_across = width // block
-        if blocks_across <= 0:
-            continue
-        span = blocks_across * block
-        vb = v_rows[:, :span].reshape(v_rows.shape[0], blocks_across, block)
-        ob = o_rows[:, :span].reshape(o_rows.shape[0], blocks_across, block)
-        valid_counts = vb.sum(axis=(0, 2)).astype(np.float64)
-        expected_counts = ob.sum(axis=(0, 2)).astype(np.float64)
-        with np.errstate(invalid="ignore", divide="ignore"):
-            density = np.where(
-                expected_counts > 0,
-                valid_counts / np.maximum(expected_counts, 1),
-                1.0,
-            )
-        weak = (density > 0) & (density < minimum_density) & (expected_counts > 0)
-        if not weak.any():
-            continue
-        for block_index in np.flatnonzero(weak):
-            col0, col1 = block_index * block, (block_index + 1) * block
-            withheld += int(v_rows[:, col0:col1].sum())
-            v_rows[:, col0:col1] = False
-        valid[row0:row1] = v_rows
-    return withheld
-
-
 def close_isolated_pinholes(
     rgb,
     ids,
@@ -1317,6 +1343,694 @@ def _write_debug_raster_atomic(
         temporary.unlink(missing_ok=True)
 
 
+def _per_image_sparse_track_error(model_dir: Path) -> dict[int, float]:
+    """Return mean sparse-point reprojection error for each COLMAP image id."""
+
+    path = Path(model_dir) / "points3D.txt"
+    if not path.is_file():
+        return {}
+    totals: dict[int, float] = {}
+    counts: dict[int, int] = {}
+    for line in path.read_text(encoding="utf-8", errors="strict").splitlines():
+        if not line or line.startswith("#"):
+            continue
+        fields = line.split()
+        if len(fields) < 10:
+            continue
+        try:
+            error = float(fields[7])
+        except ValueError:
+            continue
+        for offset in range(8, len(fields) - 1, 2):
+            try:
+                image_id = int(fields[offset])
+            except ValueError:
+                continue
+            totals[image_id] = totals.get(image_id, 0.0) + error
+            counts[image_id] = counts.get(image_id, 0) + 1
+    return {
+        image_id: totals[image_id] / counts[image_id]
+        for image_id in totals
+        if counts.get(image_id, 0) > 0
+    }
+
+
+def _projection_surface_normals(
+    surface: np.ndarray,
+    cell_size_m: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return upward unit normals without bridging unsupported cells."""
+
+    values = np.asarray(surface, dtype=np.float32)
+    finite = np.isfinite(values)
+    left = np.roll(values, 1, axis=1)
+    right = np.roll(values, -1, axis=1)
+    up = np.roll(values, 1, axis=0)
+    down = np.roll(values, -1, axis=0)
+    left[:, 0] = values[:, 0]
+    right[:, -1] = values[:, -1]
+    up[0, :] = values[0, :]
+    down[-1, :] = values[-1, :]
+    left = np.where(np.isfinite(left), left, values)
+    right = np.where(np.isfinite(right), right, values)
+    up = np.where(np.isfinite(up), up, values)
+    down = np.where(np.isfinite(down), down, values)
+    step = max(float(cell_size_m), 1e-6) * 2.0
+    dz_dx = (right - left) / step
+    # Raster rows increase southward while world Y increases northward.
+    dz_dy = (up - down) / step
+    normal_x = -dz_dx
+    normal_y = -dz_dy
+    normal_z = np.ones(values.shape, dtype=np.float32)
+    magnitude = np.sqrt(normal_x * normal_x + normal_y * normal_y + normal_z * normal_z)
+    normal_x = np.where(finite, normal_x / magnitude, np.nan).astype(np.float32)
+    normal_y = np.where(finite, normal_y / magnitude, np.nan).astype(np.float32)
+    normal_z = np.where(finite, normal_z / magnitude, np.nan).astype(np.float32)
+    return normal_x, normal_y, normal_z
+
+
+def _projection_surface_curvature(
+    surface: np.ndarray,
+    cell_size_m: float,
+) -> np.ndarray:
+    """Return a signed five-point surface Laplacian without bridging NoData."""
+
+    values = np.asarray(surface, dtype=np.float32)
+    curvature = np.full(values.shape, np.nan, dtype=np.float32)
+    if values.shape[0] < 3 or values.shape[1] < 3:
+        return curvature
+    center = values[1:-1, 1:-1]
+    north = values[:-2, 1:-1]
+    south = values[2:, 1:-1]
+    west = values[1:-1, :-2]
+    east = values[1:-1, 2:]
+    supported = (
+        np.isfinite(center)
+        & np.isfinite(north)
+        & np.isfinite(south)
+        & np.isfinite(west)
+        & np.isfinite(east)
+    )
+    cell_area = max(float(cell_size_m) ** 2, 1e-12)
+    interior = curvature[1:-1, 1:-1]
+    interior[supported] = (
+        north[supported]
+        + south[supported]
+        + west[supported]
+        + east[supported]
+        - 4.0 * center[supported]
+    ) / cell_area
+    return curvature
+
+
+def _winner_projection_axes(
+    *,
+    width: int,
+    row0: int,
+    row1: int,
+    working_ortho_geotransform: tuple[float, ...],
+    surface_geotransform: tuple[float, ...],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return local world and surface-pixel axes for a provenance window."""
+
+    working_x = working_ortho_geotransform[0] + (
+        np.arange(width, dtype=np.float64) + 0.5
+    ) * working_ortho_geotransform[1]
+    working_y = working_ortho_geotransform[3] + (
+        np.arange(row0, row1, dtype=np.float64) + 0.5
+    ) * working_ortho_geotransform[5]
+    # GDAL geotransforms locate pixel *edges*, while array index zero is the
+    # first pixel centre.  Bilinear array coordinates therefore need -0.5.
+    # Omitting it shifts the projection surface half a DSM cell east/south.
+    surface_x = (
+        (working_x - surface_geotransform[0]) / surface_geotransform[1]
+        - 0.5
+    )
+    surface_y = (
+        (working_y - surface_geotransform[3]) / surface_geotransform[5]
+        - 0.5
+    )
+    return working_x, working_y, surface_x, surface_y
+
+
+def _sparse_error_millipixels(value: float | None) -> int | None:
+    """Encode an optional sparse reprojection error without treating NaN as data."""
+
+    if value is None or not math.isfinite(float(value)):
+        return None
+    return int(np.clip(round(float(value) * 1000.0), 0, 65534))
+
+
+def _winner_warp_jacobian(
+    encoded_u: np.ndarray,
+    encoded_v: np.ndarray,
+    winner_id: np.ndarray,
+    valid: np.ndarray,
+    *,
+    write_rows: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Measure the cited winner's local warp, excluding seams and NoData."""
+
+    arrays = (encoded_u, encoded_v, winner_id, valid)
+    if any(array.shape != encoded_u.shape for array in arrays):
+        raise ValueError("Winner-warp inputs must have matching shapes")
+    output_rows = min(max(0, int(write_rows)), encoded_u.shape[0])
+    width = encoded_u.shape[1]
+    jacobian = np.full((output_rows, width), -9999.0, dtype=np.float32)
+    maximum_stretch = np.full((output_rows, width), -9999.0, dtype=np.float32)
+    measurable_output = np.zeros((output_rows, width), dtype=bool)
+    computable_rows = min(output_rows, max(0, encoded_u.shape[0] - 1))
+    if computable_rows <= 0 or width <= 1:
+        return jacobian, maximum_stretch, measurable_output
+
+    source_u = np.where(encoded_u == 65535, np.nan, encoded_u / 8.0)
+    source_v = np.where(encoded_v == 65535, np.nan, encoded_v / 8.0)
+    base_ids = winner_id[:computable_rows, :-1]
+    same_winner = (
+        valid[:computable_rows, :-1]
+        & valid[:computable_rows, 1:]
+        & valid[1:computable_rows + 1, :-1]
+        & (base_ids == winner_id[:computable_rows, 1:])
+        & (base_ids == winner_id[1:computable_rows + 1, :-1])
+        & (base_ids > 0)
+    )
+    du_dx = source_u[:computable_rows, 1:] - source_u[:computable_rows, :-1]
+    dv_dx = source_v[:computable_rows, 1:] - source_v[:computable_rows, :-1]
+    du_dy = source_u[1:computable_rows + 1, :-1] - source_u[:computable_rows, :-1]
+    dv_dy = source_v[1:computable_rows + 1, :-1] - source_v[:computable_rows, :-1]
+    determinant = du_dx * dv_dy - du_dy * dv_dx
+    squared_trace = du_dx * du_dx + du_dy * du_dy + dv_dx * dv_dx + dv_dy * dv_dy
+    discriminant = np.maximum(
+        squared_trace * squared_trace - 4.0 * determinant * determinant,
+        0.0,
+    )
+    singular_maximum = np.sqrt(
+        np.maximum(0.5 * (squared_trace + np.sqrt(discriminant)), 0.0)
+    )
+    measurable = (
+        same_winner
+        & np.isfinite(determinant)
+        & np.isfinite(singular_maximum)
+    )
+    jacobian_view = jacobian[:computable_rows, :-1]
+    stretch_view = maximum_stretch[:computable_rows, :-1]
+    measurable_view = measurable_output[:computable_rows, :-1]
+    jacobian_view[measurable] = determinant[measurable].astype(np.float32)
+    stretch_view[measurable] = singular_maximum[measurable].astype(np.float32)
+    measurable_view[measurable] = True
+    return jacobian, maximum_stretch, measurable_output
+
+
+def _published_observation_difference(
+    published_rgb: np.ndarray,
+    sampled_source_rgb: np.ndarray,
+    *,
+    gain: float | np.ndarray = 1.0,
+    offset: float | np.ndarray = 0.0,
+) -> np.ndarray:
+    """Return channel errors after reproducing publication radiometry."""
+
+    published = np.asarray(published_rgb, dtype=np.uint8)
+    sampled = np.asarray(sampled_source_rgb, dtype=np.float32)
+    if published.shape != sampled.shape or published.ndim != 2 or published.shape[1] != 3:
+        raise ValueError("Published and sampled RGB observations must be Nx3")
+    expected = np.clip(
+        sampled * np.asarray(gain, dtype=np.float32)
+        + np.asarray(offset, dtype=np.float32),
+        0,
+        255,
+    ).astype(np.uint8)
+    return np.abs(
+        published.astype(np.int16) - expected.astype(np.int16)
+    ).astype(np.uint8)
+
+
+def _audit_published_source_observations(
+    *,
+    gdal,
+    observations: dict[int, list[dict[str, np.ndarray]]],
+    image_by_winner: dict[int, dict],
+    images_dir: Path,
+    radiometric: dict[str, tuple[np.ndarray, np.ndarray]],
+    scalar_means: dict[str, float],
+    global_median: float,
+) -> dict[str, object]:
+    """Re-sample a deterministic lattice and verify each winner citation."""
+
+    absolute_errors: list[np.ndarray] = []
+    per_image: list[dict[str, object]] = []
+    unreadable_images: list[str] = []
+    mismatch_pixel_count = 0
+    sampled_pixel_count = 0
+    for winner, chunks in sorted(observations.items()):
+        image = image_by_winner.get(int(winner))
+        if image is None or not chunks:
+            continue
+        name = str(image["name"])
+        dataset = gdal.Open(str(Path(images_dir) / name))
+        if dataset is None:
+            unreadable_images.append(name)
+            continue
+        source = dataset.ReadAsArray()
+        dataset = None
+        if source is None or source.ndim != 3 or source.shape[0] < 3:
+            unreadable_images.append(name)
+            continue
+        source_rgb = np.transpose(source[:3], (1, 2, 0)).astype(np.float32)
+        del source
+        source_u = np.concatenate([chunk["u"] for chunk in chunks])
+        source_v = np.concatenate([chunk["v"] for chunk in chunks])
+        published = np.concatenate([chunk["published_rgb"] for chunk in chunks])
+        sampled = bilinear(source_rgb, source_u, source_v)
+        del source_rgb
+        if name in radiometric:
+            gain, offset = radiometric[name]
+        else:
+            mean = float(scalar_means.get(name, 0.0))
+            gain = float(np.clip(global_median / mean, 0.8, 1.25)) if mean > 1.0 else 1.0
+            offset = 0.0
+        difference = _published_observation_difference(
+            published,
+            sampled,
+            gain=gain,
+            offset=offset,
+        )
+        pixel_mismatch = np.any(difference > 1, axis=1)
+        mismatch_count = int(pixel_mismatch.sum())
+        mismatch_pixel_count += mismatch_count
+        sampled_pixel_count += int(difference.shape[0])
+        absolute_errors.append(difference.reshape(-1))
+        per_image.append({
+            "winner_id": int(winner),
+            "colmap_image_id": int(image["image_id"]),
+            "name": name,
+            "sampled_pixel_count": int(difference.shape[0]),
+            "mean_absolute_channel_error": float(difference.mean()),
+            "maximum_absolute_channel_error": int(difference.max(initial=0)),
+            "pixel_mismatch_count_above_one_level": mismatch_count,
+        })
+    if sampled_pixel_count == 0:
+        return {
+            "status": "not_observable",
+            "reason": (
+                "No cited source observations could be sampled"
+                if not unreadable_images
+                else "Cited source images could not be read"
+            ),
+            "unreadable_images": unreadable_images,
+            "sampled_pixel_count": 0,
+        }
+    errors = np.concatenate(absolute_errors)
+    mismatch_fraction = mismatch_pixel_count / sampled_pixel_count
+    return {
+        "status": "passed" if mismatch_pixel_count == 0 else "failed",
+        "method": (
+            "deterministic output lattice; recompute winner projection, bilinear "
+            "source sampling, and recorded radiometric transform"
+        ),
+        "sampled_pixel_count": sampled_pixel_count,
+        "sampled_channel_count": int(errors.size),
+        "mean_absolute_channel_error": float(errors.mean()),
+        "p99_absolute_channel_error": float(np.quantile(errors, 0.99)),
+        "maximum_absolute_channel_error": int(errors.max(initial=0)),
+        "pixel_mismatch_count_above_one_level": mismatch_pixel_count,
+        "pixel_mismatch_fraction_above_one_level": mismatch_fraction,
+        "tolerance_rgb_levels": 1,
+        "unreadable_images": unreadable_images,
+        "per_image": per_image,
+    }
+
+
+def write_winner_observation_provenance(
+    debug_dir: Path,
+    *,
+    gdal,
+    images: list[dict],
+    cameras: dict[int, dict],
+    winner_id,
+    winner_weight,
+    valid,
+    surface: np.ndarray,
+    surface_geotransform: tuple[float, ...],
+    working_ortho_geotransform: tuple[float, ...],
+    output_geotransform: tuple[float, ...],
+    projection: str,
+    width: int,
+    height: int,
+    model_dir: Path,
+    published_rgb=None,
+    images_dir: Path | None = None,
+    radiometric: dict[str, tuple[np.ndarray, np.ndarray]] | None = None,
+    scalar_means: dict[str, float] | None = None,
+    global_median: float = 128.0,
+    observation_audit_stride: int = 127,
+    tile_rows: int = 256,
+) -> dict[str, object]:
+    """Write source coordinates and geometry for every published winner."""
+
+    debug_dir = Path(debug_dir)
+    coordinate_path = debug_dir / "winner_source_pixel.tif"
+    geometry_path = debug_dir / "winner_observation_geometry.tif"
+    warp_path = debug_dir / "winner_warp_jacobian.tif"
+    coordinate_tmp = coordinate_path.with_name(
+        f".{coordinate_path.name}.{uuid.uuid4().hex}.tmp.tif"
+    )
+    geometry_tmp = geometry_path.with_name(
+        f".{geometry_path.name}.{uuid.uuid4().hex}.tmp.tif"
+    )
+    warp_tmp = warp_path.with_name(
+        f".{warp_path.name}.{uuid.uuid4().hex}.tmp.tif"
+    )
+    options = ["TILED=YES", "COMPRESS=LZW", "BIGTIFF=IF_SAFER"]
+    coordinate_ds = gdal.GetDriverByName("GTiff").Create(
+        str(coordinate_tmp), width, height, 2, gdal.GDT_UInt16, options=options
+    )
+    geometry_ds = gdal.GetDriverByName("GTiff").Create(
+        str(geometry_tmp), width, height, 5, gdal.GDT_UInt16, options=options
+    )
+    warp_ds = gdal.GetDriverByName("GTiff").Create(
+        str(warp_tmp), width, height, 2, gdal.GDT_Float32, options=options
+    )
+    if coordinate_ds is None or geometry_ds is None or warp_ds is None:
+        raise RuntimeError("GDAL could not create winner-observation provenance rasters")
+    for dataset in (coordinate_ds, geometry_ds, warp_ds):
+        dataset.SetGeoTransform(output_geotransform)
+        if projection:
+            dataset.SetProjection(projection)
+        dataset.SetMetadataItem("AREA_OR_POINT", "Area")
+    coordinate_ds.SetMetadataItem("DRONESTRATA_COORDINATE_SCALE", "1/8 source pixel")
+    coordinate_ds.SetMetadataItem("DRONESTRATA_NODATA_VALUE", "65535")
+    geometry_ds.SetMetadataItem(
+        "DRONESTRATA_BAND_SEMANTICS",
+        "INCIDENCE_CENTIDEGREES,VIEW_DISTANCE_CENTIMETRES,"
+        "SOURCE_BOUNDARY_DISTANCE_PIXELS,WINNER_WEIGHT_X10000,"
+        "SOURCE_SPARSE_REPROJECTION_ERROR_MILLIPIXELS",
+    )
+    warp_ds.SetMetadataItem(
+        "DRONESTRATA_BAND_SEMANTICS",
+        "WINNER_SOURCE_WARP_JACOBIAN_DETERMINANT,"
+        "WINNER_SOURCE_WARP_MAXIMUM_SINGULAR_VALUE",
+    )
+    warp_ds.SetMetadataItem(
+        "DRONESTRATA_DIFFERENCE_OPERATOR",
+        "FORWARD_DIFFERENCE_WITHIN_SAME_WINNER_SOURCE_ONLY",
+    )
+    coordinate_descriptions = (
+        "Winning source X coordinate, units 1/8 source pixel",
+        "Winning source Y coordinate, units 1/8 source pixel",
+    )
+    geometry_descriptions = (
+        "Surface-normal incidence angle, centidegrees",
+        "Camera-to-surface distance, centimetres",
+        "Distance to nearest source-image boundary, pixels",
+        "Winner ranking weight times 10000",
+        "Mean sparse-track reprojection error for source image, millipixels",
+    )
+    warp_descriptions = (
+        "Signed source-warp Jacobian determinant, source pixel squared per output pixel squared",
+        "Largest source-warp singular value, source pixels per output pixel",
+    )
+    for index, description in enumerate(coordinate_descriptions, 1):
+        band = coordinate_ds.GetRasterBand(index)
+        band.SetNoDataValue(65535)
+        band.SetDescription(description)
+    for index, description in enumerate(geometry_descriptions, 1):
+        band = geometry_ds.GetRasterBand(index)
+        band.SetNoDataValue(65535)
+        band.SetDescription(description)
+    for index, description in enumerate(warp_descriptions, 1):
+        band = warp_ds.GetRasterBand(index)
+        band.SetNoDataValue(-9999.0)
+        band.SetDescription(description)
+
+    normal_x, normal_y, normal_z = _projection_surface_normals(
+        surface,
+        max(abs(float(surface_geotransform[1])), abs(float(surface_geotransform[5]))),
+    )
+    sparse_error = _per_image_sparse_track_error(model_dir)
+    # Camera poses and the projection surface use COLMAP's local working
+    # frame. Only the artifact geotransform is shifted into the published CRS.
+    # Mixing the published coordinates into the pose equations can silently
+    # produce entirely invalid source-pixel provenance on georeferenced runs.
+    working_x, _, surface_x, _ = _winner_projection_axes(
+        width=width,
+        row0=0,
+        row1=0,
+        working_ortho_geotransform=working_ortho_geotransform,
+        surface_geotransform=surface_geotransform,
+    )
+    image_by_winner = {
+        index: image for index, image in enumerate(images, 1)
+    }
+    encoded_count = 0
+    invalid_projection_count = 0
+    jacobian_count = 0
+    nonpositive_jacobian_count = 0
+    extreme_stretch_count = 0
+    observation_samples: dict[int, list[dict[str, np.ndarray]]] = {}
+    for row0 in range(0, height, tile_rows):
+        row1 = min(height, row0 + tile_rows)
+        projection_row1 = min(height, row1 + 1)
+        write_rows = row1 - row0
+        _, working_y, _, surface_y = _winner_projection_axes(
+            width=width,
+            row0=row0,
+            row1=projection_row1,
+            working_ortho_geotransform=working_ortho_geotransform,
+            surface_geotransform=surface_geotransform,
+        )
+        surface_px, surface_py = np.meshgrid(surface_x, surface_y)
+        world_x, world_y = np.meshgrid(working_x, working_y)
+        world_z = bilinear(surface, surface_px, surface_py)
+        nx = bilinear(normal_x, surface_px, surface_py)
+        ny = bilinear(normal_y, surface_px, surface_py)
+        nz = bilinear(normal_z, surface_px, surface_py)
+        ids = np.asarray(winner_id[row0:projection_row1])
+        valid_tile = np.asarray(valid[row0:projection_row1], dtype=bool)
+        encoded_u = np.full(ids.shape, 65535, dtype=np.uint16)
+        encoded_v = np.full(ids.shape, 65535, dtype=np.uint16)
+        geometry = np.full((*ids.shape, 5), 65535, dtype=np.uint16)
+        for winner in np.unique(ids[valid_tile]):
+            winner_value = int(winner)
+            image = image_by_winner.get(winner_value)
+            if image is None:
+                invalid_projection_count += int(
+                    (valid_tile[:write_rows] & (ids[:write_rows] == winner_value)).sum()
+                )
+                continue
+            mask = valid_tile & (ids == winner_value) & np.isfinite(world_z)
+            if not mask.any():
+                continue
+            camera = cameras[int(image["camera_id"])]
+            rotation = np.asarray(image["R"], dtype=np.float64)
+            translation = np.asarray(image["t"], dtype=np.float64)
+            x = world_x[mask]
+            y = world_y[mask]
+            z = world_z[mask].astype(np.float64)
+            camera_x = rotation[0, 0] * x + rotation[0, 1] * y + rotation[0, 2] * z + translation[0]
+            camera_y = rotation[1, 0] * x + rotation[1, 1] * y + rotation[1, 2] * z + translation[1]
+            camera_z = rotation[2, 0] * x + rotation[2, 1] * y + rotation[2, 2] * z + translation[2]
+            with np.errstate(divide="ignore", invalid="ignore"):
+                normalized_x = camera_x / camera_z
+                normalized_y = camera_y / camera_z
+                radial2 = normalized_x * normalized_x + normalized_y * normalized_y
+                distortion = (
+                    1.0
+                    + float(camera["k1"]) * radial2
+                    + float(camera["k2"]) * radial2 * radial2
+                )
+                source_u = float(camera["fx"]) * normalized_x * distortion + float(camera["cx"])
+                source_v = float(camera["fy"]) * normalized_y * distortion + float(camera["cy"])
+            in_frame = (
+                np.isfinite(source_u)
+                & np.isfinite(source_v)
+                & (camera_z > 0.1)
+                & (source_u >= 0)
+                & (source_u <= float(camera["w"]) - 1)
+                & (source_v >= 0)
+                & (source_v <= float(camera["h"]) - 1)
+            )
+            projected_rows, projected_cols = np.nonzero(mask)
+            invalid_projection_count += int(
+                ((~in_frame) & (projected_rows < write_rows)).sum()
+            )
+            selected_rows = projected_rows[in_frame]
+            selected_cols = projected_cols[in_frame]
+            source_u = source_u[in_frame]
+            source_v = source_v[in_frame]
+            encoded_u[selected_rows, selected_cols] = np.clip(
+                np.rint(source_u * 8.0), 0, 65534
+            ).astype(np.uint16)
+            encoded_v[selected_rows, selected_cols] = np.clip(
+                np.rint(source_v * 8.0), 0, 65534
+            ).astype(np.uint16)
+            if published_rgb is not None and images_dir is not None:
+                global_rows = row0 + selected_rows
+                audit_sample = (
+                    (selected_rows < write_rows)
+                    & (global_rows % max(1, int(observation_audit_stride)) == 0)
+                    & (selected_cols % max(1, int(observation_audit_stride)) == 0)
+                )
+                if (
+                    not audit_sample.any()
+                    and winner_value not in observation_samples
+                    and np.any(selected_rows < write_rows)
+                ):
+                    first_output = int(np.flatnonzero(selected_rows < write_rows)[0])
+                    audit_sample[first_output] = True
+                if audit_sample.any():
+                    observation_samples.setdefault(winner_value, []).append({
+                        "u": source_u[audit_sample].astype(np.float32),
+                        "v": source_v[audit_sample].astype(np.float32),
+                        "published_rgb": np.asarray(
+                            published_rgb[
+                                global_rows[audit_sample],
+                                selected_cols[audit_sample],
+                            ],
+                            dtype=np.uint8,
+                        ).copy(),
+                    })
+
+            center = np.asarray(image["center"], dtype=np.float64)
+            to_camera_x = center[0] - x[in_frame]
+            to_camera_y = center[1] - y[in_frame]
+            to_camera_z = center[2] - z[in_frame]
+            distance = np.sqrt(
+                to_camera_x * to_camera_x
+                + to_camera_y * to_camera_y
+                + to_camera_z * to_camera_z
+            )
+            surface_dot = (
+                nx[mask][in_frame] * to_camera_x
+                + ny[mask][in_frame] * to_camera_y
+                + nz[mask][in_frame] * to_camera_z
+            )
+            cosine = np.clip(surface_dot / np.maximum(distance, 1e-6), 0.0, 1.0)
+            incidence = np.degrees(np.arccos(cosine))
+            boundary_distance = np.minimum.reduce(
+                (
+                    source_u,
+                    source_v,
+                    float(camera["w"]) - 1.0 - source_u,
+                    float(camera["h"]) - 1.0 - source_v,
+                )
+            )
+            weight = np.asarray(winner_weight[row0:projection_row1])[mask][in_frame]
+            error_millipixels = _sparse_error_millipixels(
+                sparse_error.get(int(image["image_id"]))
+            )
+            geometry[selected_rows, selected_cols, 0] = np.clip(
+                np.rint(incidence * 100.0), 0, 65534
+            ).astype(np.uint16)
+            geometry[selected_rows, selected_cols, 1] = np.clip(
+                np.rint(distance * 100.0), 0, 65534
+            ).astype(np.uint16)
+            geometry[selected_rows, selected_cols, 2] = np.clip(
+                np.rint(boundary_distance), 0, 65534
+            ).astype(np.uint16)
+            geometry[selected_rows, selected_cols, 3] = np.clip(
+                np.rint(weight * 10000.0), 0, 65534
+            ).astype(np.uint16)
+            if error_millipixels is not None:
+                geometry[selected_rows, selected_cols, 4] = np.uint16(
+                    error_millipixels
+                )
+            encoded_count += int((selected_rows < write_rows).sum())
+
+        jacobian, maximum_stretch, measurable_jacobian = _winner_warp_jacobian(
+            encoded_u,
+            encoded_v,
+            ids,
+            valid_tile,
+            write_rows=write_rows,
+        )
+        jacobian_count += int(measurable_jacobian.sum())
+        nonpositive_jacobian_count += int(
+            (measurable_jacobian & (jacobian <= 0.0)).sum()
+        )
+        extreme_stretch_count += int(
+            (measurable_jacobian & (maximum_stretch > 6.0)).sum()
+        )
+
+        coordinate_ds.GetRasterBand(1).WriteArray(encoded_u[:write_rows], 0, row0)
+        coordinate_ds.GetRasterBand(2).WriteArray(encoded_v[:write_rows], 0, row0)
+        for band_index in range(5):
+            geometry_ds.GetRasterBand(band_index + 1).WriteArray(
+                geometry[:write_rows, :, band_index], 0, row0
+            )
+        warp_ds.GetRasterBand(1).WriteArray(jacobian, 0, row0)
+        warp_ds.GetRasterBand(2).WriteArray(maximum_stretch, 0, row0)
+        print(
+            f"[ortho] winner provenance {row0 // tile_rows + 1}/"
+            f"{math.ceil(height / tile_rows)} windows; rows={row0 + 1}-{row1}"
+        )
+    coordinate_ds.FlushCache()
+    geometry_ds.FlushCache()
+    warp_ds.FlushCache()
+    coordinate_ds = None
+    geometry_ds = None
+    warp_ds = None
+    os.replace(coordinate_tmp, coordinate_path)
+    os.replace(geometry_tmp, geometry_path)
+    os.replace(warp_tmp, warp_path)
+    observation_agreement = (
+        _audit_published_source_observations(
+            gdal=gdal,
+            observations=observation_samples,
+            image_by_winner=image_by_winner,
+            images_dir=Path(images_dir),
+            radiometric=dict(radiometric or {}),
+            scalar_means=dict(scalar_means or {}),
+            global_median=float(global_median),
+        )
+        if published_rgb is not None and images_dir is not None
+        else {
+            "status": "not_observable",
+            "reason": "Published RGB or source-image directory was not supplied",
+            "sampled_pixel_count": 0,
+        }
+    )
+    return {
+        "schema": "dronestrata.winner-observation-provenance/v1",
+        "source_pixel_artifact": coordinate_path.name,
+        "observation_geometry_artifact": geometry_path.name,
+        "warp_jacobian_artifact": warp_path.name,
+        "encoded_pixel_count": encoded_count,
+        "invalid_projection_count": invalid_projection_count,
+        "source_pixel_scale": "1/8 pixel",
+        "geometry_bands": list(geometry_descriptions),
+        "warp_jacobian": {
+            "measurable_pixel_count": jacobian_count,
+            "nonpositive_pixel_count": nonpositive_jacobian_count,
+            "nonpositive_fraction": (
+                nonpositive_jacobian_count / jacobian_count
+                if jacobian_count else None
+            ),
+            "extreme_stretch_pixel_count": extreme_stretch_count,
+            "extreme_stretch_fraction": (
+                extreme_stretch_count / jacobian_count
+                if jacobian_count else None
+            ),
+            "extreme_stretch_threshold_source_pixels_per_output_pixel": 6.0,
+            "coordinate_quantization_source_pixels": 0.125,
+            "bands": list(warp_descriptions),
+        },
+        "published_source_observation_agreement": observation_agreement,
+        "winner_id_mapping": [
+            {
+                "winner_id": index,
+                "colmap_image_id": int(image["image_id"]),
+                "camera_id": int(image["camera_id"]),
+                "name": str(image["name"]),
+                "mean_sparse_track_reprojection_error_px": sparse_error.get(
+                    int(image["image_id"])
+                ),
+            }
+            for index, image in image_by_winner.items()
+        ],
+    }
+
+
 def relative_evidence_confidence(
     valid: np.ndarray,
     overlap: np.ndarray,
@@ -1358,6 +2072,86 @@ def relative_evidence_confidence(
     return np.where(usable, np.clip(np.rint(score), 1, 100), 0).astype(np.uint8)
 
 
+def encode_rgba_output_tile(
+    rgb: np.ndarray,
+    valid: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Encode straight alpha without conflating valid black RGB with NoData."""
+
+    values = np.asarray(rgb)
+    mask = np.asarray(valid, dtype=bool)
+    if values.ndim != 3 or values.shape[:2] != mask.shape or values.shape[2] != 3:
+        raise ValueError("Output RGB must be HxWx3 and match the validity mask")
+    encoded_rgb = np.clip(values, 0, 255).astype(np.uint8)
+    encoded_rgb[~mask] = 0
+    alpha = np.where(mask, 255, 0).astype(np.uint8)
+    return encoded_rgb, alpha
+
+
+def summarize_confidence_histogram(
+    histogram: np.ndarray,
+    *,
+    value_sum: int,
+    value_count: int,
+    low_confidence_count: int,
+    measured_surface_count: int,
+    bounded_fill_count: int,
+    pdal_neighborhood_count: int = 0,
+) -> dict[str, int | float | None]:
+    """Summarize one complete confidence histogram with consistency checks."""
+
+    counts = np.asarray(histogram, dtype=np.int64)
+    if counts.shape != (101,) or np.any(counts < 0):
+        raise ValueError("Confidence histogram must contain 101 non-negative bins")
+    histogram_count = int(counts[1:].sum(dtype=np.int64))
+    if int(counts[0]) != 0 or histogram_count != int(value_count):
+        raise ValueError("Confidence histogram and valid-pixel count disagree")
+    if not 0 <= int(low_confidence_count) <= int(value_count):
+        raise ValueError("Low-confidence count is outside the valid-pixel domain")
+    if not 0 <= int(measured_surface_count) <= int(value_count):
+        raise ValueError("Measured-surface count is outside the valid-pixel domain")
+    if not 0 <= int(pdal_neighborhood_count) <= int(value_count):
+        raise ValueError("PDAL-neighborhood count is outside the valid-pixel domain")
+    if not 0 <= int(bounded_fill_count) <= int(value_count):
+        raise ValueError("Bounded-fill count is outside the valid-pixel domain")
+    if (
+        int(measured_surface_count)
+        + int(pdal_neighborhood_count)
+        + int(bounded_fill_count)
+        > int(value_count)
+    ):
+        raise ValueError("DSM support-origin counts overlap or exceed the valid-pixel domain")
+    weighted_sum = int(np.dot(np.arange(101, dtype=np.int64), counts))
+    if weighted_sum != int(value_sum):
+        raise ValueError("Confidence histogram and value sum disagree")
+
+    cumulative = np.cumsum(counts)
+
+    def quantile(fraction: float) -> int | None:
+        if value_count <= 0:
+            return None
+        return int(np.searchsorted(cumulative, math.ceil(value_count * fraction)))
+
+    return {
+        "valid_pixel_count": int(value_count),
+        "mean": round(value_sum / value_count, 2) if value_count else None,
+        "p10": quantile(0.10),
+        "median": quantile(0.50),
+        "low_confidence_fraction": (
+            round(low_confidence_count / value_count, 4) if value_count else None
+        ),
+        "measured_dsm_fraction": (
+            round(measured_surface_count / value_count, 4) if value_count else None
+        ),
+        "pdal_neighborhood_fallback_fraction": (
+            round(pdal_neighborhood_count / value_count, 4) if value_count else None
+        ),
+        "bounded_fill_fraction": (
+            round(bounded_fill_count / value_count, 4) if value_count else None
+        ),
+    }
+
+
 def laplacian_variance(gray: np.ndarray, valid: np.ndarray) -> float:
     """Sharpness metric: variance of the Laplacian over valid pixels."""
     lap = (-4.0 * gray
@@ -1365,6 +2159,95 @@ def laplacian_variance(gray: np.ndarray, valid: np.ndarray) -> float:
            + np.roll(gray, 1, 1) + np.roll(gray, -1, 1))
     core = valid & np.roll(valid, 1, 0) & np.roll(valid, -1, 0) & np.roll(valid, 1, 1) & np.roll(valid, -1, 1)
     return float(lap[core].var()) if core.any() else 0.0
+
+
+def seam_contrast_metrics(
+    rgb: np.ndarray,
+    winner_id: np.ndarray,
+    valid: np.ndarray,
+    *,
+    tile_rows: int = 256,
+) -> dict[str, int | float | None]:
+    """Measure source-boundary contrast in both axes without losing tile edges."""
+
+    if rgb.ndim != 3 or rgb.shape[2] != 3:
+        raise ValueError("Seam RGB must be an HxWx3 array")
+    if winner_id.shape != rgb.shape[:2] or valid.shape != rgb.shape[:2]:
+        raise ValueError("Seam RGB, winner IDs, and validity must share one grid")
+    if tile_rows <= 0:
+        raise ValueError("Seam tile height must be positive")
+
+    interior_sum = boundary_sum = 0.0
+    interior_count = boundary_count = 0
+    previous_gray = previous_ids = previous_valid = None
+
+    def accumulate(
+        left_gray: np.ndarray,
+        right_gray: np.ndarray,
+        left_ids: np.ndarray,
+        right_ids: np.ndarray,
+        left_valid: np.ndarray,
+        right_valid: np.ndarray,
+    ) -> None:
+        nonlocal interior_sum, boundary_sum, interior_count, boundary_count
+        comparable = left_valid & right_valid & (left_ids > 0) & (right_ids > 0)
+        same = comparable & (left_ids == right_ids)
+        seam = comparable & (left_ids != right_ids)
+        gradient = np.abs(left_gray - right_gray)
+        interior_sum += float(gradient[same].sum(dtype=np.float64))
+        boundary_sum += float(gradient[seam].sum(dtype=np.float64))
+        interior_count += int(same.sum())
+        boundary_count += int(seam.sum())
+
+    for row0, row1, _, _ in _row_windows(valid.shape[0], tile_rows):
+        gray = np.asarray(rgb[row0:row1], dtype=np.float32).mean(axis=2)
+        ids = np.asarray(winner_id[row0:row1])
+        valid_tile = np.asarray(valid[row0:row1], dtype=bool)
+        if gray.shape[1] > 1:
+            accumulate(
+                gray[:, :-1],
+                gray[:, 1:],
+                ids[:, :-1],
+                ids[:, 1:],
+                valid_tile[:, :-1],
+                valid_tile[:, 1:],
+            )
+        if gray.shape[0] > 1:
+            accumulate(
+                gray[:-1],
+                gray[1:],
+                ids[:-1],
+                ids[1:],
+                valid_tile[:-1],
+                valid_tile[1:],
+            )
+        if previous_gray is not None and gray.shape[0]:
+            accumulate(
+                previous_gray,
+                gray[0],
+                previous_ids,
+                ids[0],
+                previous_valid,
+                valid_tile[0],
+            )
+        if gray.shape[0]:
+            previous_gray = gray[-1].copy()
+            previous_ids = ids[-1].copy()
+            previous_valid = valid_tile[-1].copy()
+
+    interior_gradient = interior_sum / interior_count if interior_count else 0.0
+    boundary_gradient = boundary_sum / boundary_count if boundary_count else 0.0
+    return {
+        "seam_boundary_gradient": round(boundary_gradient, 2),
+        "interior_gradient": round(interior_gradient, 2),
+        "seam_visibility_ratio": (
+            round(boundary_gradient / interior_gradient, 3)
+            if interior_gradient > 0.0 and boundary_count
+            else None
+        ),
+        "seam_boundary_comparison_count": boundary_count,
+        "interior_comparison_count": interior_count,
+    }
 
 
 def tiled_image_metrics(
@@ -1449,6 +2332,68 @@ def bilinear(arr: np.ndarray, px: np.ndarray, py: np.ndarray) -> np.ndarray:
     return out
 
 
+def classify_projected_visibility(
+    projected: np.ndarray,
+    u: np.ndarray,
+    v: np.ndarray,
+    camera_depth: np.ndarray,
+    z_buffer: np.ndarray,
+    *,
+    visibility_bin: int,
+    grid_width: int,
+    grid_height: int,
+    tolerance_m: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return strict-visible and projected-but-occluded masks.
+
+    The occluded mask remains populated when a complete processing window has
+    no strict-visible cell, preventing chunk-boundary-dependent provenance.
+    """
+
+    projected_mask = np.asarray(projected, dtype=bool)
+    if (
+        u.shape != projected_mask.shape
+        or v.shape != projected_mask.shape
+        or camera_depth.shape != projected_mask.shape
+    ):
+        raise ValueError("Visibility arrays must share one shape")
+    if int(grid_width) <= 0 or int(grid_height) <= 0:
+        raise ValueError("Visibility grid dimensions must be positive")
+    strict = np.zeros_like(projected_mask)
+    if projected_mask.any():
+        source_x = np.clip(
+            (u[projected_mask] / max(1, int(visibility_bin))).astype(np.int64),
+            0,
+            int(grid_width) - 1,
+        )
+        source_y = np.clip(
+            (v[projected_mask] / max(1, int(visibility_bin))).astype(np.int64),
+            0,
+            int(grid_height) - 1,
+        )
+        accepted = (
+            camera_depth[projected_mask]
+            <= z_buffer[source_y * int(grid_width) + source_x]
+            + max(0.0, float(tolerance_m))
+        )
+        indices = np.flatnonzero(projected_mask)
+        strict.flat[indices[accepted]] = True
+    return strict, projected_mask & ~strict
+
+
+def observed_qa_expected_domain(
+    projected_count: np.ndarray,
+    flat_footprint_count: np.ndarray,
+) -> np.ndarray:
+    """Keep missing projection surfaces inside an independent QA denominator."""
+
+    projected = np.asarray(projected_count)
+    flat = np.asarray(flat_footprint_count)
+    if projected.shape != flat.shape:
+        raise ValueError("Projected and flat-footprint counts must share one grid")
+    return (projected > 0) | (flat >= 2)
+
+
 def rasterize_quad(
     mask: np.ndarray,
     quad_px: np.ndarray,
@@ -1526,7 +2471,7 @@ def _registered_camera_footprint_union_mask(
         if camera is None:
             unusable.append({"name": image_name, "reason": "missing_camera_model"})
             continue
-        quad = footprint_on_plane(image, camera, float(z_plane))
+        quad = distorted_footprint_on_plane(image, camera, float(z_plane))
         if quad is None or not np.isfinite(quad).all():
             unusable.append({"name": image_name, "reason": "degenerate_or_behind_surface_plane"})
             continue
@@ -1664,7 +2609,7 @@ def _targeted_acquisition_evidence(
         camera = cameras.get(int(image["camera_id"]))
         if camera is None:
             continue
-        quad = footprint_on_plane(image, camera, support_plane_z)
+        quad = distorted_footprint_on_plane(image, camera, support_plane_z)
         if quad is None or not np.isfinite(quad).all():
             continue
         widths.extend([
@@ -1943,11 +2888,18 @@ def _main() -> int:
     global _ACTIVE_ARRAY_STORE, _ACTIVE_CANDIDATE_DIR, _ACTIVE_OUTPUT_PARENT
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--model-dir", required=True, help="COLMAP TXT model dir (undistorted, geo-aligned)")
-    ap.add_argument("--publish-footprint", choices=("overlap2", "union"), default="overlap2",
-                    help="Publication footprint policy: 'overlap2' (default) publishes only "
-                         "the two-or-more-view domain — the same fixed domain the displacement "
-                         "instrument gates on — leaving single-view margins as evidence rather "
-                         "than product claim; 'union' keeps the historical full camera-footprint union.")
+    ap.add_argument(
+        "--publish-footprint",
+        choices=("observed", "overlap2", "union"),
+        default="observed",
+        help=(
+            "Publication footprint policy: 'observed' (default) publishes every pixel "
+            "backed by a cited source observation and evaluates continuity on the actual "
+            "per-pixel projection domain; 'overlap2' retains the legacy two-flat-footprint "
+            "margin trim without coarse block suppression; 'union' retains the historical "
+            "untrimmed camera-footprint behavior."
+        ),
+    )
     ap.add_argument("--radiometry", choices=("band", "block", "scalar"), default="band",
                     help="Exposure harmonization: per-band median gains (default), the "
                          "experimental overlap-graph gain+offset block adjustment, or the "
@@ -2260,7 +3212,47 @@ def _main() -> int:
         nodata_value=nodata,
         validity_mask=validity_mask_value,
     )
-    raw_support = ~nodata_mask
+    rasterized_surface_support = ~nodata_mask
+    count_path = Path(args.dsm).with_name("dsm_raw_count.tif")
+    count_support_evidence: dict[str, object]
+    if count_path.is_file():
+        count_ds = gdal.Open(str(count_path), gdal.GA_ReadOnly)
+        if count_ds is None:
+            raise RuntimeError(f"GDAL could not open DSM point-count evidence: {count_path}")
+        if (
+            count_ds.RasterXSize != ds.RasterXSize
+            or count_ds.RasterYSize != ds.RasterYSize
+            or not np.allclose(count_ds.GetGeoTransform(), gt, atol=1e-9, rtol=0.0)
+        ):
+            raise ValueError("DSM point-count evidence does not match the raw DSM grid")
+        count_values = count_ds.GetRasterBand(1).ReadAsArray()
+        if count_values is None:
+            raise RuntimeError("GDAL could not read DSM point-count evidence")
+        direct_support = (
+            np.isfinite(count_values)
+            & (np.asarray(count_values) > 0)
+            & rasterized_surface_support
+        )
+        count_support_evidence = {
+            "status": "measured",
+            "artifact": str(count_path),
+            "method": "co-registered PDAL point-count raster with window_size=0",
+            "direct_supported_cell_count_full_extent": int(direct_support.sum()),
+        }
+        count_ds = None
+        del count_values
+    else:
+        # A legacy max-Z raster made with a neighborhood window cannot prove
+        # which cells contain an actual fused point.  Preserve the legacy
+        # workflow, but label the evidence as unseparated rather than direct.
+        direct_support = rasterized_surface_support.copy()
+        count_support_evidence = {
+            "status": "not_observable",
+            "artifact": str(count_path),
+            "reason": "co-registered zero-window point-count raster is absent",
+        }
+    pdal_neighborhood_support = rasterized_surface_support & ~direct_support
+    raw_support = direct_support
     invalid_by_gdal_mask_count = (
         int(np.count_nonzero(np.asarray(validity_mask_value) == 0))
         if validity_mask_value is not None else 0
@@ -2272,7 +3264,7 @@ def _main() -> int:
         cell_size_m=dsm_cell_m,
         requested_distance_m=args.dsm_fill_distance_m,
     )
-    finite_raw_elevations = z_raw[raw_support]
+    finite_raw_elevations = z_raw[rasterized_surface_support]
     if finite_raw_elevations.size:
         support_plane_z = float(np.median(finite_raw_elevations))
     else:
@@ -2294,6 +3286,13 @@ def _main() -> int:
         "footprint_union_cell_count": support_domain_cell_count,
         "full_extent_cell_count": int(z_raw.size),
         "raw_supported_cell_count_full_extent": int(np.count_nonzero(raw_support)),
+        "rasterized_surface_seed_cell_count_full_extent": int(
+            np.count_nonzero(rasterized_surface_support)
+        ),
+        "pdal_neighborhood_fallback_cell_count_full_extent": int(
+            np.count_nonzero(pdal_neighborhood_support)
+        ),
+        "direct_support_evidence": count_support_evidence,
         "support_plane_z_m": support_plane_z,
         "gdal_mask_flags": mask_flags,
         "gdal_validity_mask_applied": validity_mask_value is not None,
@@ -2454,9 +3453,15 @@ def _main() -> int:
         support_driver = gdal.GetDriverByName("GTiff")
         if support_driver is None:
             raise RuntimeError("GDAL GTiff driver is unavailable for support diagnostics")
+        raw_support_semantics = (
+            "DIRECT_DENSE_RECONSTRUCTION_SUPPORT"
+            if count_support_evidence.get("status") == "measured"
+            else "LEGACY_UNSEPARATED_RASTER_SUPPORT"
+        )
         support_metadata = {
-            "DRONESTRATA_MASK_SEMANTICS": "DIRECT_DENSE_RECONSTRUCTION_SUPPORT",
+            "DRONESTRATA_MASK_SEMANTICS": raw_support_semantics,
             "DRONESTRATA_METRIC_DEFINITION_VERSION": METRIC_DEFINITION_VERSION,
+            "DRONESTRATA_SUPPORT_EVIDENCE": str(count_support_evidence.get("status")),
         }
         _write_debug_raster_atomic(
             support_driver,
@@ -2480,8 +3485,26 @@ def _main() -> int:
             dsm_output_gt,
             output_projection,
             nodata=0,
-            description="Direct dense-reconstruction DSM support: 1=supported, 0=unsupported",
+            description=(
+                "Direct dense-reconstruction DSM support: 1=supported, 0=unsupported"
+                if count_support_evidence.get("status") == "measured"
+                else "Legacy unseparated raw-raster support; direct point support is not observable"
+            ),
             metadata=support_metadata,
+        )
+        _write_debug_raster_atomic(
+            support_driver,
+            debug_dir / "dsm_pdal_neighborhood_support.tif",
+            np.where(pdal_neighborhood_support, 1, 0).astype(np.uint8),
+            gdal.GDT_Byte,
+            dsm_output_gt,
+            output_projection,
+            nodata=0,
+            description="PDAL neighborhood fallback in raw max-Z raster: 1=no point in this cell, value copied from nearby measured points",
+            metadata={
+                "DRONESTRATA_MASK_SEMANTICS": "PDAL_NEIGHBORHOOD_FALLBACK_SUPPORT",
+                "DRONESTRATA_METRIC_DEFINITION_VERSION": METRIC_DEFINITION_VERSION,
+            },
         )
         _write_debug_raster_atomic(
             support_driver,
@@ -2517,16 +3540,29 @@ def _main() -> int:
         _write_debug_raster_atomic(
             support_driver,
             debug_dir / "dsm_support_origin.tif",
-            np.where(raw_support, 1, np.where(bounded_support, 2, 0)).astype(np.uint8),
+            np.where(
+                raw_support,
+                1,
+                np.where(
+                    pdal_neighborhood_support,
+                    2,
+                    np.where(bounded_support, 3, 0),
+                ),
+            ).astype(np.uint8),
             gdal.GDT_Byte,
             dsm_output_gt,
             output_projection,
             nodata=0,
-            description="DSM support origin: 1=direct reconstruction, 2=bounded interpolation, 0=unsupported",
+            description="DSM support origin: 1=direct reconstruction, 2=PDAL neighborhood fallback, 3=bounded interpolation, 0=unsupported",
             metadata={
                 "DRONESTRATA_MASK_SEMANTICS": "DSM_SUPPORT_ORIGIN",
-                "DRONESTRATA_CLASS_1": "DIRECT_RECONSTRUCTION",
-                "DRONESTRATA_CLASS_2": "BOUNDED_INTERPOLATION",
+                "DRONESTRATA_CLASS_1": (
+                    "DIRECT_RECONSTRUCTION"
+                    if count_support_evidence.get("status") == "measured"
+                    else "LEGACY_UNSEPARATED_RASTER_SUPPORT"
+                ),
+                "DRONESTRATA_CLASS_2": "PDAL_NEIGHBORHOOD_FALLBACK",
+                "DRONESTRATA_CLASS_3": "BOUNDED_INTERPOLATION",
                 "DRONESTRATA_METRIC_DEFINITION_VERSION": METRIC_DEFINITION_VERSION,
             },
         )
@@ -2750,6 +3786,50 @@ def _main() -> int:
     drv = gdal.GetDriverByName("GTiff")
     if drv is None:
         raise RuntimeError("GDAL GTiff driver is unavailable")
+    if debug_dir:
+        projection_surface_curvature = _projection_surface_curvature(
+            z_dsm, max(abs(float(gt[1])), abs(float(gt[5])))
+        )
+        _write_debug_raster_atomic(
+            drv,
+            debug_dir / "dsm_projection_surface.tif",
+            np.where(np.isfinite(z_dsm), z_dsm, -9999.0).astype(np.float32),
+            gdal.GDT_Float32,
+            dsm_output_gt,
+            output_projection,
+            nodata=-9999.0,
+            description=(
+                "Local-frame DSM surface used for source-image projection after "
+                f"regularization level {level}"
+            ),
+            metadata={
+                "DRONESTRATA_SURFACE_ROLE": "IMAGE_PROJECTION_SURFACE",
+                "DRONESTRATA_SMOOTH_LEVEL": str(level),
+                "DRONESTRATA_VERTICAL_FRAME": "LOCAL_CENTERED_RECONSTRUCTION",
+                "DRONESTRATA_METRIC_DEFINITION_VERSION": METRIC_DEFINITION_VERSION,
+            },
+        )
+        _write_debug_raster_atomic(
+            drv,
+            debug_dir / "dsm_projection_curvature.tif",
+            np.where(
+                np.isfinite(projection_surface_curvature),
+                projection_surface_curvature,
+                -9999.0,
+            ).astype(np.float32),
+            gdal.GDT_Float32,
+            dsm_output_gt,
+            output_projection,
+            nodata=-9999.0,
+            description="Signed five-point Laplacian of the image-projection DSM (metres per square metre)",
+            metadata={
+                "DRONESTRATA_SURFACE_ROLE": "PROJECTION_SURFACE_CURVATURE_DIAGNOSTIC",
+                "DRONESTRATA_CURVATURE_OPERATOR": "FIVE_POINT_LAPLACIAN",
+                "DRONESTRATA_UNITS": "1/METRE",
+                "DRONESTRATA_METRIC_DEFINITION_VERSION": METRIC_DEFINITION_VERSION,
+            },
+        )
+        del projection_surface_curvature
     out_dsm = drv.Create(str(candidate_dsm), z_dsm.shape[1], z_dsm.shape[0], 1, gdal.GDT_Float32,
                          options=["COMPRESS=LZW", "TILED=YES"])
     if out_dsm is None:
@@ -2788,23 +3868,27 @@ def _main() -> int:
         second_rgb = store.allocate("second_rgb", (H, W, 3), np.float32)
         second_w = store.allocate("second_w", (H, W), np.float32)
         second_id = store.allocate("second_id", (H, W), np.int16, -1)
-        # Best candidate that projected inside a photo but failed the strict
-        # visibility certificate: real photo texture held back for the
-        # provenance-tagged occlusion fill (never interpolation).
-        occ_rgb = store.allocate("occ_rgb", (H, W, 3), np.float32)
+        # Best source that projects inside a photo but fails the strict
+        # visibility certificate.  Its ID and weight remain invalidation
+        # evidence, but its RGB cannot represent the hidden surface: that
+        # source ray belongs to a nearer z-buffer owner.
         occ_w = store.allocate("occ_w", (H, W), np.float32)
         occ_id = store.allocate("occ_id", (H, W), np.int16, -1)
-        occ_filled = store.allocate("occ_filled", (H, W), np.bool_)
         if consensus:
             # Feathered multi-view mean, used ONLY as a consensus reference for
             # seam placement — never as output colour (that would smear).
             cons_rgb = store.allocate("cons_rgb", (H, W, 3), np.float32)
             cons_w = store.allocate("cons_w", (H, W), np.float32)
     else:
-        occ_filled = None
+        occ_w = None
+        occ_id = None
         sum_rgb = store.allocate("sum_rgb", (H, W, 3), np.float32)
         sum_w = store.allocate("sum_w", (H, W), np.float32)
     overlap = store.allocate("overlap", (H, W), np.uint8)
+    # Per-pixel in-frustum projection count before visibility filtering.  This
+    # is the honest renderer denominator: unlike a median-height footprint
+    # polygon it follows the actual DSM projection over tall relief.
+    projected_count = store.allocate("projected_count", (H, W), np.uint8)
     union_mask = store.allocate("union_mask", (H, W), np.bool_)
     footprint_overlap = store.allocate("footprint_overlap", (H, W), np.uint8)
     z_med = float(np.nanmedian(z_dsm))
@@ -2943,6 +4027,10 @@ def _main() -> int:
     warp_tear_px = 0
     warp_step_px = 0
     footprints = []
+    finite_projection_surface = z_dsm[np.isfinite(z_dsm)]
+    projection_surface_z_min = float(finite_projection_surface.min())
+    projection_surface_z_max = float(finite_projection_surface.max())
+    del finite_projection_surface
     for idx, img in enumerate(images, 1):
         cam = cams[img["camera_id"]]
         path = images_dir / img["name"]
@@ -2953,18 +4041,98 @@ def _main() -> int:
         if quad is None:
             stats_images.append({"name": img["name"], "sampled_px": 0, "note": "degenerate footprint"})
             continue
-        footprints.append({"name": img["name"], "quad": quad.tolist()})
+        relief_footprints = [
+            distorted_footprint_on_plane(img, cam, plane_z)
+            for plane_z in (
+                projection_surface_z_min,
+                z_med,
+                projection_surface_z_max,
+            )
+        ]
+        relief_boundaries = [
+            distorted_image_boundary_on_plane(img, cam, plane_z)
+            for plane_z in (
+                projection_surface_z_min,
+                z_med,
+                projection_surface_z_max,
+            )
+        ]
+        usable_relief_boundaries = [
+            boundary for boundary in relief_boundaries if boundary is not None
+        ]
+        publication_quad = (
+            relief_footprints[1]
+            if relief_footprints[1] is not None
+            else quad
+        )
+        publication_boundary = (
+            relief_boundaries[1]
+            if relief_boundaries[1] is not None
+            else publication_quad
+        )
+        warp_bounds_points = (
+            np.vstack(usable_relief_boundaries)
+            if usable_relief_boundaries
+            else quad
+        )
+        flat_bounds = np.asarray(
+            [
+                quad[:, 0].min(),
+                quad[:, 1].min(),
+                quad[:, 0].max(),
+                quad[:, 1].max(),
+            ],
+            dtype=np.float64,
+        )
+        relief_bounds = np.asarray(
+            [
+                warp_bounds_points[:, 0].min(),
+                warp_bounds_points[:, 1].min(),
+                warp_bounds_points[:, 0].max(),
+                warp_bounds_points[:, 1].max(),
+            ],
+            dtype=np.float64,
+        )
+        warp_bbox_expansion_m = float(
+            np.max(
+                np.asarray(
+                    [
+                        flat_bounds[0] - relief_bounds[0],
+                        flat_bounds[1] - relief_bounds[1],
+                        relief_bounds[2] - flat_bounds[2],
+                        relief_bounds[3] - flat_bounds[3],
+                    ]
+                )
+            )
+        )
+        footprints.append({
+            "name": img["name"],
+            "quad": publication_boundary.tolist(),
+            "legacy_pinhole_median_quad": quad.tolist(),
+            "relief_aware_warp_bounds": relief_bounds.tolist(),
+            "relief_surface_z_range_m": [
+                projection_surface_z_min,
+                projection_surface_z_max,
+            ],
+            "distorted_boundary_samples_per_edge": 33,
+            "warp_bbox_expansion_beyond_flat_plane_m": warp_bbox_expansion_m,
+        })
         quad_px = np.stack([
-            (quad[:, 0] - xmin) / res - 0.5,
-            (ymax - quad[:, 1]) / res - 0.5,
+            (publication_quad[:, 0] - xmin) / res - 0.5,
+            (ymax - publication_quad[:, 1]) / res - 0.5,
         ], axis=1)
         rasterize_quad(union_mask, quad_px, count_mask=footprint_overlap)
 
-        pad = 10.0  # metres beyond the flat-plane footprint (terrain relief)
-        c0 = max(0, int((quad[:, 0].min() - pad - xmin) / res))
-        c1 = min(W, int(math.ceil((quad[:, 0].max() + pad - xmin) / res)))
-        r0 = max(0, int((ymax - (quad[:, 1].max() + pad)) / res))
-        r1 = min(H, int(math.ceil((ymax - (quad[:, 1].min() - pad)) / res)))
+        # Bound the warp from the actual surface-height range and the inverse
+        # source-camera distortion. On the audited forest block every camera
+        # needed more than the former fixed 10 m pad (42.4 m median shortfall),
+        # so that legacy bound truncated legitimate projections along
+        # axis-aligned processing rectangles.
+        pad = max(res, max(abs(float(gt[1])), abs(float(gt[5]))))
+        c0 = max(0, int((relief_bounds[0] - pad - xmin) / res))
+        c1 = min(W, int(math.ceil((relief_bounds[2] + pad - xmin) / res)))
+        r0 = max(0, int((ymax - (relief_bounds[3] + pad)) / res))
+        r1 = min(H, int(math.ceil((ymax - (relief_bounds[1] - pad)) / res)))
         if c0 >= c1 or r0 >= r1:
             stats_images.append({"name": img["name"], "sampled_px": 0, "note": "footprint outside canvas"})
             continue
@@ -2977,8 +4145,11 @@ def _main() -> int:
             rows = np.arange(row_start, row_stop, dtype=np.float32)
             Yg = ymax - (rows + 0.5) * res
             XX, YY = np.meshgrid(Xg, Yg)
-            dsm_px = (XX - gt[0]) / gt[1]
-            dsm_py = (YY - gt[3]) / gt[5]
+            # GDAL transforms describe pixel edges; array indices describe
+            # sample centres.  The former implementation omitted -0.5 and
+            # sampled the surface half a DSM cell away from every output ray.
+            dsm_px = (XX - gt[0]) / gt[1] - 0.5
+            dsm_py = (YY - gt[3]) / gt[5] - 0.5
             ZZ = bilinear(z_dsm, dsm_px, dsm_py)
             Pc_x = R[0, 0] * XX + R[0, 1] * YY + R[0, 2] * ZZ + t[0]
             Pc_y = R[1, 0] * XX + R[1, 1] * YY + R[1, 2] * ZZ + t[1]
@@ -3040,6 +4211,11 @@ def _main() -> int:
         for rr0 in range(r0, r1, tile_rows):
             rr1 = min(r1, rr0 + tile_rows)
             XX, YY, ZZ, u, v, Pc_z, projected = project_rows(rr0, rr1)
+            sl = (slice(rr0, rr1), slice(c0, c1))
+            projected_count[sl] = np.minimum(
+                projected_count[sl].astype(np.uint16) + projected.astype(np.uint16),
+                255,
+            ).astype(np.uint8)
             # Source-view warp-field coherence: adjacent output cells must map
             # to smoothly advancing source coordinates. A sign reversal is a
             # fold-over (the same source content sampled twice = duplicated
@@ -3057,16 +4233,23 @@ def _main() -> int:
                 # multi-pixel spike tears it.
                 warp_fold_px += int((steps * direction < -max(1.5, 0.5 * magnitude)).sum())
                 warp_tear_px += int((np.abs(steps) > max(6.0, 8.0 * magnitude)).sum())
-            inside = np.zeros_like(projected, dtype=bool)
-            if projected.any():
-                ix = np.clip((u[projected] / visibility_bin).astype(np.int64), 0, grid_w - 1)
-                iy = np.clip((v[projected] / visibility_bin).astype(np.int64), 0, grid_h - 1)
-                accepted = Pc_z[projected] <= z_buffer[iy * grid_w + ix] + tolerance
-                indices = np.flatnonzero(projected)
-                inside.flat[indices[accepted]] = True
+            inside, occluded = classify_projected_visibility(
+                projected,
+                u,
+                v,
+                Pc_z,
+                z_buffer,
+                visibility_bin=visibility_bin,
+                grid_width=grid_w,
+                grid_height=grid_h,
+                tolerance_m=tolerance,
+            )
             sampled_total += int(inside.sum())
-            occluded_total += int((projected & ~inside).sum())
-            if not inside.any():
+            occluded_total += int(occluded.sum())
+            # Occlusion evidence must still be recorded when an entire
+            # processing window has no strictly visible cells.  The former
+            # early return made recovery depend on 256-row chunk boundaries.
+            if not projected.any():
                 continue
             uu = np.where(projected, u, 0).astype(np.float32)
             vv = np.where(projected, v, 0).astype(np.float32)
@@ -3083,7 +4266,6 @@ def _main() -> int:
             quality = cos_incidence ** 4 * (0.15 + 0.85 * edge_quality ** 2)
             quality = quality * sharpness_weights.get(img["name"], 1.0)
             wgt = np.where(inside, quality, 0.0).astype(np.float32)
-            sl = (slice(rr0, rr1), slice(c0, c1))
             if wta:
                 b_w = best_w[sl]
                 b_rgb = best_rgb[sl]
@@ -3112,18 +4294,14 @@ def _main() -> int:
                 if consensus:
                     cons_rgb[sl] += colors * wgt[..., None]
                     cons_w[sl] += wgt
-                occluded = projected & ~inside
                 if occluded.any():
                     occ_quality = np.where(occluded, quality, 0.0).astype(np.float32)
                     o_w = occ_w[sl]
                     o_better = occ_quality > o_w
                     if o_better.any():
-                        o_rgb = occ_rgb[sl]
                         o_id = occ_id[sl]
-                        o_rgb[o_better] = colors[o_better]
                         o_w[o_better] = occ_quality[o_better]
                         o_id[o_better] = idx
-                        occ_rgb[sl] = o_rgb
                         occ_w[sl] = o_w
                         occ_id[sl] = o_id
             else:
@@ -3142,6 +4320,10 @@ def _main() -> int:
             "occluded_px": occluded_total,
             "gain": round(gain, 3),
             "sharpness_weight": round(sharpness_weights.get(img["name"], 1.0), 3),
+            "warp_bbox_expansion_beyond_flat_plane_m": round(
+                warp_bbox_expansion_m,
+                3,
+            ),
             "band_gain": [round(float(v), 4) for v in band_gain] if band_gain is not None else None,
             "band_offset": [round(float(v), 2) for v in band_offset] if band_offset is not None else None,
         })
@@ -3189,7 +4371,10 @@ def _main() -> int:
             eligible_map = store.allocate("consensus_eligible", (H, W), np.bool_)
             threshold_map = store.allocate("consensus_threshold", (H, W), np.float32, 6.0)
             full_cols = np.arange(W, dtype=np.float32)
-            relief_px = (xmin + (full_cols + 0.5) * res - gt[0]) / gt[1]
+            relief_px = (
+                (xmin + (full_cols + 0.5) * res - gt[0]) / gt[1]
+                - 0.5
+            )
             score_windows = list(_row_windows(H, tile_rows))
             print(f"[ortho] optimizing seam consensus in {len(score_windows)} bounded windows")
             for window_index, (row0, row1, _, _) in enumerate(score_windows, 1):
@@ -3201,7 +4386,10 @@ def _main() -> int:
                 d_sec = np.abs(second_rgb[sl] - mean_ref).mean(axis=2)
                 if relief_dsm is not None:
                     rows = np.arange(row0, row1, dtype=np.float32)
-                    relief_py = (ymax - (rows + 0.5) * res - gt[3]) / gt[5]
+                    relief_py = (
+                        (ymax - (rows + 0.5) * res - gt[3]) / gt[5]
+                        - 0.5
+                    )
                     px_grid, py_grid = np.meshgrid(relief_px, relief_py)
                     relief = bilinear(relief_dsm, px_grid, py_grid)
                     risk = (relief > 2.0) | (np.abs(best_rgb[sl] - second_rgb[sl]).mean(axis=2) > 30.0)
@@ -3304,8 +4492,6 @@ def _main() -> int:
         diff_hist = np.zeros(2551, dtype=np.int64)
         diff_sum = 0.0
         diff_count = 0
-        interior_sum = boundary_sum = 0.0
-        interior_count = boundary_count = 0
         for row0, row1, _, _ in _row_windows(H, tile_rows):
             both_tile = valid[row0:row1] & (second_w[row0:row1] > 0)
             diff_tile = np.abs(best_rgb[row0:row1] - second_rgb[row0:row1]).mean(axis=2)
@@ -3314,16 +4500,6 @@ def _main() -> int:
                 diff_hist += np.histogram(values, bins=2551, range=(0.0, 255.1))[0]
                 diff_sum += float(values.sum(dtype=np.float64))
                 diff_count += int(values.size)
-            gray_tile = rgb8[row0:row1].astype(np.float32).mean(axis=2)
-            valid_tile = valid[row0:row1]
-            ids = best_id[row0:row1]
-            same = (ids[:, :-1] == ids[:, 1:]) & valid_tile[:, :-1] & valid_tile[:, 1:]
-            seam = (ids[:, :-1] != ids[:, 1:]) & valid_tile[:, :-1] & valid_tile[:, 1:] & (ids[:, :-1] >= 0) & (ids[:, 1:] >= 0)
-            gradients = np.abs(gray_tile[:, :-1] - gray_tile[:, 1:])
-            interior_sum += float(gradients[same].sum(dtype=np.float64))
-            boundary_sum += float(gradients[seam].sum(dtype=np.float64))
-            interior_count += int(same.sum())
-            boundary_count += int(seam.sum())
 
         def diff_quantile(fraction: float) -> float:
             if diff_count <= 0:
@@ -3338,12 +4514,16 @@ def _main() -> int:
                 "overlap_color_diff_p90": round(diff_quantile(0.9), 2),
             })
         # Seam visibility: colour step across winner boundaries vs the interior
-        # texture gradient. ~1.0 = seams as invisible as normal texture.
-        interior_grad = interior_sum / interior_count if interior_count else 0.0
-        boundary_grad = boundary_sum / boundary_count if boundary_count else 0.0
-        seam_stats["seam_boundary_gradient"] = round(boundary_grad, 2)
-        seam_stats["interior_gradient"] = round(interior_grad, 2)
-        seam_stats["seam_visibility_ratio"] = round(boundary_grad / interior_grad, 3) if interior_grad > 0 else None
+        # texture gradient. ~1.0 = seams as invisible as normal texture. Both
+        # axes and the exact processing-window boundaries are included.
+        seam_stats.update(
+            seam_contrast_metrics(
+                rgb8,
+                best_id,
+                valid,
+                tile_rows=tile_rows,
+            )
+        )
         # Fixed source-footprint-overlap grid. Measurement locations do not
         # disappear when a candidate drops difficult RGB or runner-up pixels.
         _memory_trace_probe(memory_trace, "seam_consensus_done")
@@ -3368,32 +4548,37 @@ def _main() -> int:
                 footprint_overlap >= 2,
                 context_size_px=192,
             )
-        # Pinhole closure runs strictly AFTER the displacement instrument has
-        # measured and snapshotted the raw views: interpolated cells must
-        # never enter the alignment evidence.
+        # Neighbor-median RGB is inpainting even when the neighborhood is
+        # small.  It cannot truthfully cite one source observation, so the
+        # publication renderer leaves those cells NoData.
         if disk_backed:
             store.flush(release=True)
         _memory_trace_probe(memory_trace, "displacement_measured")
-        seam_stats["pinhole_closure"] = close_isolated_pinholes(
-            best_rgb, best_id, best_w, valid,
+        seam_stats["pinhole_closure"] = {
+            "status": "disabled",
+            "reason": "publication pixels must map to an actual source observation",
+            "filled_px": 0,
+        }
+        seam_stats["occlusion_candidates"] = audit_occlusion_candidates(
+            valid,
+            occ_w,
+            projected_count,
             height=H, width=W, tile_rows=tile_rows,
         )
-        seam_stats["occlusion_relaxed_fill"] = apply_occlusion_relaxed_fill(
-            best_rgb, best_id, best_w, valid,
-            occ_rgb, occ_w, occ_id, occ_filled,
-            union_mask,
-            height=H, width=W, tile_rows=tile_rows,
-        )
-        publication_policy = getattr(args, "publish_footprint", "overlap2")
+        seam_stats["occlusion_relaxed_fill"] = {
+            "status": "disabled",
+            "filled_px": 0,
+            "reason": (
+                "a ray rejected by the per-view z-buffer depicts its nearer "
+                "foreground owner, not the hidden output surface"
+            ),
+        }
+        publication_policy = getattr(args, "publish_footprint", "observed")
         trimmed_px = 0
         if publication_policy == "overlap2":
-            # Reliable publication footprint: the mosaic claims only the
-            # >=2-view domain (identical to the displacement instrument's
-            # fixed domain). Single-view margins hold the majority of hole
-            # defects (measured: 78 -> 11 internal holes on the Fazenda Boa
-            # Fe native build when restricted to this domain) and carry no
-            # measurable alignment evidence; they remain in the debug
-            # rasters as evidence, not in the published product.
+            # Compatibility-only margin trim.  This flat-plane approximation
+            # is never the default over tall canopy and never drops whole
+            # processing blocks.
             for trim_row0 in range(0, H, tile_rows):
                 trim_row1 = min(H, trim_row0 + tile_rows)
                 reliable = np.asarray(footprint_overlap[trim_row0:trim_row1]) >= 2
@@ -3403,30 +4588,54 @@ def _main() -> int:
                     tile_valid[drop] = False
                     valid[trim_row0:trim_row1] = tile_valid
                     trimmed_px += int(drop.sum())
-        if publication_policy == "overlap2":
-            # Second conservatism stage: withhold whole low-density blocks
-            # (~3.2 m). Where fewer than 75% of a block's expected cells
-            # rendered, holes and their ragged borders dominate the block;
-            # publishing the block trades geometric reliability for area.
-            # Withholding it moves the defect from product interior to
-            # footprint boundary — a smaller, reliable map. Real texture is
-            # never invented and no gate is touched; the area is recorded.
-            block_trimmed_px = withhold_low_density_blocks(
-                valid, footprint_overlap, height=H, width=W, resolution_m=res
-            )
-            trimmed_px += block_trimmed_px
+        if publication_policy == "union":
+            publication_mask = union_mask
+            publication_domain_name = "flat_plane_registered_source_footprint_union"
+        else:
             publication_mask = store.allocate("publication_mask", (H, W), np.bool_)
             for trim_row0 in range(0, H, tile_rows):
                 trim_row1 = min(H, trim_row0 + tile_rows)
                 publication_mask[trim_row0:trim_row1] = (
                     np.asarray(footprint_overlap[trim_row0:trim_row1]) >= 2
+                    if publication_policy == "overlap2"
+                    else np.asarray(projected_count[trim_row0:trim_row1]) > 0
                 )
-        else:
-            publication_mask = union_mask
+            publication_domain_name = (
+                "legacy_flat_plane_source_footprint_overlap_at_least_two"
+                if publication_policy == "overlap2"
+                else "actual_dsm_projected_source_observation_domain"
+            )
+        qa_expected_domain = publication_mask
+        qa_domain_name = publication_domain_name
+        if publication_policy == "observed":
+            # Actual projections alone are a circular QA denominator: a
+            # missing DSM cell produces no projection and could therefore
+            # erase itself from the hole metric. Keep the relief-aware domain
+            # while adding the independent >=2-camera flat-footprint domain.
+            qa_expected_domain = store.allocate(
+                "qa_expected_domain",
+                (H, W),
+                np.bool_,
+            )
+            for trim_row0 in range(0, H, tile_rows):
+                trim_row1 = min(H, trim_row0 + tile_rows)
+                qa_expected_domain[trim_row0:trim_row1] = (
+                    observed_qa_expected_domain(
+                        projected_count[trim_row0:trim_row1],
+                        footprint_overlap[trim_row0:trim_row1],
+                    )
+                )
+            qa_domain_name = (
+                "actual_dsm_projected_domain_union_independent_flat_plane_"
+                "source_overlap_at_least_two"
+            )
         seam_stats["publication_footprint"] = {
             "policy": publication_policy,
             "trimmed_px": trimmed_px,
             "trimmed_area_m2": trimmed_px * res * res,
+            "coarse_block_suppression": "disabled",
+            "domain": publication_domain_name,
+            "qa_expected_domain": qa_domain_name,
         }
         winner_boundary_px = 0
         winner_valid_px = 0
@@ -3498,17 +4707,28 @@ def _main() -> int:
             rgb8[row0:row1] = tile_rgb
 
     confidence = None
+    multiview_difference_raster = None
+    invalidation_reason = None
+    invalidation_histogram = np.zeros(8, dtype=np.int64)
     confidence_summary: dict[str, object] = {
         "status": "not_generated",
         "meaning": "relative reconstruction evidence; not absolute positional accuracy",
     }
     if debug_dir:
         confidence = store.allocate("relative_confidence", (H, W), np.uint8)
+        if wta:
+            # 255 is NoData (no independently ranked runner-up); measurable
+            # disagreement is encoded as 0..254 mean absolute RGB levels.
+            multiview_difference_raster = store.allocate(
+                "multiview_difference", (H, W), np.uint8, 255
+            )
+        invalidation_reason = store.allocate("invalidation_reason", (H, W), np.uint8)
         confidence_histogram = np.zeros(101, dtype=np.int64)
         confidence_sum = 0
         confidence_count = 0
         low_confidence_count = 0
         measured_surface_count = 0
+        pdal_neighborhood_count = 0
         bounded_fill_count = 0
         x_coordinates = xmin + (np.arange(W, dtype=np.float64) + 0.5) * res
         dsm_x = np.floor((x_coordinates - gt[0]) / gt[1]).astype(np.int64)
@@ -3522,11 +4742,28 @@ def _main() -> int:
             dsm_y_safe = np.clip(dsm_y, 0, raw_support.shape[0] - 1)
             in_surface = dsm_y_ok[:, None] & dsm_x_ok[None, :]
             raw_tile = raw_support[dsm_y_safe[:, None], dsm_x_safe[None, :]] & in_surface
+            pdal_tile = (
+                pdal_neighborhood_support[
+                    dsm_y_safe[:, None],
+                    dsm_x_safe[None, :],
+                ]
+                & in_surface
+            )
             bounded_tile = bounded_support[dsm_y_safe[:, None], dsm_x_safe[None, :]] & in_surface
             difference = (
                 np.abs(best_rgb[row0:row1] - second_rgb[row0:row1]).mean(axis=2)
                 if wta else None
             )
+            if multiview_difference_raster is not None and difference is not None:
+                measurable_difference = (
+                    np.asarray(valid[row0:row1], dtype=bool)
+                    & (np.asarray(second_w[row0:row1]) > 0)
+                )
+                encoded_difference = np.full(difference.shape, 255, dtype=np.uint8)
+                encoded_difference[measurable_difference] = np.clip(
+                    np.rint(difference[measurable_difference]), 0, 254
+                ).astype(np.uint8)
+                multiview_difference_raster[row0:row1] = encoded_difference
             tile = relative_evidence_confidence(
                 valid[row0:row1],
                 overlap[row0:row1],
@@ -3535,46 +4772,56 @@ def _main() -> int:
                 best_view_weight=best_w[row0:row1] if wta else None,
                 multiview_difference=difference,
             )
-            if occ_filled is not None:
-                # Occlusion-filled texture carries a weaker visibility
-                # guarantee; halve its relative-evidence confidence.
-                occ_tile = np.asarray(occ_filled[row0:row1], dtype=bool)
-                if occ_tile.any():
-                    tile = np.where(occ_tile, np.maximum(tile // 2, 1).astype(tile.dtype), tile)
             confidence[row0:row1] = tile
             values = tile[tile > 0]
             if values.size:
                 confidence_histogram += np.bincount(values, minlength=101)[:101]
                 confidence_sum += int(values.sum(dtype=np.int64))
+            confidence_count += int(values.size)
+            low_confidence_count += int((values < 50).sum())
             if disk_backed and window_index % 3 == 0:
                 store.flush(release=True)
-                confidence_count += int(values.size)
-                low_confidence_count += int((values < 50).sum())
             valid_tile = valid[row0:row1]
             measured_surface_count += int((valid_tile & raw_tile).sum())
-            bounded_fill_count += int((valid_tile & bounded_tile & ~raw_tile).sum())
+            pdal_neighborhood_count += int((valid_tile & pdal_tile).sum())
+            bounded_fill_count += int(
+                (valid_tile & bounded_tile & ~raw_tile & ~pdal_tile).sum()
+            )
+            projected_tile = np.asarray(projected_count[row0:row1]) > 0
+            strict_tile = np.asarray(overlap[row0:row1]) > 0
+            flat_footprint_tile = np.asarray(union_mask[row0:row1], dtype=bool)
+            reason_tile = np.zeros(valid_tile.shape, dtype=np.uint8)
+            reason_tile[flat_footprint_tile & ~bounded_tile] = 3
+            reason_tile[flat_footprint_tile & bounded_tile & ~projected_tile] = 4
+            reason_tile[projected_tile & ~strict_tile] = 5
+            reason_tile[projected_tile & strict_tile & ~valid_tile] = 6
+            if wta:
+                policy_excluded = (np.asarray(best_id[row0:row1]) >= 0) & ~valid_tile
+                reason_tile[policy_excluded] = 7
+            reason_tile[valid_tile] = 1
+            invalidation_reason[row0:row1] = reason_tile
+            invalidation_histogram += np.bincount(
+                reason_tile.ravel(), minlength=len(invalidation_histogram)
+            )[: len(invalidation_histogram)]
             print(
                 f"[ortho] confidence evidence {window_index}/{len(confidence_windows)} windows; "
                 f"rows={row0 + 1}-{row1}"
             )
-
-        def confidence_quantile(fraction: float) -> int | None:
-            if confidence_count <= 0:
-                return None
-            return int(np.searchsorted(np.cumsum(confidence_histogram), math.ceil(confidence_count * fraction)))
 
         confidence_summary = {
             "status": "generated",
             "artifact": "confidence.tif",
             "scale": "1-100; 0=NoData",
             "meaning": "relative reconstruction evidence; not absolute positional accuracy",
-            "valid_pixel_count": confidence_count,
-            "mean": round(confidence_sum / confidence_count, 2) if confidence_count else None,
-            "p10": confidence_quantile(0.10),
-            "median": confidence_quantile(0.50),
-            "low_confidence_fraction": round(low_confidence_count / confidence_count, 4) if confidence_count else None,
-            "measured_dsm_fraction": round(measured_surface_count / confidence_count, 4) if confidence_count else None,
-            "bounded_fill_fraction": round(bounded_fill_count / confidence_count, 4) if confidence_count else None,
+            **summarize_confidence_histogram(
+                confidence_histogram,
+                value_sum=confidence_sum,
+                value_count=confidence_count,
+                low_confidence_count=low_confidence_count,
+                measured_surface_count=measured_surface_count,
+                pdal_neighborhood_count=pdal_neighborhood_count,
+                bounded_fill_count=bounded_fill_count,
+            ),
             "inputs": ["source_view_count", "view_incidence", "multiview_appearance_disagreement", "dsm_support_origin"],
         }
 
@@ -3601,9 +4848,13 @@ def _main() -> int:
     ab.SetMetadataItem("DRONESTRATA_NODATA_ROLE", "TRANSPARENCY")
     output_windows = list(_row_windows(H, tile_rows))
     for window_index, (row0, row1, _, _) in enumerate(output_windows, 1):
+        output_rgb, output_alpha = encode_rgba_output_tile(
+            rgb8[row0:row1],
+            valid[row0:row1],
+        )
         for ch, color_band in enumerate(color_bands):
-            color_band.WriteArray(rgb8[row0:row1, :, ch], 0, row0)
-        ab.WriteArray(np.where(valid[row0:row1], 255, 0).astype(np.uint8), 0, row0)
+            color_band.WriteArray(output_rgb[:, :, ch], 0, row0)
+        ab.WriteArray(output_alpha, 0, row0)
         print(
             f"[ortho] writing output {window_index}/{len(output_windows)} windows; "
             f"rows={row0 + 1}-{row1}"
@@ -3615,26 +4866,27 @@ def _main() -> int:
         store.flush(release=True)
     _memory_trace_probe(memory_trace, "compose_export_done")
     # -- 6. Debug artifacts ------------------------------------------------------
-    metrics_domain = publication_mask if wta else union_mask
+    metrics_domain = qa_expected_domain if wta else union_mask
     image_metrics = tiled_image_metrics(rgb8, valid, overlap, metrics_domain, tile_rows=tile_rows)
     image_metrics["coverage_domain"] = (
-        "publication_footprint_overlap2" if (wta and metrics_domain is not union_mask)
-        else "registered_source_footprint_union"
+        qa_domain_name if wta else "flat_plane_registered_source_footprint_union"
     )
     cov_in_union = float(image_metrics["coverage_within_footprint_union"])
     frag = largest_fragment_fraction(valid)
     raster_integrity = fragmentation_metrics(
         valid,
-        union_mask,
+        metrics_domain,
         pixel_size_m=res,
         supporting_masks={
             "winner": (best_id >= 0) if wta else valid,
-            "projected_source_overlap": footprint_overlap >= 2,
+            "strictly_visible_source": overlap > 0,
+            "flat_plane_source_overlap_at_least_two": footprint_overlap >= 2,
         },
+        domain_name=image_metrics["coverage_domain"],
     )
     integrity_masks = fragmentation_analysis_masks(
         valid,
-        union_mask,
+        metrics_domain,
         pixel_size_m=res,
     )
     imgs_ok = sum(1 for s in stats_images if s.get("sampled_px", 0) > 0)
@@ -3691,6 +4943,7 @@ def _main() -> int:
         "unregistered_images": sorted(set(source_names) - registered_names),
         "images_contributing": imgs_ok,
         "coverage_within_footprint_union": round(cov_in_union, 4),
+        "coverage_within_expected_domain": round(cov_in_union, 4),
         "coverage_domain": image_metrics["coverage_domain"],
         "required_coverage_fraction": round(float(args.min_coverage), 4),
         "coverage_of_canvas": round(float(image_metrics["coverage_of_canvas"]), 4),
@@ -3714,6 +4967,19 @@ def _main() -> int:
         "dsm_fill_distance_m": selected_fill_distance_m,
         "dsm_fill_distance_mode": "explicit" if fill_option_was_supplied else "automatic",
         "relative_confidence": confidence_summary,
+        "invalidation_reasons": {
+            "artifact": "invalidation_reason.tif" if invalidation_reason is not None else None,
+            "class_pixel_counts": {
+                "outside_diagnostic_domain": int(invalidation_histogram[0]),
+                "published_strict_visibility": int(invalidation_histogram[1]),
+                "retired_unsafe_occlusion_publication_class": int(invalidation_histogram[2]),
+                "missing_bounded_surface": int(invalidation_histogram[3]),
+                "bounded_surface_without_source_projection": int(invalidation_histogram[4]),
+                "all_projected_sources_failed_strict_visibility": int(invalidation_histogram[5]),
+                "strict_support_not_published": int(invalidation_histogram[6]),
+                "legacy_publication_policy_exclusion": int(invalidation_histogram[7]),
+            },
+        },
         "memory_preflight": memory_preflight,
         "occlusion_rejected_px": sum(int(item.get("occluded_px", 0)) for item in stats_images),
         "mean_overlap_where_valid": round(float(image_metrics["mean_overlap_where_valid"]), 2),
@@ -3778,22 +5044,30 @@ def _main() -> int:
                 "reason": str(exc),
             }
     metric_evidence = {
-        "coverage_within_footprint_union": {"status": "measured", "method": "projected source-camera footprint union"},
+        "coverage_within_footprint_union": {
+            "status": "measured",
+            "method": image_metrics["coverage_domain"],
+            "legacy_metric_name": True,
+        },
+        "coverage_within_expected_domain": {
+            "status": "measured",
+            "method": image_metrics["coverage_domain"],
+        },
         "coverage_of_canvas": {"status": "measured", "method": "orthomosaic alpha"},
         "largest_fragment_fraction": {"status": "measured", "method": "4-connected orthomosaic alpha"},
         "valid_rgb_fraction_within_expected_footprint": {
             "status": "measured",
-            "method": "orthomosaic alpha inside the projected source-camera footprint union",
+            "method": f"orthomosaic alpha inside {image_metrics['coverage_domain']}",
             "metric_definition_version": METRIC_DEFINITION_VERSION,
         },
         "internal_nodata_fraction": {
             "status": "measured",
-            "method": "orthomosaic alpha inside the edge-eroded projected source-camera footprint union",
+            "method": f"orthomosaic alpha inside edge-eroded {image_metrics['coverage_domain']}",
             "metric_definition_version": METRIC_DEFINITION_VERSION,
         },
         "low_valid_density_fraction": {
             "status": "measured",
-            "method": "block-valid density inside the edge-eroded projected source-camera footprint union",
+            "method": f"block-valid density inside edge-eroded {image_metrics['coverage_domain']}",
             "metric_definition_version": METRIC_DEFINITION_VERSION,
         },
         "largest_internal_hole_area_m2": {
@@ -3839,30 +5113,90 @@ def _main() -> int:
         _write_debug_raster_atomic(
             drv,
             debug_dir / "expected_footprint.tif",
-            np.where(metrics_domain if wta else union_mask, 1, 0).astype(np.uint8),
+            np.where(metrics_domain, 1, 0).astype(np.uint8),
             gdal.GDT_Byte,
             ortho_output_gt,
             output_projection,
             nodata=0,
-            description="Declared publication footprint (policy-dependent): 1=inside, 0=outside",
+            description="QA expected domain for the selected publication policy: 1=inside, 0=outside",
             metadata={
                 **mask_metadata,
-                "DRONESTRATA_MASK_SEMANTICS": "EXPECTED_REGISTERED_SOURCE_FOOTPRINT_UNION",
+                "DRONESTRATA_MASK_SEMANTICS": image_metrics["coverage_domain"],
             },
         )
-        if occ_filled is not None:
+        _write_debug_raster_atomic(
+            drv,
+            debug_dir / "projected_source_count.tif",
+            projected_count,
+            gdal.GDT_Byte,
+            ortho_output_gt,
+            output_projection,
+            nodata=0,
+            description="Number of source images whose frusta contain the DSM-projected cell before visibility filtering",
+            metadata={
+                **mask_metadata,
+                "DRONESTRATA_MASK_SEMANTICS": "ACTUAL_DSM_PROJECTED_SOURCE_COUNT_BEFORE_VISIBILITY",
+            },
+        )
+        if invalidation_reason is not None:
             _write_debug_raster_atomic(
                 drv,
-                debug_dir / "occlusion_filled.tif",
-                np.where(occ_filled, 1, 0).astype(np.uint8),
+                debug_dir / "invalidation_reason.tif",
+                invalidation_reason,
                 gdal.GDT_Byte,
                 ortho_output_gt,
                 output_projection,
-                nodata=None,
+                nodata=0,
+                description="Per-pixel publication or invalidation reason; see class metadata",
+                metadata={
+                    **mask_metadata,
+                    "DRONESTRATA_MASK_SEMANTICS": "ORTHOMOSAIC_INVALIDATION_REASON",
+                    "DRONESTRATA_CLASS_0": "OUTSIDE_DIAGNOSTIC_DOMAIN",
+                    "DRONESTRATA_CLASS_1": "PUBLISHED_STRICT_VISIBILITY",
+                    "DRONESTRATA_CLASS_2": "RETIRED_UNSAFE_OCCLUSION_PUBLICATION_CLASS",
+                    "DRONESTRATA_CLASS_3": "MISSING_BOUNDED_SURFACE",
+                    "DRONESTRATA_CLASS_4": "BOUNDED_SURFACE_WITHOUT_SOURCE_PROJECTION",
+                    "DRONESTRATA_CLASS_5": "ALL_PROJECTED_SOURCES_FAILED_STRICT_VISIBILITY",
+                    "DRONESTRATA_CLASS_6": "STRICT_SUPPORT_NOT_PUBLISHED",
+                    "DRONESTRATA_CLASS_7": "LEGACY_PUBLICATION_POLICY_EXCLUSION",
+                },
+            )
+        if wta and occ_w is not None and occ_id is not None:
+            _write_debug_raster_atomic(
+                drv,
+                debug_dir / "occlusion_candidate_best_id.tif",
+                occ_id,
+                gdal.GDT_Int16,
+                ortho_output_gt,
+                output_projection,
+                nodata=-1,
                 description=(
-                    "Occlusion-relaxed fill provenance: 1=real photo texture "
-                    "whose strict visibility could not be certified, 0=strict"
+                    "Best source image whose projected ray failed the strict "
+                    "z-buffer; invalidation evidence only, never published"
                 ),
+                metadata={
+                    **mask_metadata,
+                    "DRONESTRATA_MASK_SEMANTICS": "OCCLUDED_SOURCE_CANDIDATE_ID",
+                    "DRONESTRATA_PUBLICATION_ALLOWED": "NO",
+                },
+            )
+            _write_debug_raster_atomic(
+                drv,
+                debug_dir / "occlusion_candidate_weight.tif",
+                occ_w,
+                gdal.GDT_Float32,
+                ortho_output_gt,
+                output_projection,
+                nodata=0.0,
+                description=(
+                    "View-ranking weight of the best z-buffer-rejected source; "
+                    "invalidation evidence only, never publication confidence"
+                ),
+                metadata={
+                    **mask_metadata,
+                    "DRONESTRATA_MASK_SEMANTICS": "OCCLUDED_SOURCE_CANDIDATE_WEIGHT",
+                    "DRONESTRATA_PUBLICATION_ALLOWED": "NO",
+                },
             )
         _write_debug_raster_atomic(
             drv,
@@ -3917,10 +5251,46 @@ def _main() -> int:
                 "DRONESTRATA_ANALYSIS_DOWNSAMPLE_FACTOR": str(analysis_factor),
             },
         )
-        global_footprints = [
-            {"name": footprint["name"], "quad": _global_footprint_quad(footprint["quad"], georef_manifest)}
-            for footprint in footprints
-        ]
+        global_footprints = []
+        for footprint in footprints:
+            global_quad = _global_footprint_quad(
+                footprint["quad"],
+                georef_manifest,
+            )
+            global_legacy_quad = _global_footprint_quad(
+                footprint["legacy_pinhole_median_quad"],
+                georef_manifest,
+            )
+            relief_xmin, relief_ymin, relief_xmax, relief_ymax = (
+                float(value)
+                for value in footprint["relief_aware_warp_bounds"]
+            )
+            if georef_manifest is not None:
+                anchor = georef_manifest["anchor"]
+                relief_xmin += float(anchor["x"])
+                relief_xmax += float(anchor["x"])
+                relief_ymin += float(anchor["y"])
+                relief_ymax += float(anchor["y"])
+            global_footprints.append({
+                "name": footprint["name"],
+                "quad": global_quad,
+                "legacy_pinhole_median_quad": global_legacy_quad,
+                "relief_aware_warp_bounds": [
+                    relief_xmin,
+                    relief_ymin,
+                    relief_xmax,
+                    relief_ymax,
+                ],
+                "relief_surface_z_range_m": footprint[
+                    "relief_surface_z_range_m"
+                ],
+                "distorted_boundary_samples_per_edge": footprint[
+                    "distorted_boundary_samples_per_edge"
+                ],
+                "warp_bbox_expansion_beyond_flat_plane_m": footprint[
+                    "warp_bbox_expansion_beyond_flat_plane_m"
+                ],
+            })
         _write_json_atomic(debug_dir / "footprints.geojson", {
             "type": "FeatureCollection",
             "note": (
@@ -3937,8 +5307,29 @@ def _main() -> int:
                 if georef_manifest is not None else {}
             ),
             "features": [{
-                "type": "Feature", "properties": {"image": f["name"]},
-                "geometry": {"type": "Polygon", "coordinates": [f["quad"] + [f["quad"][0]]]},
+                "type": "Feature",
+                "properties": {
+                    "image": f["name"],
+                    "legacy_pinhole_median_quad": f[
+                        "legacy_pinhole_median_quad"
+                    ],
+                    "relief_aware_warp_bounds": f[
+                        "relief_aware_warp_bounds"
+                    ],
+                    "relief_surface_z_range_m": f[
+                        "relief_surface_z_range_m"
+                    ],
+                    "distorted_boundary_samples_per_edge": f[
+                        "distorted_boundary_samples_per_edge"
+                    ],
+                    "warp_bbox_expansion_beyond_flat_plane_m": f[
+                        "warp_bbox_expansion_beyond_flat_plane_m"
+                    ],
+                },
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [f["quad"] + [f["quad"][0]]],
+                },
             } for f in global_footprints],
         })
         if georef_manifest is not None:
@@ -3960,9 +5351,9 @@ def _main() -> int:
             ortho_output_gt,
             output_projection,
             nodata=0,
-            description="Projected flat-surface source-footprint count independent of rendered RGB",
+            description="Median-height flat-plane source-footprint count; approximate planning evidence only",
             metadata={
-                "DRONESTRATA_MASK_SEMANTICS": "PROJECTED_SOURCE_FOOTPRINT_COUNT",
+                "DRONESTRATA_MASK_SEMANTICS": "APPROXIMATE_FLAT_PLANE_SOURCE_FOOTPRINT_COUNT",
                 "DRONESTRATA_METRIC_DEFINITION_VERSION": METRIC_DEFINITION_VERSION,
             },
         )
@@ -3984,6 +5375,28 @@ def _main() -> int:
                     "DRONESTRATA_CONFIDENCE_INPUTS": "SOURCE_COUNT,VIEW_INCIDENCE,MULTIVIEW_DISAGREEMENT,DSM_SUPPORT_ORIGIN",
                 },
             )
+        if multiview_difference_raster is not None:
+            _write_debug_raster_atomic(
+                drv,
+                debug_dir / "multiview_appearance_disagreement.tif",
+                multiview_difference_raster,
+                gdal.GDT_Byte,
+                ortho_output_gt,
+                output_projection,
+                nodata=255,
+                description=(
+                    "Mean absolute RGB difference between the winning and "
+                    "runner-up source observations; 255=not independently observable"
+                ),
+                metadata={
+                    "DRONESTRATA_MASK_SEMANTICS": "WINNER_RUNNER_UP_MEAN_ABSOLUTE_RGB_DIFFERENCE",
+                    "DRONESTRATA_LIMITATION": (
+                        "Appearance disagreement combines parallax, occlusion, "
+                        "radiometry, and scene motion; it is not a geometric residual alone"
+                    ),
+                    "DRONESTRATA_METRIC_DEFINITION_VERSION": METRIC_DEFINITION_VERSION,
+                },
+            )
         if wta:
             # Full-resolution winner map (georeferenced) so any defect in the
             # mosaic can be mapped back to its contributing source image.
@@ -3996,6 +5409,49 @@ def _main() -> int:
                 output_projection,
                 nodata=-1,
                 description="Winning source image identifier",
+            )
+            stats["winner_observation_provenance"] = write_winner_observation_provenance(
+                debug_dir,
+                gdal=gdal,
+                images=images,
+                cameras=cams,
+                winner_id=best_id,
+                winner_weight=best_w,
+                valid=valid,
+                surface=z_dsm,
+                surface_geotransform=tuple(float(value) for value in gt),
+                working_ortho_geotransform=tuple(float(value) for value in ortho_gt),
+                output_geotransform=tuple(float(value) for value in ortho_output_gt),
+                projection=output_projection,
+                width=W,
+                height=H,
+                model_dir=model_dir,
+                published_rgb=rgb8,
+                images_dir=images_dir,
+                radiometric=radiometric,
+                scalar_means=means,
+                global_median=global_med,
+                tile_rows=tile_rows,
+            )
+            source_agreement = stats["winner_observation_provenance"][
+                "published_source_observation_agreement"
+            ]
+            stats["metric_evidence"]["published_source_observation_agreement"] = {
+                "status": (
+                    "measured"
+                    if source_agreement.get("status") in {"passed", "failed"}
+                    else "not_observable"
+                ),
+                "method": source_agreement.get("method"),
+                "sampled_pixel_count": source_agreement.get("sampled_pixel_count"),
+                "result": source_agreement.get("status"),
+            }
+            _write_json_atomic(
+                debug_dir / "winner_id_mapping.json",
+                {
+                    "schema": "dronestrata.winner-id-mapping/v1",
+                    "images": stats["winner_observation_provenance"]["winner_id_mapping"],
+                },
             )
             # Seamline map: which image won each cell (colour-hashed), plus the
             # best-vs-second colour-difference raster (misregistration proxy).
@@ -4121,6 +5577,23 @@ def _main() -> int:
             f"largest hole {float(raster_integrity['largest_internal_hole_area_m2']):,.1f} m2",
         )
         failures[-1]["evidence"] = raster_integrity
+    source_observation_agreement = (
+        (stats.get("winner_observation_provenance") or {}).get(
+            "published_source_observation_agreement"
+        )
+        if isinstance(stats.get("winner_observation_provenance"), dict)
+        else None
+    )
+    if (
+        isinstance(source_observation_agreement, dict)
+        and source_observation_agreement.get("status") == "failed"
+    ):
+        fail(
+            "source_observation_provenance_mismatch",
+            "published RGB disagrees with its cited source-image observation",
+            overrideable=False,
+        )
+        failures[-1]["evidence"] = source_observation_agreement
     if registration_ratio < args.min_registration:
         fail("partial_registration", f"only {registered_from_source}/{expected_count} source photos registered ({registration_ratio:.1%})")
     if imgs_ok < max(2, int(0.9 * expected_count)):
@@ -4265,7 +5738,7 @@ def _main() -> int:
         )
     else:
         print(
-            f"[ortho] OK: supported true-ortho, {cov_in_union:.1%} coverage in footprint union, "
+            f"[ortho] OK: supported true-ortho, {cov_in_union:.1%} coverage in expected domain, "
             f"largest fragment {frag:.1%}, raw DSM support {dsm_fill_frac:.1%}"
         )
     return 0

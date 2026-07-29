@@ -131,6 +131,26 @@ def _dsm_cell_size_m(ortho_resolution_m: float) -> float:
     """
 
     return min(0.5, max(0.2, 4.0 * float(ortho_resolution_m)))
+
+
+def _publication_footprint_policy(ortho_resolution_m: float) -> str:
+    """Use observed support for native detail without changing coarse products."""
+
+    resolution = float(ortho_resolution_m)
+    if not math.isfinite(resolution) or resolution <= 0:
+        raise ValueError("Orthomosaic resolution must be positive and finite")
+    return "observed" if resolution < 0.05 else "overlap2"
+
+
+def _dsm_neighborhood_window_size(ortho_resolution_m: float) -> int:
+    """Do not disguise native direct-support gaps as PDAL raster support."""
+
+    resolution = float(ortho_resolution_m)
+    if not math.isfinite(resolution) or resolution <= 0:
+        raise ValueError("Orthomosaic resolution must be positive and finite")
+    return 0 if resolution < 0.05 else 2
+
+
 _ALIKED_MODEL_ROOT = TOOLS_ROOT / "models" / "colmap-3.13.0"
 _ALIKED_MODEL_SPECS = {
     "extractor": (
@@ -392,6 +412,7 @@ def post_dense_checkpoint_config(
     spatial_max_num_neighbors: int | None,
     min_registration_ratio: float,
     min_aoi_extent_ratio: float,
+    ortho_resolution_m: float | None = None,
 ) -> dict[str, Any]:
     """Return only settings that can change sparse, global-frame, or dense output."""
 
@@ -402,7 +423,7 @@ def post_dense_checkpoint_config(
     if not math.isfinite(extent_gate) or not 0 <= extent_gate <= 1:
         raise ValueError("Minimum AOI extent ratio must be finite and between 0 and 1")
 
-    return {
+    config = {
         # Sparse-calibration semantics version the checkpoint: extraction
         # camera model and the accuracy-derived pose-prior policy both change
         # sparse output, so pre-RADIAL checkpoints must not silently resume
@@ -420,6 +441,18 @@ def post_dense_checkpoint_config(
         "min_registration_ratio": registration_gate,
         "min_aoi_extent_ratio": extent_gate,
     }
+    # Dense fusion historically did not depend on output GSD.  Preserve that
+    # exact configuration identity for 6.6 cm and coarser products.  Native
+    # high-detail requests use a separately named, content-bound profile
+    # because the finer DSM grid needs spatially complete direct support.
+    if ortho_resolution_m is not None:
+        selected_profile = _dense_fusion_profile_for_request(
+            str(dense_quality),
+            float(ortho_resolution_m),
+        )
+        if selected_profile is not None:
+            config["dense_fusion_profile"] = selected_profile
+    return config
 
 
 def _checkpoint_config_digest(config: Mapping[str, Any]) -> str:
@@ -5229,6 +5262,19 @@ _DENSE_FUSION_MIN_POINTS = 10_000
 _DENSE_FUSION_MIN_POINTS_PER_IMAGE = 1_000
 _DENSE_FUSION_MIN_POINTS_PER_SQUARE_METRE = 2.0
 _DENSE_FUSION_PROFILES: dict[str, dict[str, float | int]] = {
+    # Fine-output DSMs require spatially complete *direct* geometric support.
+    # The July 2026 forest ablation increased direct expected-domain support
+    # from 61.6% to 84.9%, while LiDAR disagreement stayed materially below
+    # the old bounded interpolation (NMAD 0.728 m vs 2.381 m on the shared
+    # two-view comparison domain).  Agreement limits remain the conservative
+    # three-view profile's 3 px / 3% / 20 degrees; only the observation count
+    # changes from three to two.
+    "native_detail_geometric": {
+        "min_num_pixels": 2,
+        "max_reproj_error": 3.0,
+        "max_depth_error": 0.03,
+        "max_normal_error": 20.0,
+    },
     # This is deliberately narrower than the last-resort canopy profile. It
     # recovers spatial completeness while retaining three-view consensus and
     # materially tighter geometric agreement on the July 2026 forest case.
@@ -5245,6 +5291,24 @@ _DENSE_FUSION_PROFILES: dict[str, dict[str, float | int]] = {
         "max_normal_error": 30.0,
     },
 }
+
+
+def _dense_fusion_profile_for_request(
+    dense_quality: str,
+    ortho_resolution_m: float,
+) -> str | None:
+    """Select a named dense profile without altering the 6.6 cm workflow."""
+
+    resolution = float(ortho_resolution_m)
+    if not math.isfinite(resolution) or resolution <= 0:
+        raise ValueError("Orthomosaic resolution must be positive and finite")
+    _, geometric_consistency = _DENSE_TIERS.get(
+        str(dense_quality),
+        _DENSE_TIERS["balanced"],
+    )
+    if geometric_consistency and resolution < 0.05:
+        return "native_detail_geometric"
+    return None
 _PLY_SCALAR_BYTES = {
     "char": 1,
     "int8": 1,
@@ -9238,6 +9302,7 @@ def run_colmap(
         spatial_max_num_neighbors=spatial_max_num_neighbors,
         min_registration_ratio=min_registration_ratio,
         min_aoi_extent_ratio=min_aoi_extent_ratio,
+        ortho_resolution_m=ortho_resolution_m,
     )
     if resume_run_dir is not None and not restart_support(resume_run_dir).get("supported"):
         failure = _checkpoint_failure(CheckpointValidationError(
@@ -10821,6 +10886,10 @@ def run_colmap(
                                   max_image_size=max_size, geom_consistency=geom,
                                   expected_footprint_area_m2=expected_footprint_area_m2,
                                   crop_bounds_xyz=crop_bounds_xyz,
+                                  primary_profile_name=_dense_fusion_profile_for_request(
+                                      dense_quality,
+                                      ortho_resolution_m,
+                                  ),
                                   stop_event=event)
 
         surface_model = run_dir / "geo"
@@ -11465,6 +11534,7 @@ def _dense(
     geom_consistency=True,
     expected_footprint_area_m2=None,
     crop_bounds_xyz: Sequence[Sequence[float]] | None = None,
+    primary_profile_name: str | None = None,
     stop_event=None,
 ):
     """Undistort, run patch match, and return only an audited dense cloud."""
@@ -11512,7 +11582,11 @@ def _dense(
 
     registered_images = _model_image_count(Path(model))
     primary_input_type = "geometric" if geom_consistency else "photometric"
-    primary_strategy = (
+    if primary_profile_name is not None and not geom_consistency:
+        raise ValueError("A geometric primary fusion profile requires geometric-consistency depths")
+    if primary_profile_name is not None and primary_profile_name not in _DENSE_FUSION_PROFILES:
+        raise ValueError(f"Unknown dense-fusion profile: {primary_profile_name}")
+    primary_strategy = primary_profile_name or (
         "geometric_consistency" if geom_consistency else "standard_photometric"
     )
     primary = dense / f"fused.{primary_strategy}.candidate.ply"
@@ -11556,6 +11630,12 @@ def _dense(
         "strategy": primary_strategy,
         "input_type": primary_input_type,
         "canopy_tolerant": False,
+        "profile_name": primary_profile_name,
+        "profile": (
+            dict(_DENSE_FUSION_PROFILES[primary_profile_name])
+            if primary_profile_name is not None
+            else None
+        ),
         "output": str(primary.relative_to(run_dir)),
         "status": "running",
     }
@@ -11570,6 +11650,7 @@ def _dense(
                 primary,
                 input_type=primary_input_type,
                 canopy_tolerant=False,
+                profile_name=primary_profile_name,
             ),
             "COLMAP fusion",
             run_dir,
@@ -12009,10 +12090,13 @@ def _rasterize(
     _validate_filtered_dense_surface(pdal, clean, run_dir)
 
     # Surface for orthorectification (canopy-top max-Z; holes are filled to a
-    # continuous surface inside orthorectify.py). window_size=2 lets GDAL fill
-    # an empty cell from measured points within two cells (sub-metre, real
-    # data); larger gaps stay for the labelled bounded-fill stage.
+    # continuous surface inside orthorectify.py). Native detail uses only
+    # measured cells here: on the July 2026 LiDAR audit, the old two-cell PDAL
+    # fallback had 6.60 m bias-removed p90 error versus 1.49 m for direct
+    # fused-point cells. The accepted 6.6 cm workflow retains its historical
+    # window; downstream evidence rasters distinguish the two origins.
     dsm_cell_m = _dsm_cell_size_m(resolution_m)
+    dsm_window_size = _dsm_neighborhood_window_size(resolution_m)
     dsm_raw = run_dir / "dsm_raw.tif"
     if post_dense_resume:
         yield {
@@ -12029,12 +12113,15 @@ def _rasterize(
         }
     yield from _stream(_env_run(pdal, "translate", str(clean), str(dsm_raw),
         "--writers.gdal.dimension=Z", "--writers.gdal.output_type=max",
-        f"--writers.gdal.resolution={dsm_cell_m:g}", "--writers.gdal.window_size=2"),
+        f"--writers.gdal.resolution={dsm_cell_m:g}",
+        f"--writers.gdal.window_size={dsm_window_size}"),
         "Building DSM surface", run_dir,
         progress_stage="build_surface", stop_event=stop_event)
 
-    # Advisory per-cell evidence for calibrated-uncertainty work: the spread
-    # and count of fused points behind every DSM cell. Never gates a build.
+    # Per-cell evidence for calibrated uncertainty.  The zero-window count
+    # raster separates cells containing fused points from values introduced by
+    # the max-Z writer's two-cell neighborhood fallback; orthorectification
+    # uses that distinction in support provenance and confidence.
     for statistic, artifact in (("stdev", "dsm_raw_stdev.tif"), ("count", "dsm_raw_count.tif")):
         try:
             yield from _stream(_env_run(pdal, "translate", str(clean), str(run_dir / artifact),
@@ -12113,6 +12200,7 @@ def _rasterize(
         "--model-dir", str(model_txt), "--images-dir", str(images_src),
         "--dsm", str(dsm_raw), "--out-ortho", str(ortho), "--out-dsm", str(dsm_out),
         "--resolution", str(resolution_m), "--blend", str(blend),
+        "--publish-footprint", _publication_footprint_policy(resolution_m),
         "--consensus-risk-adapt",
         *(["--source-manifest", str(source_manifest)] if source_manifest else []),
         *(["--georef-manifest", str(georef_manifest)] if georef_manifest else []),

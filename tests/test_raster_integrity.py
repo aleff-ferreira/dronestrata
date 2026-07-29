@@ -45,7 +45,7 @@ def test_connected_web_around_internal_holes_fails_fragmentation_contract() -> N
     assert "large_internal_nodata_island" in result["reason_codes"]
 
 
-def test_tiny_island_is_reported_without_failing_an_otherwise_complete_large_survey() -> None:
+def test_absolute_hole_limit_cannot_be_diluted_by_a_large_survey() -> None:
     expected = np.ones((2000, 2000), dtype=bool)
     valid = expected.copy()
     valid[980:1020, 980:1020] = False
@@ -54,8 +54,42 @@ def test_tiny_island_is_reported_without_failing_an_otherwise_complete_large_sur
 
     assert result["largest_internal_hole_area_m2"] == pytest.approx(16.0)
     assert result["largest_internal_hole_fraction"] < 0.001
-    assert result["status"] == "passed"
-    assert "large_internal_nodata_island" not in result["reason_codes"]
+    assert result["status"] == "fragmented"
+    assert "large_internal_nodata_island" in result["reason_codes"]
+
+
+def test_axis_aligned_tile_hole_is_reported_as_rectangular() -> None:
+    expected = np.ones((256, 256), dtype=bool)
+    valid = expected.copy()
+    valid[80:144, 96:160] = False
+
+    result = fragmentation_metrics(
+        valid,
+        expected,
+        pixel_size_m=0.1,
+        analysis_max_dimension=256,
+    )
+
+    assert result["status"] == "fragmented"
+    assert result["axis_aligned_rectangular_internal_hole_count"] == 1
+    assert result["largest_internal_hole_rectangularity"] == pytest.approx(1.0)
+
+
+def test_irregular_hole_is_not_misclassified_as_tile_shaped() -> None:
+    expected = np.ones((192, 192), dtype=bool)
+    valid = expected.copy()
+    valid[70:122, 80:112] = False
+    valid[90:104, 60:132] = False
+
+    result = fragmentation_metrics(
+        valid,
+        expected,
+        pixel_size_m=0.1,
+        analysis_max_dimension=192,
+    )
+
+    assert result["axis_aligned_rectangular_internal_hole_count"] == 0
+    assert result["largest_internal_hole_rectangularity"] < 0.9
 
 
 def test_material_island_fails_on_area_and_domain_fraction() -> None:

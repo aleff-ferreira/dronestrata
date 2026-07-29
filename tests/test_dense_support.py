@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Iterator
 
 import numpy as np
+import pytest
 
 from dronestrata import colmap_engine
 from dronestrata.dense_support import audit_depth_products, inspect_depth_product
@@ -77,6 +78,70 @@ def test_balanced_surface_recovery_profile_retains_three_view_consensus(tmp_path
         "--StereoFusion.max_depth_error", "0.03",
         "--StereoFusion.max_normal_error", "20",
     ]
+
+
+def test_native_detail_geometric_profile_uses_two_strictly_agreeing_views(
+    tmp_path: Path,
+) -> None:
+    command = colmap_engine._stereo_fusion_command(
+        "colmap",
+        tmp_path,
+        tmp_path / "candidate.ply",
+        input_type="geometric",
+        canopy_tolerant=False,
+        profile_name="native_detail_geometric",
+    )
+
+    assert command[-8:] == [
+        "--StereoFusion.min_num_pixels", "2",
+        "--StereoFusion.max_reproj_error", "3",
+        "--StereoFusion.max_depth_error", "0.03",
+        "--StereoFusion.max_normal_error", "20",
+    ]
+
+
+def test_native_dense_profile_does_not_change_the_66mm_workflow() -> None:
+    assert (
+        colmap_engine._dense_fusion_profile_for_request("balanced", 0.033)
+        == "native_detail_geometric"
+    )
+    assert colmap_engine._dense_fusion_profile_for_request("balanced", 0.066) is None
+    assert colmap_engine._dense_fusion_profile_for_request("fast", 0.033) is None
+
+    common = {
+        "dense_quality": "balanced",
+        "require_utm": True,
+        "matching_strategy": "auto",
+        "tiepoint_profile": "standard",
+        "recovery_matching": "boosted",
+        "sequential_overlap": None,
+        "spatial_max_distance_m": None,
+        "spatial_max_num_neighbors": None,
+        "min_registration_ratio": 0.8,
+        "min_aoi_extent_ratio": 0.8,
+    }
+    legacy = colmap_engine.post_dense_checkpoint_config(**common)
+    accepted_66 = colmap_engine.post_dense_checkpoint_config(
+        **common,
+        ortho_resolution_m=0.066,
+    )
+    native = colmap_engine.post_dense_checkpoint_config(
+        **common,
+        ortho_resolution_m=0.033,
+    )
+    assert accepted_66 == legacy
+    assert native["dense_fusion_profile"] == "native_detail_geometric"
+
+
+def test_native_publication_policy_does_not_change_the_66mm_domain() -> None:
+    assert colmap_engine._publication_footprint_policy(0.033) == "observed"
+    assert colmap_engine._publication_footprint_policy(0.066) == "overlap2"
+    assert colmap_engine._dsm_neighborhood_window_size(0.033) == 0
+    assert colmap_engine._dsm_neighborhood_window_size(0.066) == 2
+    with pytest.raises(ValueError, match="positive and finite"):
+        colmap_engine._publication_footprint_policy(float("nan"))
+    with pytest.raises(ValueError, match="positive and finite"):
+        colmap_engine._dsm_neighborhood_window_size(0.0)
 
 
 def test_saved_depth_workspace_is_hashed_and_bound_to_source_checkpoint(tmp_path: Path) -> None:

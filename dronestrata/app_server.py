@@ -1400,6 +1400,7 @@ class DroneStrataHandler(BaseHTTPRequestHandler):
                 spatial_max_num_neighbors=config.gps_max_degree if use_graph_bounds else None,
                 min_registration_ratio=config.min_registration_ratio,
                 min_aoi_extent_ratio=config.min_aoi_extent_ratio,
+                ortho_resolution_m=resolve_colmap_ortho_resolution_m(config, inspection),
             )
             try:
                 checkpoint_identity = colmap_engine.post_dense_checkpoint_identity(previous_run_dir)
