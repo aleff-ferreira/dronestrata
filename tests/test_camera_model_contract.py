@@ -482,3 +482,45 @@ def test_mosaic_coherence_gates_are_wired() -> None:
     # The collectors that feed the gates exist in the render path.
     assert '"boundary_crossings_per_m"' in source
     assert '"fold_fraction"' in source
+
+
+def test_withhold_low_density_blocks_drops_weak_blocks_only():
+    from dronestrata.orthorectify import withhold_low_density_blocks
+    import numpy as np
+
+
+    height = width = 128
+    valid = np.zeros((height, width), dtype=bool)
+    overlap = np.zeros((height, width), dtype=np.uint8)
+    # Block grid is 32 px at this synthetic resolution (3.2 m / 0.1 m = 32).
+    # Block (0,0): dense — 100% rendered inside the two-view domain.
+    overlap[0:32, 0:32] = 2
+    valid[0:32, 0:32] = True
+    # Block (0,1): weak — only 40% rendered inside the two-view domain.
+    overlap[0:32, 32:64] = 2
+    valid[0:32, 32:45] = True
+    # Block (0,2): outside the two-view domain entirely — must be untouched.
+    valid[0:32, 64:96] = True
+    withheld = withhold_low_density_blocks(
+        valid, overlap, height=height, width=width, resolution_m=0.1
+    )
+    assert valid[0:32, 0:32].all(), "dense block must survive"
+    assert not valid[0:32, 32:64].any(), "weak block must be withheld"
+    assert valid[0:32, 64:96].all(), "blocks outside the overlap domain are not judged"
+    assert withheld == 32 * 13
+
+
+def test_withhold_low_density_blocks_keeps_borderline_density():
+    from dronestrata.orthorectify import withhold_low_density_blocks
+    import numpy as np
+
+
+    height = width = 64
+    valid = np.zeros((height, width), dtype=bool)
+    overlap = np.full((height, width), 2, dtype=np.uint8)
+    valid[:, :56] = True  # second 32-px block sits exactly at 24/32 = 0.75
+    withheld = withhold_low_density_blocks(
+        valid, overlap, height=height, width=width, resolution_m=0.1
+    )
+    assert withheld == 0
+    assert valid.sum() == 64 * 56
