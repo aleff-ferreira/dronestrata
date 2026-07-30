@@ -708,7 +708,7 @@ export class Sheet {
     const stateRows = [
       ["device_not_found", "Device not found", states.device_not_found ? "needs attention" : "ok"],
       ["waypoint_folder_found", "Waypoint folder found", states.waypoint_folder_found ? "ok" : "missing"],
-      ["placeholder_selected", segmented ? "Companion template selected" : "Placeholder selected", states.placeholder_selected ? "ok" : "missing"],
+      ["placeholder_selected", segmented ? "Mission folder structure ready" : "Placeholder selected", states.placeholder_selected ? "ok" : "missing"],
       ["backup_created", segmented ? "Rollback receipt created" : "Backup created", states.backup_created ? "ok" : "pending"],
       ["mission_installed", "Mission installed", states.mission_installed ? "ok" : "pending"],
       ["verification_passed", "Verification passed", states.verification_passed ? "ok" : "pending"],
@@ -722,7 +722,7 @@ export class Sheet {
           <div>
             <h4>${segmented ? "Add the complete mission set to DJI Fly" : "Install generated mission into DJI Fly"}</h4>
             <p>${segmented
-              ? "DroneStrata discovers the Android waypoint folder, clones one verified DJI companion structure into fresh mission IDs, and verifies every numbered KMZ without replacing the template."
+              ? "DroneStrata discovers the Android waypoint folder, reuses clean observed companion records when available (or creates the minimal mission structure), and verifies every fresh numbered KMZ."
               : "Transactional folder install: preview exact changes, back up when the connection supports it, preserve companion files, and verify the result."}</p>
           </div>
           <span class="installBadge">${verification?.ok ? "Verified" : previewReady ? "Preview ready" : dry?.ok ? "Preview expired" : activeRoot ? "Folder found" : "Not connected"}</span>

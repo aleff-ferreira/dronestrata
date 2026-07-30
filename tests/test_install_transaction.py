@@ -203,6 +203,27 @@ def test_large_photo_job_is_stored_and_added_as_multiple_dji_missions(tmp_path: 
     assert all(not (root / item["mission_id"]).exists() for item in applied["added_missions"])
 
 
+def test_large_photo_job_can_initialize_an_empty_waypoint_folder(tmp_path: Path) -> None:
+    root = tmp_path / "waypoint"
+    (root / "capability").mkdir(parents=True)
+    profile = fake_profile()
+    service = make_service(tmp_path, profile)
+    payload = segmented_payload(201)
+
+    preview = service.plan_install_transaction(root, payload)
+    applied = service.apply_install_transaction(
+        root,
+        payload,
+        plan_id=preview["plan_id"],
+    )
+
+    assert preview["ok"] is True
+    assert preview["template"] is None
+    assert applied["ok"] is True
+    assert len(applied["added_missions"]) == 2
+    assert all((root / item["mission_id"] / item["kmz_name"]).is_file() for item in applied["added_missions"])
+
+
 def test_install_dry_run_rejects_blocking_mission_errors_before_device_scan(tmp_path: Path) -> None:
     service = make_service(tmp_path)
     payload = demo_flight_payload()

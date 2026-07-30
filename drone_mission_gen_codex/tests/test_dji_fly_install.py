@@ -276,6 +276,39 @@ def test_add_mission_set_rejects_false_overlap_before_scanning_device(fake_profi
     assert any(issue["code"] == "mission-set-overlap-mismatch" for issue in report["validation"]["issues"])
 
 
+def test_add_mission_set_needs_no_preexisting_saved_mission(fake_profile, tmp_path) -> None:
+    root = tmp_path / "waypoint"
+    (root / "capability").mkdir(parents=True)
+    (root / "capability" / "SPEEDCapability.json").write_text("{}", encoding="utf-8")
+    mission_set, missions = _mission_set()
+
+    preview = plan_add_mission_set(root, missions, fake_profile, mission_set)
+    report = apply_add_mission_set(
+        root,
+        missions,
+        fake_profile,
+        mission_set,
+        planned_mission_ids=preview["planned_mission_ids"],
+        expected_preimage=preview["preconditions"],
+    )
+
+    assert preview["ok"] is True
+    assert preview["template"] is None
+    assert any(action["op"] == "create-new-mission-folder" for action in preview["actions"])
+    assert report["ok"] is True
+    assert report["verification"]["ok"] is True
+    for item in report["added_missions"]:
+        mission_id = item["mission_id"]
+        assert (root / mission_id / f"{mission_id}.kmz").is_file()
+        assert (root / mission_id / "image" / "ShotSnap.json").is_file()
+        assert (root / f"{mission_id}.kmz").is_file()
+
+    rollback = rollback_install_backup(root, report["backup_dir"])
+
+    assert rollback["ok"] is True
+    assert all(not (root / item["mission_id"]).exists() for item in report["added_missions"])
+
+
 def test_mtp_preimage_comparison_ignores_only_staging_root_and_root_bound_hash() -> None:
     left = {
         "schema": "dronestrata.dji-preimage.v1",

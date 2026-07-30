@@ -717,11 +717,16 @@ def _validated_new_mission_ids(values: list[str] | None, count: int) -> list[str
 
 def _addition_preimage(
     root: Path,
-    template: dict[str, Any],
+    template: dict[str, Any] | None,
     mission_ids: list[str],
+    capability_hashes: dict[str, str],
 ) -> dict[str, Any]:
     root = root.resolve(strict=True)
-    template_preimage = _portable_preimage(_preimage_snapshot(root, template))
+    template_preimage = (
+        _portable_preimage(_preimage_snapshot(root, template))
+        if template is not None
+        else None
+    )
     targets: list[dict[str, Any]] = []
     for mission_id in mission_ids:
         folder = root / mission_id
@@ -749,6 +754,7 @@ def _addition_preimage(
         "schema": ADDITION_PREIMAGE_SCHEMA,
         "root": str(root),
         "template": template_preimage,
+        "capability_hashes": dict(capability_hashes),
         "targets": targets,
     }
     value["preimage_sha256"] = _sha256_bytes(_canonical_json(value))
@@ -757,7 +763,7 @@ def _addition_preimage(
 
 def _addition_actions(
     root: Path,
-    template: dict[str, Any],
+    template: dict[str, Any] | None,
     missions: list[MissionPlan],
     profile: CompatibilityProfile,
     mission_ids: list[str],
@@ -773,11 +779,11 @@ def _addition_actions(
         actions.extend(
             [
                 {
-                    "op": "clone-template-as-new-mission",
+                    "op": "clone-template-as-new-mission" if template is not None else "create-new-mission-folder",
                     "segment": index,
-                    "source": str(template["folder_path"]),
+                    "source": str(template["folder_path"]) if template is not None else None,
                     "target": str(folder),
-                    "original_untouched": True,
+                    "original_untouched": template is not None,
                 },
                 {
                     "op": "write-new-folder-kmz",
@@ -801,7 +807,8 @@ def _addition_actions(
                 },
             ]
         )
-    actions.append({"op": "leave-template-mission-untouched", "target": str(template["folder_path"])})
+    if template is not None:
+        actions.append({"op": "leave-template-mission-untouched", "target": str(template["folder_path"])})
     actions.append({"op": "leave-capability-json-untouched", "target": str(root / "capability")})
     return actions
 
@@ -858,17 +865,17 @@ def plan_add_mission_set(
             },
         }
     template = select_companion_template(scan["missions"], template_selector)
-    if not template:
+    if template_selector and not template:
         return {
             "ok": False,
             "mode": "dry-run",
             "install_mode": "add_mission_set",
             "root": scan,
-            "errors": ["No saved DJI Fly mission was found to use as a verified companion-file template."],
-            "solution": "Create and save one tiny waypoint mission in DJI Fly once, then let DroneStrata add all generated mission parts automatically.",
+            "errors": ["The selected DJI Fly companion-file template was not found."],
+            "solution": "Scan the current Android waypoint folder again or clear the explicit template selection.",
             "states": {**scan["states"], "placeholder_selected": False, "manual_check_required": True},
         }
-    if template.get("kmz_selection_ambiguous"):
+    if template is not None and template.get("kmz_selection_ambiguous"):
         return {
             "ok": False,
             "mode": "dry-run",
@@ -881,7 +888,12 @@ def plan_add_mission_set(
         }
     try:
         mission_ids = _validated_new_mission_ids(planned_mission_ids, len(missions))
-        preconditions = _addition_preimage(root, template, mission_ids)
+        preconditions = _addition_preimage(
+            root,
+            template,
+            mission_ids,
+            dict(scan.get("capability_hashes") or {}),
+        )
     except (OSError, ValueError) as exc:
         return {
             "ok": False,
@@ -923,7 +935,11 @@ def plan_add_mission_set(
         "preconditions": preconditions,
         "actions": actions,
         "warnings": [
-            "DroneStrata will add new UUID-named DJI missions and will not replace the selected template mission.",
+            (
+                "DroneStrata will add new UUID-named DJI missions and will not replace the selected template mission."
+                if template is not None
+                else "No saved mission template exists; DroneStrata will create the minimal observed DJI folder, root-KMZ, and ShotSnap structure."
+            ),
             "Fly the numbered mission parts in order and retain the overlap photos for reconstruction.",
         ],
         "states": {
@@ -933,7 +949,11 @@ def plan_add_mission_set(
         },
         "plain_language": [
             f"Waypoint folder found: {root}",
-            f"Companion-file template selected without modifying it: {template['folder_name']}",
+            (
+                f"Companion-file template selected without modifying it: {template['folder_name']}"
+                if template is not None
+                else "No prior saved mission is required; a fresh minimal DJI mission structure will be generated."
+            ),
             f"Prepared {len(missions)} new DJI mission entries containing {validation['executed_photo_action_count']} photo actions ({validation['unique_photo_count']} unique capture locations).",
             "Dry run only. Nothing has been modified.",
         ],
@@ -1213,7 +1233,7 @@ def _restored_matches(root: Path, manifest: dict[str, Any]) -> bool:
 
 def _create_addition_receipt(
     root: Path,
-    template: dict[str, Any],
+    template: dict[str, Any] | None,
     preimage: dict[str, Any],
     added_missions: list[dict[str, Any]],
 ) -> tuple[Path, dict[str, Any]]:
@@ -1249,7 +1269,7 @@ def _create_addition_receipt(
             "schema": ADDITION_BACKUP_SCHEMA,
             "created_at": _utc_now(),
             "root": str(root.resolve(strict=True)),
-            "template_folder_name": str(template["folder_name"]),
+            "template_folder_name": str(template["folder_name"]) if template is not None else None,
             "preimage_sha256": str(preimage.get("preimage_sha256") or ""),
             "entries": entries,
         }
@@ -1643,11 +1663,15 @@ def apply_add_mission_set(
                 },
             }
 
-        template = dry["template"]
-        template_folder = _assert_contained(
-            root,
-            Path(str(template["folder_path"])),
-            label="DJI companion-file template folder",
+        template = dry.get("template")
+        template_folder = (
+            _assert_contained(
+                root,
+                Path(str(template["folder_path"])),
+                label="DJI companion-file template folder",
+            )
+            if template is not None
+            else None
         )
         generated_bytes = [build_kmz_bytes(mission, profile) for mission in missions]
         additions = list(dry["planned_missions"])
@@ -1673,7 +1697,10 @@ def apply_add_mission_set(
 
                 staging = root / f".dronestrata-add-{mission_id}-{uuid.uuid4().hex}"
                 _assert_contained(root, staging, label="Mission addition staging folder", must_exist=False)
-                shutil.copytree(template_folder, staging)
+                if template_folder is not None:
+                    shutil.copytree(template_folder, staging)
+                else:
+                    (staging / "image").mkdir(parents=True)
                 staging_paths.append(staging)
                 for old_kmz in staging.glob("*.kmz"):
                     if _is_linklike(old_kmz):
@@ -1682,26 +1709,31 @@ def apply_add_mission_set(
                 folder_kmz = staging / f"{mission_id}.kmz"
                 _write_bytes(folder_kmz, kmz_bytes)
 
-                staged_companions = _retarget_cloned_json_companions(
-                    staging,
-                    previous_folder_name=str(template["folder_name"]),
-                    previous_mission_id=str(template["mission_id"]),
-                    previous_kmz_name=str(template["kmz_name"]),
-                    mission_id=mission_id,
+                staged_companions = (
+                    _retarget_cloned_json_companions(
+                        staging,
+                        previous_folder_name=str(template["folder_name"]),
+                        previous_mission_id=str(template["mission_id"]),
+                        previous_kmz_name=str(template["kmz_name"]),
+                        mission_id=mission_id,
+                    )
+                    if template is not None
+                    else []
                 )
                 shot_snap = staging / "image" / "ShotSnap.json"
                 if _mission_photo_indices(mission, profile):
                     _write_json(shot_snap, _shot_snap_json(mission, profile))
                 else:
                     shot_snap.unlink(missing_ok=True)
-                staged_companions.extend(
-                    _regenerate_known_manifests(
-                        staging,
-                        folder_kmz.name,
-                        str(addition["generated"]["sha256"]),
-                        previous_kmz_name=str(template["kmz_name"]),
+                if template is not None:
+                    staged_companions.extend(
+                        _regenerate_known_manifests(
+                            staging,
+                            folder_kmz.name,
+                            str(addition["generated"]["sha256"]),
+                            previous_kmz_name=str(template["kmz_name"]),
+                        )
                     )
-                )
 
                 os.replace(staging, target_folder)
                 staging_paths.remove(staging)
@@ -1744,9 +1776,13 @@ def apply_add_mission_set(
                     (report.get("checks") or {}).get("capability_json_unchanged")
                     for report in verification_reports
                 ),
-                "template_unchanged": preimages_match(
-                    _portable_preimage(_preimage_snapshot(root, template)),
-                    (current_preimage.get("template") or {}),
+                "template_unchanged": (
+                    preimages_match(
+                        _portable_preimage(_preimage_snapshot(root, template)),
+                        (current_preimage.get("template") or {}),
+                    )
+                    if template is not None
+                    else current_preimage.get("template") is None
                 ),
             }
             verification = {
@@ -1784,7 +1820,11 @@ def apply_add_mission_set(
                     "manual_check_required": True,
                 },
                 "plain_language": [
-                    f"Added and reopened {len(additions)} numbered DJI mission entries without modifying template {template['folder_name']}.",
+                    (
+                        f"Added and reopened {len(additions)} numbered DJI mission entries without modifying template {template['folder_name']}."
+                        if template is not None
+                        else f"Created and reopened {len(additions)} numbered DJI mission entries from a fresh minimal folder structure."
+                    ),
                     f"Verified {dry['mission_set_validation']['executed_photo_action_count']} Take Photo actions across the mission set.",
                     f"Created a content-bound rollback receipt: {receipt_dir}",
                     "Open DJI Fly, confirm every numbered mission is visible, and fly the parts in order.",
