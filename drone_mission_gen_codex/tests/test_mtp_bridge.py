@@ -64,9 +64,14 @@ def test_export_script_uses_verified_copy_and_fallback_insert():
     script = mtp_bridge._export_script()
 
     assert "WaitForMtpChildSize" in script
+    assert "WaitForMtpMissionStructure" in script
     assert "NewFallbackMissionInsert" in script
     assert "CopyNewMissionSetEntry" in script
     assert 'install_mode -eq "add_mission_set"' in script
+    assert "resumed_existing_folder" in script
+    assert "root_already_present" in script
+    assert "Exact sizes and SHA-256 hashes are checked after a fresh phone re-import." in script
+    assert "target mission identity already exists on phone" not in script
     assert "fallback_insert" in script
     assert "InvokeVerb" not in script
 
@@ -116,7 +121,15 @@ def test_phone_verification_checks_every_added_mission_set_entry(monkeypatch, tm
         folder = phone_root / mission_id
         (folder / "image").mkdir(parents=True)
         (folder / f"{mission_id}.kmz").write_bytes(payload)
-        (folder / "image" / "ShotSnap.json").write_text("{}", encoding="utf-8")
+        (folder / "image" / "ShotSnap.json").write_text(
+            json.dumps(
+                {
+                    "POI_POINT": {},
+                    "WAY_POINT": {f"WP_PLANNED_{photo + 1:04d}.jpg": photo for photo in range(10)},
+                }
+            ),
+            encoding="utf-8",
+        )
         (phone_root / f"{mission_id}.kmz").write_bytes(payload)
         added.append(
             {
@@ -148,3 +161,7 @@ def test_phone_verification_checks_every_added_mission_set_entry(monkeypatch, tm
     assert result["details"]["mode"] == "mission_set_add"
     assert result["details"]["segment_count"] == 2
     assert all(result["checks"].values())
+    assert all(
+        segment["shot_snap_photo_count"] == 10
+        for segment in result["details"]["segments"]
+    )

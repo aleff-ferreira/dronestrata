@@ -12,13 +12,15 @@ import { createDefaultState, FOREST_PRESET } from "./core/defaults";
 import { CAPTURE_PRESETS, recommendedCaptureMethod, recommendedPhotoIntervalSec } from "./core/capture";
 import type {
   Basemap,
+  CompatibilityProfile,
   MissionPlan,
   MissionState,
   PilotAcknowledgement,
   PlaceholderReport,
   Point,
   UiMode,
-  ValidationReport
+  ValidationReport,
+  WaypointDirectoryReport
 } from "./core/models";
 import { buildMission, missionToBackendSpec, segmentedMissionSetToBackendSpec } from "./core/mission";
 import { validateLocal } from "./core/validation";
@@ -440,45 +442,53 @@ const onboarding = new Onboarding(state, {
   saveState: () => saveState(state)
 });
 
+function adoptWaypointEvidence(
+  report: WaypointDirectoryReport,
+  profile: CompatibilityProfile | null,
+  placeholder: PlaceholderReport | null
+): void {
+  state.waypointReport = report;
+  if (profile) state.profile = profile;
+  if (placeholder) {
+    state.placeholder = placeholder;
+    state.preflight.placeholder = true;
+    state.preflight.sameController = true;
+  }
+  if (profile?.camera) state.camera = { ...state.camera, ...profile.camera };
+  if (profile) {
+    state.settings.speed_mps = clampNumber(state.settings.speed_mps, profile.min_speed_mps, profile.max_speed_mps);
+    if (profile.action_support?.takePhoto && state.settings.capture_mode === "orthomosaic") {
+      state.settings.capture_method = "waypoint";
+      state.settings.trigger_mode = "waypoint";
+      state.settings.manual_interval_required = false;
+    } else if (!profile.action_support?.takePhoto) {
+      state.settings.capture_method = "interval";
+      state.settings.trigger_mode = "interval";
+      state.settings.manual_interval_required = true;
+    }
+  }
+  const limits = report.derived_limits ?? {};
+  if (Number.isFinite(Number(limits.gimbal_pitch_min_deg)) && Number.isFinite(Number(limits.gimbal_pitch_max_deg))) {
+    state.settings.gimbal_pitch_deg = clampNumber(
+      state.settings.gimbal_pitch_deg,
+      Number(limits.gimbal_pitch_min_deg),
+      Number(limits.gimbal_pitch_max_deg)
+    );
+  }
+  if (Array.isArray(limits.obstacle_avoidance_options) && limits.obstacle_avoidance_options.length) {
+    state.settings.obstacle_avoidance_source = "confirmed from imported DJI Fly capability files";
+  } else {
+    state.settings.obstacle_avoidance_source = "not found in imported DJI Fly capability files; user must verify in DJI Fly";
+    state.settings.obstacle_avoidance_encoded = false;
+    state.settings.obstacle_avoidance_confirmed = false;
+  }
+  if (state.settings.capture_mode === "orthomosaic") recomputePhotoInterval();
+}
+
 const waypointAnalyzer = new WaypointAnalyzer({
   onAnalyzed: (report, profile, placeholder) => {
     pushUndo();
-    state.waypointReport = report;
-    if (profile) state.profile = profile;
-    if (placeholder) {
-      state.placeholder = placeholder;
-      state.preflight.placeholder = true;
-      state.preflight.sameController = true;
-    }
-    if (profile?.camera) state.camera = { ...state.camera, ...profile.camera };
-    if (profile) {
-      state.settings.speed_mps = clampNumber(state.settings.speed_mps, profile.min_speed_mps, profile.max_speed_mps);
-      if (profile.action_support?.takePhoto && state.settings.capture_mode === "orthomosaic") {
-        state.settings.capture_method = "waypoint";
-        state.settings.trigger_mode = "waypoint";
-        state.settings.manual_interval_required = false;
-      } else if (!profile.action_support?.takePhoto) {
-        state.settings.capture_method = "interval";
-        state.settings.trigger_mode = "interval";
-        state.settings.manual_interval_required = true;
-      }
-    }
-    const limits = report.derived_limits ?? {};
-    if (Number.isFinite(Number(limits.gimbal_pitch_min_deg)) && Number.isFinite(Number(limits.gimbal_pitch_max_deg))) {
-      state.settings.gimbal_pitch_deg = clampNumber(
-        state.settings.gimbal_pitch_deg,
-        Number(limits.gimbal_pitch_min_deg),
-        Number(limits.gimbal_pitch_max_deg)
-      );
-    }
-    if (Array.isArray(limits.obstacle_avoidance_options) && limits.obstacle_avoidance_options.length) {
-      state.settings.obstacle_avoidance_source = "confirmed from imported DJI Fly capability files";
-    } else {
-      state.settings.obstacle_avoidance_source = "not found in imported DJI Fly capability files; user must verify in DJI Fly";
-      state.settings.obstacle_avoidance_encoded = false;
-      state.settings.obstacle_avoidance_confirmed = false;
-    }
-    if (state.settings.capture_mode === "orthomosaic") recomputePhotoInterval();
+    adoptWaypointEvidence(report, profile, placeholder);
     recompute();
     showToast(profile ? "Mini 5 Pro profile verified from waypoint folder." : "Waypoint folder analyzed.");
   }
@@ -1501,23 +1511,64 @@ async function scanDjiFlyInstall(): Promise<void> {
       body: JSON.stringify({ waypoint_root: state.installTool.waypointRoot || undefined })
     });
     const report = await response.json();
+    const firstRoot = Array.isArray(report.roots) ? report.roots[0] : null;
+    const detectedMtpPath = typeof report.mtp_bridge?.mtp_path === "string" ? report.mtp_bridge.mtp_path : "";
+    const analysisRoot = (
+      typeof report.mtp_bridge?.mirror_wsl_path === "string"
+        ? report.mtp_bridge.mirror_wsl_path
+        : typeof firstRoot?.path === "string"
+          ? firstRoot.path
+          : ""
+    );
+    let waypointReport: WaypointDirectoryReport | null = null;
+    let analysisError = "";
+    if (analysisRoot) {
+      try {
+        const analysisResponse = await fetch("/api/waypoint/analyze", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ waypoint_root: analysisRoot, save_profile: true })
+        });
+        const analysis = await analysisResponse.json();
+        if (!analysisResponse.ok) {
+          throw new Error(analysis.error ?? `Waypoint analysis failed (HTTP ${analysisResponse.status}).`);
+        }
+        waypointReport = analysis as WaypointDirectoryReport;
+      } catch (err) {
+        analysisError = (err as Error).message;
+      }
+    }
     pushUndo();
     state.installTool.scanReport = report;
     state.installTool.dryRunReport = null;
     state.installTool.lastInstallReport = null;
-    const firstRoot = Array.isArray(report.roots) ? report.roots[0] : null;
-    const detectedMtpPath = typeof report.mtp_bridge?.mtp_path === "string" ? report.mtp_bridge.mtp_path : "";
     if (!state.installTool.waypointRoot) {
       if (detectedMtpPath) state.installTool.waypointRoot = detectedMtpPath;
       else if (firstRoot?.path) state.installTool.waypointRoot = firstRoot.path;
     }
-    const segmented = mission.settings.photo_action_strategy === "segmented_wpml_stop_and_shoot";
+    if (waypointReport) {
+      adoptWaypointEvidence(
+        waypointReport,
+        waypointReport.profile ?? null,
+        waypointReport.placeholder ?? null
+      );
+    }
+    const refreshedMission = buildMission(state, state.gridGenerated);
+    const segmented = refreshedMission.settings.photo_action_strategy === "segmented_wpml_stop_and_shoot";
     const selected = (
       segmented ? firstRoot?.selected_companion_template : firstRoot?.selected_placeholder
     )?.folder_name;
     if (selected && !state.installTool.selectedPlaceholder) state.installTool.selectedPlaceholder = selected;
     recompute();
-    showToast(firstRoot ? "DJI Fly waypoint folder found." : "No waypoint folder detected. Paste the path or connect/copy storage.");
+    showToast(
+      analysisError
+        ? `DJI Fly folder found, but controller-profile refresh failed: ${analysisError}`
+        : waypointReport?.profile
+          ? "DJI Fly folder found and Mini 5 Pro profile refreshed."
+          : firstRoot
+            ? "DJI Fly waypoint folder found."
+            : "No waypoint folder detected. Paste the path or connect/copy storage."
+    );
   } catch (err) {
     showToast(`Install scan failed: ${(err as Error).message}`);
   }
@@ -1525,7 +1576,12 @@ async function scanDjiFlyInstall(): Promise<void> {
 
 async function dryRunDjiFlyInstall(): Promise<void> {
   if (prepareInstallRootBeforeServerCall()) return;
-  if (!state.installTool.waypointRoot.trim()) {
+  if (
+    !state.installTool.waypointRoot.trim()
+    || !state.installTool.scanReport
+    || !state.waypointReport
+    || !state.profile?.verified
+  ) {
     await scanDjiFlyInstall();
     if (!state.installTool.waypointRoot.trim()) {
       showToast("No DJI Fly waypoint folder was found automatically. Connect the Android device in file-transfer mode or choose the folder.");

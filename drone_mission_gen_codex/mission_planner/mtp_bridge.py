@@ -139,6 +139,13 @@ class WindowsMtpWaypointBridge:
             raise MtpBridgeError("Windows PowerShell is not available from this WSL process.")
         mirror_windows = _wsl_path_to_windows(Path(mirror_wsl_path))
         payload = json.dumps(report, separators=(",", ":"))
+        added_missions = report.get("added_missions")
+        segment_count = len(added_missions) if isinstance(added_missions, list) else 1
+        # Windows Shell/MTP serializes many operations. Allow the bounded timeout
+        # to scale with a segmented mission set, while the PowerShell script uses
+        # presence checks and the subsequent phone re-import performs the
+        # authoritative byte/hash verification.
+        timeout = max(240, min(1800, 120 + 150 * max(1, segment_count)))
         completed = _run_powershell(
             shell,
             _export_script(),
@@ -147,7 +154,7 @@ class WindowsMtpWaypointBridge:
                 "MirrorWindowsPath": mirror_windows,
                 "ReportJson": payload,
             },
-            timeout=180,
+            timeout=timeout,
         )
         if completed.returncode != 0:
             raise MtpBridgeError((completed.stderr or completed.stdout or "MTP export failed.").strip())
@@ -173,10 +180,20 @@ class WindowsMtpWaypointBridge:
                 expected_photos = int((item.get("generated") or {}).get("take_photo_count") or 0)
                 folder_hash = sha256_file(folder_kmz) if folder_kmz.is_file() else None
                 root_hash = sha256_file(root_kmz) if root_kmz.is_file() else None
+                shot_snap_count: int | None = None
+                if shot_snap.is_file():
+                    try:
+                        shot_snap_data = json.loads(shot_snap.read_text(encoding="utf-8"))
+                        waypoint_records = shot_snap_data.get("WAY_POINT") if isinstance(shot_snap_data, dict) else None
+                        if isinstance(waypoint_records, dict):
+                            shot_snap_count = len(waypoint_records)
+                    except (OSError, UnicodeError, json.JSONDecodeError):
+                        shot_snap_count = None
                 segment_checks = {
                     "folder_kmz_hash_match": bool(expected_hash and folder_hash == expected_hash),
                     "root_kmz_hash_match": bool(expected_hash and root_hash == expected_hash),
                     "shot_snap_present": expected_photos <= 0 or shot_snap.is_file(),
+                    "shot_snap_photo_count_match": expected_photos <= 0 or shot_snap_count == expected_photos,
                 }
                 key = f"segment_{int(item.get('segment') or len(details) + 1):03d}"
                 checks[key] = all(segment_checks.values())
@@ -189,6 +206,8 @@ class WindowsMtpWaypointBridge:
                         "folder_kmz_sha256": folder_hash,
                         "root_kmz_sha256": root_hash,
                         "shot_snap_path": str(shot_snap),
+                        "shot_snap_photo_count": shot_snap_count,
+                        "expected_photo_count": expected_photos,
                         "checks": segment_checks,
                     }
                 )
@@ -583,6 +602,26 @@ function WaitForMtpChildSize($targetFolderItem, [string]$name, [long]$expectedSi
   }
   return @{ ok=$false; exists=$exists; name=$name; expected_size=$expectedSize; actual_size=$actualSize; timeout_ms=$timeoutMs }
 }
+function WaitForMtpMissionStructure($missionItem, [string]$kmzName, [int]$expectedPhotos, [int]$timeoutMs) {
+  $started = Get-Date
+  $kmzPresent = $false
+  $shotSnapPresent = $expectedPhotos -le 0
+  while (((Get-Date) - $started).TotalMilliseconds -lt $timeoutMs) {
+    $missionFolder = $missionItem.GetFolder
+    if ($null -ne $missionFolder) {
+      $kmzPresent = $null -ne (ChildByName $missionFolder $kmzName)
+      if ($expectedPhotos -gt 0) {
+        $imageItem = ChildByName $missionFolder "image"
+        $shotSnapPresent = $null -ne $imageItem -and $null -ne (ChildByName $imageItem.GetFolder "ShotSnap.json")
+      }
+      if ($kmzPresent -and $shotSnapPresent) {
+        return @{ ok=$true; folder_kmz_present=$true; shot_snap_present=$true }
+      }
+    }
+    Start-Sleep -Milliseconds 500
+  }
+  return @{ ok=$false; folder_kmz_present=[bool]$kmzPresent; shot_snap_present=[bool]$shotSnapPresent; timeout_ms=$timeoutMs }
+}
 function CopyLocalFileToMtpFolder([string]$localFile, $targetFolderItem, [string]$label) {
   if (!(Test-Path -LiteralPath $localFile)) { return @{ label=$label; ok=$false; skipped=$true; reason="local file missing"; file=$localFile } }
   $localItem = Get-Item -LiteralPath $localFile
@@ -655,6 +694,8 @@ function CopyNewMissionSetEntry($waypointItem, [string]$mirrorWindowsPath, $entr
   $localFolder = Join-Path $mirrorWindowsPath $folderName
   $localKmz = Join-Path $localFolder $kmzName
   $localRootKmz = Join-Path $mirrorWindowsPath $kmzName
+  $expectedPhotos = 0
+  try { $expectedPhotos = [int]$entry.generated.take_photo_count } catch { $expectedPhotos = 0 }
   if ([string]::IsNullOrWhiteSpace($folderName) -or [string]::IsNullOrWhiteSpace($kmzName)) {
     return @{ ok=$false; segment=$entry.segment; reason="mission-set entry has no folder or KMZ identity" }
   }
@@ -662,26 +703,39 @@ function CopyNewMissionSetEntry($waypointItem, [string]$mirrorWindowsPath, $entr
     return @{ ok=$false; segment=$entry.segment; folder_name=$folderName; reason="staged mission-set files are incomplete" }
   }
   $targetFolder = $waypointItem.GetFolder
-  if ($null -ne (ChildByName $targetFolder $folderName)) {
-    return @{ ok=$false; segment=$entry.segment; folder_name=$folderName; reason="target mission identity already exists on phone" }
+  $missionItem = ChildByName $targetFolder $folderName
+  $folderAlreadyPresent = $null -ne $missionItem
+  if ($null -eq $missionItem) {
+    $targetFolder.CopyHere($localFolder, 20)
+    $missionItem = WaitForMtpChild $waypointItem $folderName 90000
   }
-  $kmzSize = [long](Get-Item -LiteralPath $localKmz).Length
-  $rootKmzSize = [long](Get-Item -LiteralPath $localRootKmz).Length
-  $targetFolder.CopyHere($localFolder, 20)
-  $missionItem = WaitForMtpChild $waypointItem $folderName 90000
   if ($null -eq $missionItem) {
     return @{ ok=$false; segment=$entry.segment; folder_name=$folderName; reason="new mission folder was not visible on phone after copy" }
   }
-  $folderWait = WaitForMtpChildSize $missionItem $kmzName $kmzSize 90000
-  $targetFolder.CopyHere($localRootKmz, 20)
-  $rootWait = WaitForMtpChildSize $waypointItem $kmzName $rootKmzSize 60000
+
+  # Shell.Application frequently reports Size=0 for a complete MTP file. Wait
+  # for the expected structure here; Python re-imports the phone and verifies
+  # exact SHA-256 hashes before the transaction can succeed.
+  $structure = WaitForMtpMissionStructure $missionItem $kmzName $expectedPhotos 90000
+
+  $rootItem = ChildByName $targetFolder $kmzName
+  $rootAlreadyPresent = $null -ne $rootItem
+  if ($null -eq $rootItem) {
+    $targetFolder.CopyHere($localRootKmz, 20)
+    $rootItem = WaitForMtpChild $waypointItem $kmzName 60000
+  }
+  $structureOk = [bool]$structure.ok -and $null -ne $rootItem
   return @{
-    ok=[bool]($folderWait.ok -and $rootWait.ok)
+    ok=[bool]$structureOk
     segment=$entry.segment
     folder_name=$folderName
     kmz_name=$kmzName
-    folder_wait=$folderWait
-    root_wait=$rootWait
+    resumed_existing_folder=[bool]$folderAlreadyPresent
+    root_already_present=[bool]$rootAlreadyPresent
+    folder_kmz_present=[bool]$structure.folder_kmz_present
+    shot_snap_present=[bool]$structure.shot_snap_present
+    root_kmz_present=[bool]($null -ne $rootItem)
+    verification="Exact sizes and SHA-256 hashes are checked after a fresh phone re-import."
   }
 }
 $report = $ReportJson | ConvertFrom-Json

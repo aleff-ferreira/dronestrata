@@ -224,6 +224,82 @@ def test_large_photo_job_can_initialize_an_empty_waypoint_folder(tmp_path: Path)
     assert all((root / item["mission_id"] / item["kmz_name"]).is_file() for item in applied["added_missions"])
 
 
+def test_mtp_addition_reconciles_timeout_and_resumes_missing_entries(tmp_path: Path) -> None:
+    service = make_service(tmp_path)
+
+    class FakeMtpBridge:
+        def __init__(self) -> None:
+            self.export_calls = 0
+            self.verify_calls = 0
+
+        def export_changed_files(self, mtp_path, mirror, result):
+            self.export_calls += 1
+            if self.export_calls == 1:
+                raise TimeoutError("Windows MTP size metadata stayed at zero")
+            return {
+                "ok": True,
+                "mode": "windows_mtp_bridge",
+                "install_mode": "add_mission_set",
+                "added_missions": [
+                    {
+                        "segment": 1,
+                        "resumed_existing_folder": True,
+                        "root_already_present": False,
+                        "ok": True,
+                    }
+                ],
+            }
+
+        def verify_phone_copy(self, mtp_path, result, exported):
+            self.verify_calls += 1
+            if self.verify_calls == 1:
+                return {
+                    "ok": False,
+                    "details": {"mode": "mission_set_add", "missing": ["segment_001.root_kmz"]},
+                }
+            return {
+                "ok": True,
+                "details": {"mode": "mission_set_add", "segment_count": 1},
+                "checks": {"segment_001": True},
+            }
+
+    class FakeLog:
+        def external_write(self, *args, **kwargs):
+            return None
+
+    bridge = FakeMtpBridge()
+    service.mtp_bridge = bridge
+    service.log = FakeLog()
+    result = service._export_apply_to_phone(
+        r"This PC\Phone\Internal storage\Android\data\dji.go.v5\files\waypoint",
+        "/staged/waypoint",
+        {
+            "ok": True,
+            "mode": "apply",
+            "install_mode": "add_mission_set",
+            "backup_dir": "/staged/receipt",
+            "added_missions": [{"segment": 1, "mission_id": "NEW", "kmz_name": "NEW.kmz"}],
+            "states": {
+                "mission_installed": True,
+                "verification_passed": True,
+                "backup_created": True,
+            },
+            "mtp_bridge": {"ok": True, "mode": "windows_mtp_bridge"},
+        },
+    )
+
+    assert result["ok"] is True
+    assert bridge.export_calls == 2
+    assert bridge.verify_calls == 2
+    assert result["mtp_bridge"]["phone_updated"] is True
+    assert result["mtp_bridge"]["export"]["ok"] is False
+    assert result["mtp_bridge"]["export_retry"]["ok"] is True
+    assert result["states"]["mission_installed"] is True
+    assert result["states"]["verification_passed"] is True
+    assert result["rollback_supported"] is False
+    assert any("reconciled" in warning for warning in result["warnings"])
+
+
 def test_install_dry_run_rejects_blocking_mission_errors_before_device_scan(tmp_path: Path) -> None:
     service = make_service(tmp_path)
     payload = demo_flight_payload()

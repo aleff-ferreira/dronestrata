@@ -695,6 +695,7 @@ export class Sheet {
     const expiresAt = typeof dry?.expires_at === "string" ? Date.parse(dry.expires_at) : Number.NaN;
     const previewReady = Boolean(dry?.ok && dry?.plan_id && Number.isFinite(expiresAt) && expiresAt > Date.now());
     const rollbackSupported = dry?.rollback_supported === true;
+    const canPrepareImport = this.host.mission().waypoints.length >= 2;
     const report = installed ?? dry ?? scan;
     const states = report?.states ?? {
       device_not_found: !activeRoot,
@@ -734,7 +735,7 @@ export class Sheet {
         <div class="installActions">
           <button class="chipBtn" id="browseInstallRootBtn">Browse server path</button>
           <button class="chipBtn" id="scanInstallBtn">Detect storage</button>
-          <button class="chipBtn" id="dryRunInstallBtn" ${this.host.exportReady() ? "" : "disabled"}>${segmented ? "Prepare automatic import" : "Dry run"}</button>
+          <button class="chipBtn" id="dryRunInstallBtn" ${canPrepareImport ? "" : "disabled"}>Prepare automatic import</button>
           <button class="primaryCta compact success" id="applyInstallBtn" ${this.host.exportReady() && states.placeholder_selected && previewReady ? "" : "disabled"}>${segmented ? `Add ${segmentCount} verified missions` : "Apply verified plan"}</button>
         </div>
         ${previewReady && !rollbackSupported ? `<p class="tinyHint strongHint warnText">This connection can verify the phone write but cannot create a restorable backup. Reconnect through a mounted filesystem to require rollback.</p>` : ""}

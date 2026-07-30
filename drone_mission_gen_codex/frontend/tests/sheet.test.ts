@@ -217,4 +217,41 @@ describe("Sheet capture workflow", () => {
     expect((document.getElementById("applyInstallBtn") as HTMLButtonElement).disabled).toBe(true);
     expect(document.getElementById("sheetBody")!.textContent).toContain("Preview expired");
   });
+
+  it("allows automatic import preparation to refresh missing controller evidence", () => {
+    document.body.innerHTML = `
+      <section id="sheet" data-mode="half">
+        <div id="sheetHandle"></div>
+        <span id="readinessPill"></span>
+        <span id="readinessText"></span>
+        <span id="missionTitle"></span>
+        <div id="sheetBody"></div>
+      </section>
+    `;
+    const state = createDefaultState();
+    state.sheetMode = "half";
+    state.missionType = "manual";
+    state.manualPoints = [
+      { lat: -3.1, lon: -60.0, alt_m: 40 },
+      { lat: -3.1, lon: -59.999, alt_m: 40 }
+    ];
+    const host = {
+      state,
+      mission: () => buildMission(state),
+      validation: () => validateLocal(buildMission(state), state),
+      exportReady: () => false,
+      hasGeometry: () => true,
+      hasGrid: () => false,
+      setSetting: vi.fn(), resolveAction: vi.fn(), importPlaceholder: vi.fn(), exportKmz: vi.fn(),
+      exportCapabilityProbe: vi.fn(), browseInstallRoot: vi.fn(), scanDjiFlyInstall: vi.fn(),
+      dryRunDjiFlyInstall: vi.fn(), applyDjiFlyInstall: vi.fn(), setInstallRoot: vi.fn(),
+      setInstallPlaceholder: vi.fn(), simulate: vi.fn(), applyAltitude: vi.fn(), saveState: vi.fn()
+    };
+
+    new Sheet(host).render();
+
+    const prepare = document.getElementById("dryRunInstallBtn") as HTMLButtonElement;
+    expect(prepare.disabled).toBe(false);
+    expect(prepare.textContent).toContain("Prepare automatic import");
+  });
 });
