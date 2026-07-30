@@ -101,6 +101,7 @@ export class WaypointAnalyzer {
           <div class="modalActions centered">
             <button class="primaryCta compact" id="chooseWaypointFolder" ${this.state === "analyzing" ? "disabled" : ""}>Choose folder</button>
             <button class="chipBtn" id="chooseWaypointZip" ${this.state === "analyzing" ? "disabled" : ""}>Choose zip</button>
+            <button class="chipBtn" id="analyzeConnectedPhone" ${this.state === "analyzing" ? "disabled" : ""}>Connected phone</button>
           </div>
           <input id="waypointFolderInput" type="file" multiple webkitdirectory hidden />
           <input id="waypointZipInput" type="file" accept=".zip,.kmz,application/zip,application/vnd.google-earth.kmz" hidden />
@@ -229,6 +230,9 @@ export class WaypointAnalyzer {
     this.overlay.querySelector<HTMLButtonElement>("#chooseWaypointZip")?.addEventListener("click", () => {
       this.overlay?.querySelector<HTMLInputElement>("#waypointZipInput")?.click();
     });
+    this.overlay.querySelector<HTMLButtonElement>("#analyzeConnectedPhone")?.addEventListener("click", () => {
+      void this.analyzeConnectedPhone();
+    });
     this.overlay.querySelector<HTMLInputElement>("#waypointFolderInput")?.addEventListener("change", (e) => {
       const input = e.target as HTMLInputElement;
       const files = [...(input.files ?? [])].map((file) => ({ file, path: file.webkitRelativePath || file.name }));
@@ -270,6 +274,49 @@ export class WaypointAnalyzer {
       this.render();
     });
     this.overlay.querySelector<HTMLButtonElement>("#waypointErrorCloseBtn")?.addEventListener("click", () => this.close());
+  }
+
+  private async analyzeConnectedPhone(): Promise<void> {
+    this.state = "analyzing";
+    this.error = "";
+    this.fileLabel = "connected phone";
+    this.render();
+    try {
+      const discoveryResponse = await fetch("/api/waypoint/discover", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({})
+      });
+      const discovery = await discoveryResponse.json().catch(() => ({}));
+      if (!discoveryResponse.ok) {
+        throw new Error(discovery.error ?? `Phone discovery failed (HTTP ${discoveryResponse.status}).`);
+      }
+      const candidates = (discovery.candidates ?? []) as Array<Record<string, unknown>>;
+      const best = candidates.find((c) => c.kind === "dji_waypoint_folder" && c.selectable !== false);
+      if (!best) {
+        throw new Error(
+          discovery.windows_available === false
+            ? "Windows PowerShell is not reachable, so the connected phone cannot be read."
+            : "No DJI Fly waypoint folder was found on a connected phone. Open DJI Fly once so it creates the folder, then set the phone's USB mode to File transfer."
+        );
+      }
+      const response = await fetch("/api/waypoint/analyze", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ waypoint_root: best.path, save_profile: true })
+      });
+      if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
+        throw new Error(data.error ?? `Analysis failed (HTTP ${response.status}).`);
+      }
+      this.report = await response.json() as WaypointDirectoryReport;
+      this.state = "success";
+      this.render();
+    } catch (err) {
+      this.error = (err as Error).message;
+      this.state = "error";
+      this.render();
+    }
   }
 
   private async analyze(files: AnalyzerFile[], label: string): Promise<void> {

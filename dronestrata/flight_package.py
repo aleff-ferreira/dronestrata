@@ -565,6 +565,36 @@ class FlightPackageService:
                 report["profile"] = profile.to_json()
         return report
 
+    def waypoint_analyze_path(self, root: str | Path, *, save_verified_profile: bool = False) -> dict[str, Any]:
+        """Analyze a waypoint folder the server can reach, including Android MTP phones."""
+        install_root, imported = self._resolve_install_root(root, purpose="analyze")
+        base = Path(install_root)
+        if not base.is_dir():
+            raise ValueError(f"Waypoint folder is not reachable from the dronestrata server: {base}")
+        waypoint_files: list[WaypointFile] = []
+        for item in sorted(base.rglob("*")):
+            if not item.is_file():
+                continue
+            try:
+                waypoint_files.append(
+                    WaypointFile(
+                        path=item.relative_to(base).as_posix(),
+                        data=item.read_bytes(),
+                        last_modified=item.stat().st_mtime,
+                    )
+                )
+            except OSError:
+                continue
+        if not waypoint_files:
+            raise ValueError(f"No readable files were found under {base}.")
+        report = analyze_waypoint_files(waypoint_files)
+        if save_verified_profile:
+            profile = derive_profile_from_report(report)
+            if profile and report.get("compatibility", {}).get("profile_verified"):
+                self._save_profile_atomic(profile)
+                report["profile"] = profile.to_json()
+        return self._attach_bridge(report, imported)
+
     def import_placeholder(self, filename: str, content_base64: str) -> dict[str, Any]:
         raw = base64.b64decode(content_base64, validate=True)
         inspection = inspect_kmz_bytes(raw, filename)

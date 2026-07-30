@@ -278,7 +278,11 @@ def _powershell_bridge_dir() -> Path:
     raise MtpBridgeError("Could not create a temporary PowerShell bridge directory.")
 
 
-def _postprocess_discovery_candidates(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _postprocess_discovery_candidates(candidates: list[dict[str, Any]] | dict[str, Any]) -> list[dict[str, Any]]:
+    if isinstance(candidates, dict):
+        # PowerShell's ConvertTo-Json collapses a single-element array into one
+        # object; treat that object as the sole candidate.
+        candidates = [candidates]
     processed: list[dict[str, Any]] = []
     seen: set[str] = set()
     for raw in candidates:

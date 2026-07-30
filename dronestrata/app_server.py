@@ -496,7 +496,13 @@ class DroneStrataHandler(BaseHTTPRequestHandler):
                 self._json(HTTPStatus.OK, FLIGHT.discover_waypoint_locations(payload.get("query")))
                 return
             if parsed.path == "/api/waypoint/analyze":
-                report = FLIGHT.waypoint_analyze(payload.get("files", []), save_verified_profile=bool(payload.get("save_profile")))
+                if payload.get("waypoint_root"):
+                    report = FLIGHT.waypoint_analyze_path(
+                        str(payload["waypoint_root"]),
+                        save_verified_profile=bool(payload.get("save_profile")),
+                    )
+                else:
+                    report = FLIGHT.waypoint_analyze(payload.get("files", []), save_verified_profile=bool(payload.get("save_profile")))
                 self._json(HTTPStatus.OK, report)
                 return
             if parsed.path == "/api/placeholder/import":
