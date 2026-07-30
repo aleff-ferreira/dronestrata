@@ -27,16 +27,23 @@ from mission_planner.capability_probe import build_capability_probe_package  # n
 from mission_planner.dji_fly_install import (  # noqa: E402
     BACKUP_MANIFEST_NAME,
     _kmz_stats,
+    apply_add_mission_set,
     apply_install,
     coerce_waypoint_root,
     detect_waypoint_roots,
     plan_install,
+    plan_add_mission_set,
     preimages_match,
     rollback_install_backup,
     scan_waypoint_root,
 )
 from mission_planner.kmz import build_export_manifest, build_kmz_bytes, build_segmented_export_bundle, sha256_data, verify_kmz_structure  # noqa: E402
 from mission_planner.mission_io import mission_from_dict  # noqa: E402
+from mission_planner.mission_set import (  # noqa: E402
+    is_segmented_mission_payload,
+    missions_from_segmented_payload,
+    validate_segmented_mission_set,
+)
 from mission_planner.models import CameraSpec, CompatibilityProfile, MissionSettings, Point  # noqa: E402
 from mission_planner.mtp_bridge import WindowsMtpWaypointBridge, looks_like_windows_mtp_path  # noqa: E402
 from mission_planner.profile import ProfileVerificationError, derive_profile_from_bytes, load_profile, profile_from_dict, save_profile  # noqa: E402
@@ -164,8 +171,17 @@ class FlightPackageService:
 
     def flight_from_payload(self, payload: dict[str, Any]):
         payload = self.resolve_planner_payload(payload)
+        if is_segmented_mission_payload(payload):
+            raise ValueError("This operation requires one mission file; use the mission-set operation for segmented plans.")
         mission_payload = payload.get("mission", payload)
         return mission_from_dict(mission_payload, self.profile_path)
+
+    def mission_set_from_payload(
+        self,
+        payload: dict[str, Any],
+    ) -> tuple[dict[str, Any], list[Any]]:
+        resolved = self.resolve_planner_payload(payload)
+        return missions_from_segmented_payload(resolved, self.profile_path)
 
     @staticmethod
     def _canonical_payload(payload: dict[str, Any]) -> bytes:
@@ -208,7 +224,12 @@ class FlightPackageService:
         canonical = self._canonical_payload(payload)
         if len(canonical) > 8 * 1024 * 1024:
             raise ValueError("Planner payload exceeds the 8 MiB local storage limit.")
-        if (payload.get("planner_payload_id") or payload.get("payload_id")) and "mission" not in payload and "settings" not in payload:
+        if (
+            (payload.get("planner_payload_id") or payload.get("payload_id"))
+            and "mission" not in payload
+            and "settings" not in payload
+            and "mission_segments" not in payload
+        ):
             raise ValueError("Store a concrete planner mission, not a reference to another stored payload.")
         stored_payload = json.loads(canonical.decode("utf-8"))
         acknowledgement_source: Any = (
@@ -232,20 +253,42 @@ class FlightPackageService:
             )
         except (TypeError, ValueError) as exc:
             raise ValueError(f"Operator acknowledgements are not finite JSON: {exc}") from exc
-        mission = self.flight_from_payload(payload)
-        # The active-project badge represents flyable/exportable readiness, not
-        # merely whether the draft can be parsed. Invalid drafts are still stored
-        # verbatim as operator evidence and shown as needing review.
-        report = validate_mission(mission, self.load_profile(), require_exportable_profile=True).to_json()
+        profile = self.load_profile()
+        if is_segmented_mission_payload(stored_payload):
+            mission_set, missions = missions_from_segmented_payload(stored_payload, self.profile_path)
+            report = validate_segmented_mission_set(
+                missions,
+                mission_set,
+                profile,
+                require_exportable_profile=True,
+            )
+            mission_summary = {
+                "name": str(
+                    mission_set.get("original_mission_name")
+                    or (missions[0].settings.name if missions else "mission_set")
+                ),
+                "waypoint_count": int(report["unique_waypoint_count"]),
+                "photo_count": int(report["unique_photo_count"]),
+                "executed_photo_action_count": int(report["executed_photo_action_count"]),
+                "segment_count": len(missions),
+                "segment_waypoint_limit": int(report["segment_waypoint_limit"]),
+                "source": "segmented_mission_set",
+            }
+        else:
+            mission = self.flight_from_payload(stored_payload)
+            # The active-project badge represents flyable/exportable readiness, not
+            # merely whether the draft can be parsed. Invalid drafts are still stored
+            # verbatim as operator evidence and shown as needing review.
+            report = validate_mission(mission, profile, require_exportable_profile=True).to_json()
+            mission_summary = {
+                "name": mission.settings.name,
+                "waypoint_count": len(mission.waypoints),
+                "altitude_m": mission.settings.altitude_m,
+                "source": mission.source,
+            }
         digest = hashlib.sha256(canonical).hexdigest()
         payload_id = f"mission-{digest[:16]}-{uuid.uuid4().hex[:8]}"
         stored_at = utc_now()
-        mission_summary = {
-            "name": mission.settings.name,
-            "waypoint_count": len(mission.waypoints),
-            "altitude_m": mission.settings.altitude_m,
-            "source": mission.source,
-        }
         envelope = {
             "schema": "dronestrata.planner-payload.v1",
             "payload_id": payload_id,
@@ -277,7 +320,8 @@ class FlightPackageService:
             "Stored a hash-verified planner payload for mission export and installation.",
             payload_id=payload_id,
             sha256=digest,
-            waypoint_count=len(mission.waypoints),
+            waypoint_count=mission_summary["waypoint_count"],
+            segment_count=mission_summary.get("segment_count", 1),
             validation_ok=bool(report.get("ok")),
             rollback=f"Delete {destination} to remove this stored mission payload.",
         )
@@ -326,13 +370,34 @@ class FlightPackageService:
             raise ValueError("Stored planner payload does not match the requested SHA-256.")
         mission_summary = envelope.get("mission_summary")
         if not isinstance(mission_summary, dict):
-            mission = mission_from_dict(payload.get("mission", payload), self.profile_path)
-            mission_summary = {
-                "name": mission.settings.name,
-                "waypoint_count": len(mission.waypoints),
-                "altitude_m": mission.settings.altitude_m,
-                "source": mission.source,
-            }
+            if is_segmented_mission_payload(payload):
+                mission_set, missions = missions_from_segmented_payload(payload, self.profile_path)
+                report = validate_segmented_mission_set(
+                    missions,
+                    mission_set,
+                    self.load_profile(),
+                    require_exportable_profile=True,
+                )
+                mission_summary = {
+                    "name": str(
+                        mission_set.get("original_mission_name")
+                        or (missions[0].settings.name if missions else "mission_set")
+                    ),
+                    "waypoint_count": int(report["unique_waypoint_count"]),
+                    "photo_count": int(report["unique_photo_count"]),
+                    "executed_photo_action_count": int(report["executed_photo_action_count"]),
+                    "segment_count": len(missions),
+                    "segment_waypoint_limit": int(report["segment_waypoint_limit"]),
+                    "source": "segmented_mission_set",
+                }
+            else:
+                mission = mission_from_dict(payload.get("mission", payload), self.profile_path)
+                mission_summary = {
+                    "name": mission.settings.name,
+                    "waypoint_count": len(mission.waypoints),
+                    "altitude_m": mission.settings.altitude_m,
+                    "source": mission.source,
+                }
         stored_acknowledgements = envelope.get("operator_acknowledgements")
         if stored_acknowledgements is None:
             stored_acknowledgements = {}
@@ -394,6 +459,20 @@ class FlightPackageService:
 
     def validate_payload(self, payload: dict[str, Any], *, require_exportable: bool = False) -> dict[str, Any]:
         profile = self.load_profile()
+        resolved = self.resolve_planner_payload(payload)
+        if is_segmented_mission_payload(resolved):
+            mission_set, missions = missions_from_segmented_payload(resolved, self.profile_path)
+            report = validate_segmented_mission_set(
+                missions,
+                mission_set,
+                profile,
+                require_exportable_profile=require_exportable,
+            )
+            return {
+                "mission_set": mission_set,
+                "mission_segments": [mission.to_json() for mission in missions],
+                "validation": report,
+            }
         mission = self.flight_from_payload(payload)
         report = validate_mission(mission, profile, require_exportable_profile=require_exportable)
         return {"mission": mission.to_json(), "validation": report.to_json()}
@@ -467,10 +546,19 @@ class FlightPackageService:
     def _build_segmented_bundle(self, payload: dict[str, Any], segments: list[Any], *, package: str) -> tuple[bytes, str, str]:
         profile = self.load_profile()
         missions = [mission_from_dict(segment, self.profile_path) for segment in segments]
-        for index, mission in enumerate(missions, start=1):
-            report = validate_mission(mission, profile, require_exportable_profile=package != "simulation")
-            _require_valid_report(report, subject=f"Mission segment {index}")
         mission_set = dict(payload.get("mission_set") or {})
+        aggregate = validate_segmented_mission_set(
+            missions,
+            mission_set,
+            profile,
+            require_exportable_profile=package != "simulation",
+        )
+        if not aggregate["ok"]:
+            summary = "; ".join(
+                str(issue.get("message") or "Mission-set validation failed.")
+                for issue in aggregate["categories"]["blocking_errors"][:6]
+            )
+            raise ValueError(f"Mission set has blocking validation errors: {summary}")
         data, _manifest = build_segmented_export_bundle(
             missions,
             profile,
@@ -486,6 +574,38 @@ class FlightPackageService:
     def validate_wpml_bundle(self, payload: dict[str, Any]) -> dict[str, Any]:
         payload = self.resolve_planner_payload(payload)
         profile = self.load_profile()
+        if is_segmented_mission_payload(payload):
+            mission_set, missions = missions_from_segmented_payload(payload, self.profile_path)
+            validation = validate_segmented_mission_set(
+                missions,
+                mission_set,
+                profile,
+                require_exportable_profile=True,
+            )
+            segments: list[dict[str, Any]] = []
+            for index, mission in enumerate(missions, start=1):
+                kmz = build_kmz_bytes(mission, profile)
+                stats = _kmz_stats(kmz)
+                audit = audit_mission_commands(kmz, mission)
+                segments.append(
+                    {
+                        "segment": index,
+                        "name": mission.settings.name,
+                        "kmz_sha256": stats["sha256"],
+                        "waypoint_count": stats["waypoint_count"],
+                        "take_photo_count": stats["take_photo_count"],
+                        "command_audit": audit,
+                        "ok": bool(stats["valid"] and audit.get("blocking_ok")),
+                    }
+                )
+            return {
+                "ok": bool(validation["ok"] and all(segment["ok"] for segment in segments)),
+                "mission_set_validation": validation,
+                "segments": segments,
+                "segment_count": len(segments),
+                "unique_photo_count": validation["unique_photo_count"],
+                "executed_photo_action_count": validation["executed_photo_action_count"],
+            }
         mission = self.flight_from_payload(payload)
         kmz = build_kmz_bytes(mission, profile)
         with zipfile.ZipFile(io.BytesIO(kmz), "r") as zf:
@@ -797,10 +917,15 @@ class FlightPackageService:
             "profile_sha256": record["profile_sha256"],
             "target": record["target"],
             "placeholder": record["placeholder"],
+            "install_mode": record.get("install_mode") or "replace_placeholder",
+            "planned_mission_ids": list(record.get("planned_mission_ids") or []),
             "preimage_sha256": (record.get("preconditions") or {}).get("preimage_sha256"),
         }
 
-    def _mission_install_inputs(self, payload: dict[str, Any]) -> tuple[dict[str, Any], Any, CompatibilityProfile, str, str]:
+    def _mission_install_inputs(
+        self,
+        payload: dict[str, Any],
+    ) -> tuple[dict[str, Any], list[Any], dict[str, Any] | None, CompatibilityProfile, str, str]:
         resolved = self.resolve_planner_payload(payload)
         canonical = self._canonical_payload(resolved)
         mission_sha256 = hashlib.sha256(canonical).hexdigest()
@@ -811,7 +936,11 @@ class FlightPackageService:
         # always describe the same immutable snapshot.
         for _attempt in range(3):
             profile_bytes = self.profile_path.read_bytes()
-            mission = mission_from_dict(resolved.get("mission", resolved), self.profile_path)
+            if is_segmented_mission_payload(resolved):
+                mission_set, missions = missions_from_segmented_payload(resolved, self.profile_path)
+            else:
+                mission_set = None
+                missions = [mission_from_dict(resolved.get("mission", resolved), self.profile_path)]
             if self.profile_path.read_bytes() == profile_bytes:
                 break
         else:
@@ -820,7 +949,7 @@ class FlightPackageService:
         if profile.camera is None:
             profile.camera = DEFAULT_CAMERA
         profile_sha256 = hashlib.sha256(profile_bytes).hexdigest()
-        return resolved, mission, profile, mission_sha256, profile_sha256
+        return resolved, missions, mission_set, profile, mission_sha256, profile_sha256
 
     def _record_plan_result(self, plan: dict[str, Any], result: dict[str, Any]) -> None:
         updated = dict(plan)
@@ -843,8 +972,17 @@ class FlightPackageService:
             if looks_like_windows_mtp_path(str(waypoint_root or "")):
                 return {"ok": False, "errors": [str(exc)], "mtp_bridge": {"ok": False, "error": str(exc), "mode": "windows_mtp_bridge"}}
             raise
-        _resolved, mission, profile, mission_sha256, profile_sha256 = self._mission_install_inputs(payload)
-        result = plan_install(mirror, mission, profile, placeholder_selector=selector)
+        _resolved, missions, mission_set, profile, mission_sha256, profile_sha256 = self._mission_install_inputs(payload)
+        if mission_set is not None:
+            result = plan_add_mission_set(
+                mirror,
+                missions,
+                profile,
+                mission_set,
+                template_selector=selector,
+            )
+        else:
+            result = plan_install(mirror, missions[0], profile, placeholder_selector=selector)
         if result.get("ok"):
             now = time.time()
             expires = now + self.install_plan_ttl_seconds
@@ -860,7 +998,12 @@ class FlightPackageService:
                 "expires_at_epoch": expires,
                 "mission_sha256": mission_sha256,
                 "profile_sha256": profile_sha256,
-                "generated_kmz_sha256": (result.get("generated") or {}).get("sha256"),
+                "install_mode": result.get("install_mode") or "replace_placeholder",
+                "generated_kmz_sha256": (
+                    [item.get("generated", {}).get("sha256") for item in result.get("planned_missions", [])]
+                    if mission_set is not None
+                    else (result.get("generated") or {}).get("sha256")
+                ),
                 "target": self._target_identity(raw_root, mirror),
                 "preview_resolved_root": str(coerce_waypoint_root(mirror)),
                 "placeholder": {
@@ -869,6 +1012,7 @@ class FlightPackageService:
                     "kmz_name": placeholder.get("kmz_name"),
                 },
                 "preconditions": result.get("preconditions"),
+                "planned_mission_ids": list(result.get("planned_mission_ids") or []),
             }
             self._write_install_plan(record)
             public = self._public_install_plan(record)
@@ -905,7 +1049,7 @@ class FlightPackageService:
     ) -> dict[str, Any]:
         raw = str(waypoint_root or "")
         plan = self._load_install_plan(self._validate_plan_id(str(plan_id or "")))
-        _resolved, mission, profile, mission_sha256, profile_sha256 = self._mission_install_inputs(payload)
+        _resolved, missions, mission_set, profile, mission_sha256, profile_sha256 = self._mission_install_inputs(payload)
         if mission_sha256 != plan.get("mission_sha256"):
             raise ValueError("The active mission changed after preview; preview the DJI Fly install again.")
         if profile_sha256 != plan.get("profile_sha256"):
@@ -914,6 +1058,9 @@ class FlightPackageService:
         if current_target.get("kind") != (plan.get("target") or {}).get("kind") or current_target.get("identity") != (plan.get("target") or {}).get("identity"):
             raise ValueError("The selected DJI Fly waypoint root changed after preview.")
         planned_placeholder = str((plan.get("placeholder") or {}).get("folder_name") or "")
+        planned_mode = str(plan.get("install_mode") or "replace_placeholder")
+        if (mission_set is not None) != (planned_mode == "add_mission_set"):
+            raise ValueError("The mission install mode changed after preview; preview the DJI Fly import again.")
         if selector and selector != planned_placeholder:
             raise ValueError("The selected DJI Fly placeholder changed after preview.")
 
@@ -931,7 +1078,17 @@ class FlightPackageService:
                 # compare content while intentionally ignoring the fresh mirror path.
                 if self._sha256_file(self.profile_path) != profile_sha256:
                     raise ValueError("The active controller profile changed while reading the phone; preview again.")
-                fresh = plan_install(mirror, mission, profile, placeholder_selector=planned_placeholder)
+                if mission_set is not None:
+                    fresh = plan_add_mission_set(
+                        mirror,
+                        missions,
+                        profile,
+                        mission_set,
+                        template_selector=planned_placeholder,
+                        planned_mission_ids=list(plan.get("planned_mission_ids") or []),
+                    )
+                else:
+                    fresh = plan_install(mirror, missions[0], profile, placeholder_selector=planned_placeholder)
                 if not fresh.get("ok") or not preimages_match(expected_preimage, fresh.get("preconditions") or {}, ignore_root=True):
                     result = {
                         "ok": False,
@@ -945,13 +1102,24 @@ class FlightPackageService:
                 expected_preimage = dict(fresh["preconditions"])
             if self.profile_path.is_symlink() or self._sha256_file(self.profile_path) != profile_sha256:
                 raise ValueError("The active controller profile changed during apply; no DJI files were modified.")
-            result = apply_install(
-                mirror,
-                mission,
-                profile,
-                placeholder_selector=planned_placeholder,
-                expected_preimage=expected_preimage,
-            )
+            if mission_set is not None:
+                result = apply_add_mission_set(
+                    mirror,
+                    missions,
+                    profile,
+                    mission_set,
+                    template_selector=planned_placeholder,
+                    planned_mission_ids=list(plan.get("planned_mission_ids") or []),
+                    expected_preimage=expected_preimage,
+                )
+            else:
+                result = apply_install(
+                    mirror,
+                    missions[0],
+                    profile,
+                    placeholder_selector=planned_placeholder,
+                    expected_preimage=expected_preimage,
+                )
         except Exception as exc:
             failed = {"ok": False, "mode": "apply", "error": str(exc), "rollback_supported": False if looks_like_windows_mtp_path(raw) else True}
             self._record_plan_result(plan, failed)
@@ -1006,11 +1174,16 @@ class FlightPackageService:
             result["mtp_bridge"]["phone_verification"] = phone_verification
             result["mtp_bridge"]["phone_updated"] = bool(exported.get("ok") and phone_verification.get("ok"))
             fallback = dict(exported.get("fallback_insert") or {})
-            copy_note = (
-                f"Windows MTP would not overwrite the existing placeholder files, so dronestrata installed a new verified mission folder named {fallback.get('folder_name')}."
-                if fallback
-                else "Copied the changed mission KMZ, root KMZ, and ShotSnap metadata back to the Android phone through Windows MTP."
-            )
+            if result.get("install_mode") == "add_mission_set":
+                copy_note = (
+                    f"Added {len(result.get('added_missions') or [])} new numbered mission folders and their root KMZ records to the Android phone through Windows MTP."
+                )
+            elif fallback:
+                copy_note = (
+                    f"Windows MTP would not overwrite the existing placeholder files, so DroneStrata installed a new verified mission folder named {fallback.get('folder_name')}."
+                )
+            else:
+                copy_note = "Copied the changed mission KMZ, root KMZ, and ShotSnap metadata back to the Android phone through Windows MTP."
             result["plain_language"] = list(result.get("plain_language") or []) + [
                 copy_note,
                 "Re-copied the phone waypoint folder and verified the installed phone KMZ hash against the generated mission.",
@@ -1093,10 +1266,14 @@ class FlightPackageService:
             updated["rollback"] = restored
             self._write_install_plan(updated)
             self.log.rollback_note(
-                "DJI Fly install rollback restored and hash-verified the recorded preimage.",
+                (
+                    "DJI Fly mission-set rollback removed the hash-verified additive entries and retained a recoverable copy."
+                    if restored.get("recoverable_removed_copy")
+                    else "DJI Fly install rollback restored and hash-verified the recorded preimage."
+                ),
                 waypoint_root=str(root),
                 backup_dir=str(backup),
-                restored=restored.get("restored"),
+                restored=restored.get("restored") or restored.get("removed"),
             )
         return restored
 

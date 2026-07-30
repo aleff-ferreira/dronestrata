@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import json
+import io
 import os
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -87,6 +89,41 @@ def make_service(tmp_path: Path, profile: CompatibilityProfile | None = None) ->
     )
 
 
+def segmented_payload(photo_count: int = 201) -> dict:
+    settings = MissionSettings(
+        name="consumer_drone_large_map",
+        altitude_m=40,
+        speed_mps=4,
+        rth_height_m=60,
+        capture_mode="orthomosaic",
+        capture_method="waypoint",
+        trigger_mode="waypoint",
+        manual_interval_required=False,
+    )
+    points = [Point(0.0, index * 0.00001, 40) for index in range(photo_count)]
+    overlap = 2
+    chunks = [points[:190], points[188:]]
+    missions = []
+    for index, chunk in enumerate(chunks, start=1):
+        segment_settings = MissionSettings(**{**settings.to_json(), "name": f"{settings.name}_part_{index:02d}"})
+        mission = manual_waypoint_path(chunk, segment_settings)
+        for waypoint in mission.waypoints:
+            waypoint.photo = True
+        missions.append(mission)
+    return {
+        "mission_set": {
+            "type": "segmented_wpml_stop_and_shoot",
+            "original_mission_name": settings.name,
+            "segment_count": len(missions),
+            "segment_waypoint_limit": 190,
+            "segment_overlap": overlap,
+            "total_capture_waypoints": photo_count,
+            "total_executed_photo_actions": sum(len(mission.waypoints) for mission in missions),
+        },
+        "mission_segments": [mission.to_json() for mission in missions],
+    }
+
+
 def test_install_apply_and_rollback_restore_placeholder(tmp_path: Path) -> None:
     root = tmp_path / "waypoint"
     (root / "capability").mkdir(parents=True)
@@ -122,6 +159,48 @@ def test_install_apply_and_rollback_restore_placeholder(tmp_path: Path) -> None:
     second_apply = service.apply_install_transaction(root, demo_flight_payload(), plan_id=second_preview["plan_id"])
     assert second_apply["ok"] is True
     assert second_apply["backup_dir"] != applied["backup_dir"]
+
+
+def test_large_photo_job_is_stored_and_added_as_multiple_dji_missions(tmp_path: Path) -> None:
+    root = tmp_path / "waypoint"
+    (root / "capability").mkdir(parents=True)
+    profile = fake_profile()
+    template = make_placeholder(root, profile)
+    template_hash = sha256_data((template / f"{template.name}.kmz").read_bytes())
+    service = make_service(tmp_path, profile)
+    payload = segmented_payload(201)
+
+    bundle, bundle_name, content_type = service.build_bundle_bytes(payload)
+    stored = service.store_planner_payload(payload)
+    reference = {"payload_id": stored["payload_id"], "sha256": stored["sha256"]}
+    preview = service.plan_install_transaction(root, reference, selector=template.name)
+    applied = service.apply_install_transaction(
+        root,
+        reference,
+        selector=template.name,
+        plan_id=preview["plan_id"],
+    )
+
+    assert stored["validation_ok"] is True
+    assert bundle_name.endswith(".segmented_mission_set.zip")
+    assert content_type == "application/zip"
+    with zipfile.ZipFile(io.BytesIO(bundle)) as archive:
+        assert sum(name.startswith("missions/") and name.endswith(".kmz") for name in archive.namelist()) == 2
+    assert stored["mission_summary"]["waypoint_count"] == 201
+    assert stored["mission_summary"]["segment_count"] == 2
+    assert preview["ok"] is True
+    assert preview["install_mode"] == "add_mission_set"
+    assert len(preview["planned_mission_ids"]) == 2
+    assert applied["ok"] is True
+    assert len(applied["added_missions"]) == 2
+    assert sha256_data((template / f"{template.name}.kmz").read_bytes()) == template_hash
+    assert all(len(segment["waypoints"]) <= 190 for segment in payload["mission_segments"])
+
+    rollback = service.rollback_install(root, applied["backup_dir"])
+
+    assert rollback["ok"] is True
+    assert rollback["rollback_verified"] is True
+    assert all(not (root / item["mission_id"]).exists() for item in applied["added_missions"])
 
 
 def test_install_dry_run_rejects_blocking_mission_errors_before_device_scan(tmp_path: Path) -> None:

@@ -272,7 +272,14 @@ export function capturePointsForMission(mission: MissionPlan, state: MissionStat
     traveled += seg;
   }
   const last = route[route.length - 1];
-  if (last) points.push({ point: last, bearing_deg: points.at(-1)?.bearing_deg ?? 0, index: captureIndex });
+  if (last) {
+    const previous = points.at(-1);
+    if (!previous || haversineM(previous.point, last) >= 0.5) {
+      points.push({ point: last, bearing_deg: previous?.bearing_deg ?? 0, index: captureIndex });
+    } else {
+      previous.point = last;
+    }
+  }
   return points;
 }
 

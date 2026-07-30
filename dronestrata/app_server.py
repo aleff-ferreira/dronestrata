@@ -1129,6 +1129,17 @@ class DroneStrataHandler(BaseHTTPRequestHandler):
                 {"mission": request["mission"], "user_acknowledgements": acknowledgements},
                 acknowledgements,
             )
+        elif isinstance(request.get("mission_set"), dict) and isinstance(request.get("mission_segments"), list):
+            acknowledgements = self._operator_acknowledgements(request)
+            stored = self._store_mission_payload(
+                {
+                    "mission_set": request["mission_set"],
+                    "mission_segments": request["mission_segments"],
+                    "user_acknowledgements": acknowledgements,
+                    "obstacle_avoidance": request.get("obstacle_avoidance") or {},
+                },
+                acknowledgements,
+            )
         else:
             reference = PROJECTS.snapshot().get("mission") or {}
             if reference.get("payload_id") and hasattr(FLIGHT, "get_planner_payload"):
@@ -1139,8 +1150,15 @@ class DroneStrataHandler(BaseHTTPRequestHandler):
         if not stored or not stored.get("ok") or not isinstance(stored.get("payload"), dict):
             raise ValueError("Choose or export the exact planner mission before loading DJI Fly.")
         mission_payload = dict(stored["payload"])
-        source = str((mission_payload.get("mission") or mission_payload).get("source") or "").lower()
-        if require_acknowledged_demo and "demo" in source:
+        if isinstance(mission_payload.get("mission_segments"), list):
+            sources = [
+                str(segment.get("source") or "").lower()
+                for segment in mission_payload["mission_segments"]
+                if isinstance(segment, dict)
+            ]
+        else:
+            sources = [str((mission_payload.get("mission") or mission_payload).get("source") or "").lower()]
+        if require_acknowledged_demo and any("demo" in source for source in sources):
             acknowledgement_value = self._operator_acknowledgements(request)
             acknowledgements = list(acknowledgement_value.values()) if isinstance(acknowledgement_value, dict) else acknowledgement_value
             mission_sha256 = str(stored.get("sha256") or expected_hash or "")

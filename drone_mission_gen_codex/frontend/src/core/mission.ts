@@ -143,6 +143,7 @@ export interface SegmentedMissionSet {
   segmentWaypointLimit: number;
   segmentOverlap: number;
   totalCaptureWaypoints: number;
+  totalExecutedPhotoActions: number;
   missions: MissionPlan[];
 }
 
@@ -175,6 +176,7 @@ export function buildSegmentedWaypointPhotoMissions(state: MissionState, builtMi
   while (start < waypoints.length) {
     const end = Math.min(waypoints.length, start + segmentWaypointLimit);
     const index = missions.length + 1;
+    const segmentWaypoints = waypoints.slice(start, end).map(cloneWaypoint);
     const settings = {
       ...builtMission.settings,
       name: segmentName(builtMission.settings.name, index, estimatedSegments),
@@ -183,10 +185,25 @@ export function buildSegmentedWaypointPhotoMissions(state: MissionState, builtMi
       trigger_mode: "waypoint",
       manual_interval_required: false
     } as MissionPlan["settings"];
+    const distanceM = pathDistanceM(segmentWaypoints.map((waypoint) => waypoint.point));
+    const stats = computeStats({
+      camera: state.profile?.camera ?? state.camera,
+      altitudeM: settings.altitude_m,
+      speedMps: settings.speed_mps,
+      frontalOverlap: settings.frontal_overlap,
+      sideOverlap: settings.side_overlap,
+      distanceM,
+      waypointCount: segmentWaypoints.length,
+      batteryCapacityMin: settings.battery_capacity_min,
+      reservePercent: state.profile?.min_battery_reserve_percent ?? 30,
+      captureMethod: "waypoint",
+      photoIntervalSec: settings.photo_interval_sec
+    });
     missions.push({
       ...builtMission,
       settings,
-      waypoints: waypoints.slice(start, end).map(cloneWaypoint),
+      waypoints: segmentWaypoints,
+      stats,
       polygon: builtMission.polygon.map((point) => ({ ...point })),
       centerline: builtMission.centerline.map((point) => ({ ...point })),
       poi: builtMission.poi ? { ...builtMission.poi } : null,
@@ -201,6 +218,10 @@ export function buildSegmentedWaypointPhotoMissions(state: MissionState, builtMi
     segmentWaypointLimit,
     segmentOverlap,
     totalCaptureWaypoints: waypoints.length,
+    totalExecutedPhotoActions: missions.reduce(
+      (count, mission) => count + mission.waypoints.filter((waypoint) => waypoint.photo).length,
+      0
+    ),
     missions
   };
 }
@@ -216,6 +237,7 @@ export function segmentedMissionSetToBackendSpec(state: MissionState, builtMissi
       segment_waypoint_limit: set.segmentWaypointLimit,
       segment_overlap: set.segmentOverlap,
       total_capture_waypoints: set.totalCaptureWaypoints,
+      total_executed_photo_actions: set.totalExecutedPhotoActions,
       operator_note: "Fly the generated DJI Fly missions in order. All photos belong to one orthomosaic dataset; battery swaps between segments are expected."
     },
     mission_segments: set.missions.map((segment) => missionToBackendSpec(state, segment))

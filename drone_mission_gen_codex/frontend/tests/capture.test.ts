@@ -120,6 +120,22 @@ describe("photo capture planning", () => {
     expect(report.issues.some((issue) => issue.code === "automatic-capture-segmented-mission-set" && issue.category === "ready")).toBe(true);
   });
 
+  it("keeps 200 photos in one DJI mission and segments the 201st", () => {
+    const state = createDefaultState();
+    state.settings.capture_method = "waypoint";
+    state.settings.trigger_mode = "waypoint";
+    state.profile = verifiedTakePhotoProfile(200);
+
+    expect(photoActionStrategyForMission(longPhotoMission(200), state, DEFAULT_CAMERA).key).toBe("wpml_stop_and_shoot");
+    const overLimit = longPhotoMission(201);
+    expect(photoActionStrategyForMission(overLimit, state, DEFAULT_CAMERA).key).toBe("segmented_wpml_stop_and_shoot");
+    const set = buildSegmentedWaypointPhotoMissions(state, overLimit);
+    expect(set?.missions).toHaveLength(2);
+    expect(set?.missions.map((segment) => segment.waypoints.length)).toEqual([190, 13]);
+    expect(set?.totalCaptureWaypoints).toBe(201);
+    expect(set?.totalExecutedPhotoActions).toBe(203);
+  });
+
   it("builds numbered automatic photo segments under the DJI Fly waypoint limit with overlap", () => {
     const state = createDefaultState();
     state.settings.capture_method = "waypoint";
@@ -136,8 +152,12 @@ describe("photo capture planning", () => {
 
     const payload = segmentedMissionSetToBackendSpec(state, mission) as any;
     expect(payload.mission_set.segment_count).toBe(3);
+    expect(payload.mission_set.total_capture_waypoints).toBe(405);
+    expect(payload.mission_set.total_executed_photo_actions).toBe(409);
     expect(payload.mission_segments).toHaveLength(3);
     expect(payload.mission_segments[0].waypoints).toHaveLength(190);
+    expect(payload.mission_segments[0].stats.estimated_image_count).toBe(190);
+    expect(payload.mission_segments[2].stats.estimated_image_count).toBe(29);
   });
 
   it("allows automatic shutter export with a non-blocking warning when takePhoto was not observed", () => {

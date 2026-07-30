@@ -681,13 +681,17 @@ export class Sheet {
   private installIntoDjiFlySection(): string {
     const tool = this.host.state.installTool;
     const segmented = this.host.mission().settings.photo_action_strategy === "segmented_wpml_stop_and_shoot";
+    const camera = this.host.state.profile?.camera ?? this.host.state.camera;
+    const segmentCount = photoActionStrategyForMission(this.host.mission(), this.host.state, camera).segmentCount ?? 1;
     const scan = tool.scanReport;
     const dry = tool.dryRunReport;
     const installed = tool.lastInstallReport;
     const roots = Array.isArray(scan?.roots) ? scan.roots : dry?.root ? [dry.root] : [];
     const activeRoot = roots.find((root: any) => root.path === tool.waypointRoot) ?? roots[0] ?? null;
     const missions = Array.isArray(activeRoot?.missions) ? activeRoot.missions : [];
-    const selected = tool.selectedPlaceholder || activeRoot?.selected_placeholder?.folder_name || "";
+    const selected = tool.selectedPlaceholder || (
+      segmented ? activeRoot?.selected_companion_template?.folder_name : activeRoot?.selected_placeholder?.folder_name
+    ) || "";
     const expiresAt = typeof dry?.expires_at === "string" ? Date.parse(dry.expires_at) : Number.NaN;
     const previewReady = Boolean(dry?.ok && dry?.plan_id && Number.isFinite(expiresAt) && expiresAt > Date.now());
     const rollbackSupported = dry?.rollback_supported === true;
@@ -704,8 +708,8 @@ export class Sheet {
     const stateRows = [
       ["device_not_found", "Device not found", states.device_not_found ? "needs attention" : "ok"],
       ["waypoint_folder_found", "Waypoint folder found", states.waypoint_folder_found ? "ok" : "missing"],
-      ["placeholder_selected", "Placeholder selected", states.placeholder_selected ? "ok" : "missing"],
-      ["backup_created", "Backup created", states.backup_created ? "ok" : "pending"],
+      ["placeholder_selected", segmented ? "Companion template selected" : "Placeholder selected", states.placeholder_selected ? "ok" : "missing"],
+      ["backup_created", segmented ? "Rollback receipt created" : "Backup created", states.backup_created ? "ok" : "pending"],
       ["mission_installed", "Mission installed", states.mission_installed ? "ok" : "pending"],
       ["verification_passed", "Verification passed", states.verification_passed ? "ok" : "pending"],
       ["manual_check_required", "Manual check required", states.manual_check_required ? "required" : "ok"]
@@ -716,8 +720,10 @@ export class Sheet {
       <div class="installTool" id="djiFlyInstallTool">
         <div class="installToolHead">
           <div>
-            <h4>Install generated mission into DJI Fly</h4>
-            <p>Transactional folder install: preview exact changes, back up when the connection supports it, preserve companion files, and verify the result.</p>
+            <h4>${segmented ? "Add the complete mission set to DJI Fly" : "Install generated mission into DJI Fly"}</h4>
+            <p>${segmented
+              ? "DroneStrata discovers the Android waypoint folder, clones one verified DJI companion structure into fresh mission IDs, and verifies every numbered KMZ without replacing the template."
+              : "Transactional folder install: preview exact changes, back up when the connection supports it, preserve companion files, and verify the result."}</p>
           </div>
           <span class="installBadge">${verification?.ok ? "Verified" : previewReady ? "Preview ready" : dry?.ok ? "Preview expired" : activeRoot ? "Folder found" : "Not connected"}</span>
         </div>
@@ -728,8 +734,8 @@ export class Sheet {
         <div class="installActions">
           <button class="chipBtn" id="browseInstallRootBtn">Browse server path</button>
           <button class="chipBtn" id="scanInstallBtn">Detect storage</button>
-          <button class="chipBtn" id="dryRunInstallBtn" ${this.host.exportReady() && !segmented ? "" : "disabled"}>Dry run</button>
-          <button class="primaryCta compact success" id="applyInstallBtn" ${this.host.exportReady() && states.placeholder_selected && previewReady && !segmented ? "" : "disabled"}>Apply verified plan</button>
+          <button class="chipBtn" id="dryRunInstallBtn" ${this.host.exportReady() ? "" : "disabled"}>${segmented ? "Prepare automatic import" : "Dry run"}</button>
+          <button class="primaryCta compact success" id="applyInstallBtn" ${this.host.exportReady() && states.placeholder_selected && previewReady ? "" : "disabled"}>${segmented ? `Add ${segmentCount} verified missions` : "Apply verified plan"}</button>
         </div>
         ${previewReady && !rollbackSupported ? `<p class="tinyHint strongHint warnText">This connection can verify the phone write but cannot create a restorable backup. Reconnect through a mounted filesystem to require rollback.</p>` : ""}
         <details class="installDetails remoteAccessHelp">
@@ -738,10 +744,10 @@ export class Sheet {
           <p>If Windows shows the phone only as <code>This PC\\Operator's phone\\Internal storage</code> or another Portable Device/MTP location, paste that path directly. DroneStrata will use the Windows MTP bridge when available: copy the phone waypoint folder into a staging path, run dry-run/apply there, copy changed mission files back to the phone, and verify the phone copy.</p>
           <p>Browser folder upload is useful for profile analysis, but it is a copied upload on the server; it is not the live phone folder for one-click install.</p>
         </details>
-        ${segmented ? `<p class="tinyHint strongHint">One-click placeholder replacement is disabled for segmented automatic capture. Export the mission set ZIP and load each numbered KMZ into DJI Fly separately.</p>` : ""}
+        ${segmented ? `<p class="tinyHint strongHint">The aggregate plan may exceed 200 photos; each generated DJI mission remains within the verified per-file waypoint limit. Boundary overlap preserves route continuity between numbered parts.</p>` : ""}
         ${missions.length ? `
           <label class="pathInputLabel">
-            <span>Placeholder mission</span>
+            <span>${segmented ? "Companion-file template (left untouched)" : "Placeholder mission"}</span>
             <select id="installPlaceholderSelect">
               ${missions.map((mission: any) => `
                 <option value="${escape(mission.folder_name)}" ${selected === mission.folder_name ? "selected" : ""}>
@@ -781,7 +787,18 @@ export class Sheet {
   }
 
   private loadMissionTutorial(): string {
-    const checklist = [
+    const segmented = this.host.mission().settings.photo_action_strategy === "segmented_wpml_stop_and_shoot";
+    const camera = this.host.state.profile?.camera ?? this.host.state.camera;
+    const segmentCount = photoActionStrategyForMission(this.host.mission(), this.host.state, camera).segmentCount ?? 1;
+    const checklist = segmented ? [
+      "Connect and unlock the Android device in file-transfer mode.",
+      "Use Prepare automatic import; DroneStrata discovers the DJI Fly waypoint folder.",
+      `Review the ${segmentCount} fresh mission IDs and apply the verified plan.`,
+      "Reopen DJI Fly and confirm every numbered mission part appears.",
+      "Fly the parts in numeric order and keep the overlap photos.",
+      "Check camera storage, free space, altitude, speed, gimbal, RTH, battery, and route.",
+      "Keep manual abort available for the first operational run."
+    ] : [
       "Create and save a small temporary waypoint mission in DJI Fly.",
       "Find Android/data/dji.go.v5/files/waypoint or use a zip/copy workflow if scoped storage hides it.",
       "Back up the original placeholder KMZ before replacing anything.",
@@ -801,15 +818,20 @@ export class Sheet {
           <button class="miniChip" data-tutorial-tab="phone">phone/tablet DJI Fly</button>
         </div>
         <div class="tutorialPanel" data-tutorial-panel="usb">
-          <div class="diagramBox">Illustration placeholder: controller connected by USB, waypoint folder open, placeholder KMZ backed up.</div>
+          <div class="diagramBox">${segmented ? "Android device connected by USB; DroneStrata discovers the waypoint folder and adds fresh numbered mission entries." : "Illustration placeholder: controller connected by USB, waypoint folder open, placeholder KMZ backed up."}</div>
           ${this.host.state.settings.capture_method === "interval" ? `<p class="tinyHint"><strong>Photo capture note:</strong> this KMZ does not press the shutter. Set DJI Fly interval shooting to ${this.host.state.settings.photo_interval_sec.toFixed(1)} s, confirm storage/free space, start interval shooting, then start the waypoint mission.</p>` : ""}
-          <ol>
+          ${segmented ? `<ol>
+            <li>Connect and unlock the Android device in file-transfer mode.</li>
+            <li>Click <strong>Prepare automatic import</strong>; no folder path is needed when the device is discoverable.</li>
+            <li>Review the fresh mission IDs, then click <strong>Add ${segmentCount} verified missions</strong>.</li>
+            <li>Reopen DJI Fly and inspect every numbered part before flight.</li>
+          </ol>` : `<ol>
             <li>Connect DJI RC 2 or the copied controller storage to this computer.</li>
             <li>Navigate to <code>Android/data/dji.go.v5/files/waypoint</code>.</li>
             <li>Find the newest random-ID mission folder and back up its KMZ.</li>
             <li>Rename the generated KMZ to the placeholder KMZ filename, then replace only that KMZ.</li>
             <li>Reopen DJI Fly and load the saved waypoint mission so the preview updates.</li>
-          </ol>
+          </ol>`}
         </div>
         <div class="tutorialPanel" data-tutorial-panel="microsd" hidden>
           <div class="diagramBox">Illustration placeholder: file manager copying a zipped waypoint directory and KMZ backup.</div>
@@ -831,7 +853,7 @@ export class Sheet {
         <div class="installChecklist">
           ${checklist.map((item, index) => `<label><input type="checkbox" data-load-check="${index}" /> <span>${escape(item)}</span></label>`).join("")}
         </div>
-        <p class="tinyHint">Recovery: if the waypoint folder is not visible, zip it on the controller/phone or copy it by USB. If DJI Fly still shows the old preview, open the saved mission again after replacing the KMZ.</p>
+        <p class="tinyHint">Recovery: if the waypoint folder is not visible, keep the device unlocked in file-transfer mode, or mount/copy the folder through USB. ${segmented ? "A filesystem import has a content-bound rollback receipt; Windows MTP is verified after copy but cannot promise atomic rollback." : "If DJI Fly still shows the old preview, open the saved mission again after replacing the KMZ."}</p>
       </details>
     `;
   }

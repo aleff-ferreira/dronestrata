@@ -18,6 +18,7 @@ from xml.etree import ElementTree as ET
 from .analyzer import KML_NS, WPML_NAMESPACES, sha256_file
 from .command_audit import audit_mission_commands
 from .kmz import build_kmz_bytes, sha256_data, verify_kmz_structure
+from .mission_set import validate_segmented_mission_set
 from .models import CompatibilityProfile, MissionPlan
 from .validation import validate_mission
 from .wpml import photo_actions_enabled
@@ -27,6 +28,8 @@ BACKUP_DIR_NAME = ".mission_planner_backups"
 BACKUP_MANIFEST_NAME = "backup_manifest.json"
 PREIMAGE_SCHEMA = "dronestrata.dji-preimage.v1"
 BACKUP_SCHEMA = "dronestrata.dji-backup.v1"
+ADDITION_PREIMAGE_SCHEMA = "dronestrata.dji-addition-preimage.v1"
+ADDITION_BACKUP_SCHEMA = "dronestrata.dji-addition-receipt.v1"
 
 _ROOT_LOCKS: dict[str, threading.RLock] = {}
 _ROOT_LOCKS_GUARD = threading.Lock()
@@ -110,6 +113,9 @@ def _tree_snapshot(path: Path) -> dict[str, Any]:
 def _portable_preimage(preimage: dict[str, Any]) -> dict[str, Any]:
     value = json.loads(json.dumps(preimage, allow_nan=False))
     value.pop("root", None)
+    # The content hash includes the absolute staging root. It cannot be used
+    # when comparing two independent MTP mirrors of the same phone content.
+    value.pop("preimage_sha256", None)
     return value
 
 
@@ -421,6 +427,7 @@ def scan_waypoint_root(path: str | Path) -> dict[str, Any]:
     } if (root / "capability").exists() else {}
     latest = max([float(item["latest_mtime"]) for item in missions] + [float(item["latest_mtime"]) for item in root_kmzs] + [0.0])
     selected = select_placeholder(missions)
+    companion_template = select_companion_template(missions)
     return {
         "path": str(root),
         "found": True,
@@ -433,6 +440,7 @@ def scan_waypoint_root(path: str | Path) -> dict[str, Any]:
         "root_kmzs": root_kmzs,
         "capability_hashes": capability_hashes,
         "selected_placeholder": selected,
+        "selected_companion_template": companion_template,
         "states": {
             "device_not_found": False,
             "waypoint_folder_found": True,
@@ -453,6 +461,25 @@ def select_placeholder(missions: list[dict[str, Any]], selector: str | None = No
     if not missions:
         return None
     return sorted(missions, key=lambda item: float(item.get("latest_mtime", 0)), reverse=True)[0]
+
+
+def select_companion_template(
+    missions: list[dict[str, Any]],
+    selector: str | None = None,
+) -> dict[str, Any] | None:
+    if selector:
+        return select_placeholder(missions, selector)
+    candidates = [mission for mission in missions if not mission.get("kmz_selection_ambiguous")]
+    if not candidates:
+        return None
+    return min(
+        candidates,
+        key=lambda item: (
+            0 if item.get("has_shot_snap") else 1,
+            int(item.get("file_count") or 0),
+            -float(item.get("latest_mtime") or 0),
+        ),
+    )
 
 
 def _mission_photo_indices(mission: MissionPlan, profile: CompatibilityProfile) -> list[int]:
@@ -669,6 +696,250 @@ def plan_install(
     }
 
 
+def _validated_new_mission_ids(values: list[str] | None, count: int) -> list[str]:
+    if values is None:
+        return [str(uuid.uuid4()).upper() for _ in range(count)]
+    if len(values) != count:
+        raise ValueError("The preview plan does not contain one new DJI mission ID per segment.")
+    normalized: list[str] = []
+    for raw in values:
+        try:
+            mission_id = str(uuid.UUID(str(raw))).upper()
+        except (ValueError, AttributeError) as exc:
+            raise ValueError("A planned DJI mission ID is not a valid UUID.") from exc
+        if str(raw).upper() != mission_id:
+            raise ValueError("A planned DJI mission ID is not in canonical UUID form.")
+        normalized.append(mission_id)
+    if len(set(normalized)) != len(normalized):
+        raise ValueError("Planned DJI mission IDs must be unique.")
+    return normalized
+
+
+def _addition_preimage(
+    root: Path,
+    template: dict[str, Any],
+    mission_ids: list[str],
+) -> dict[str, Any]:
+    root = root.resolve(strict=True)
+    template_preimage = _portable_preimage(_preimage_snapshot(root, template))
+    targets: list[dict[str, Any]] = []
+    for mission_id in mission_ids:
+        folder = root / mission_id
+        root_kmz = root / f"{mission_id}.kmz"
+        preview = root / "map_preview" / mission_id
+        for path, label in (
+            (folder, "New mission folder"),
+            (root_kmz, "New root-level KMZ"),
+            (preview, "New mission preview cache"),
+        ):
+            _assert_contained(root, path, label=label, must_exist=False)
+            if path.exists():
+                raise ValueError(f"Generated mission identity already exists in the waypoint folder: {path.name}")
+        targets.append(
+            {
+                "mission_id": mission_id,
+                "folder_name": mission_id,
+                "kmz_name": f"{mission_id}.kmz",
+                "folder_absent": True,
+                "root_kmz_absent": True,
+                "preview_absent": True,
+            }
+        )
+    value = {
+        "schema": ADDITION_PREIMAGE_SCHEMA,
+        "root": str(root),
+        "template": template_preimage,
+        "targets": targets,
+    }
+    value["preimage_sha256"] = _sha256_bytes(_canonical_json(value))
+    return value
+
+
+def _addition_actions(
+    root: Path,
+    template: dict[str, Any],
+    missions: list[MissionPlan],
+    profile: CompatibilityProfile,
+    mission_ids: list[str],
+    generated: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    actions: list[dict[str, Any]] = []
+    for index, (mission, mission_id, stats) in enumerate(
+        zip(missions, mission_ids, generated),
+        start=1,
+    ):
+        folder = root / mission_id
+        kmz_name = f"{mission_id}.kmz"
+        actions.extend(
+            [
+                {
+                    "op": "clone-template-as-new-mission",
+                    "segment": index,
+                    "source": str(template["folder_path"]),
+                    "target": str(folder),
+                    "original_untouched": True,
+                },
+                {
+                    "op": "write-new-folder-kmz",
+                    "segment": index,
+                    "target": str(folder / kmz_name),
+                    "sha256": stats["sha256"],
+                    "waypoints": stats["waypoint_count"],
+                    "take_photo_actions": stats["take_photo_count"],
+                },
+                {
+                    "op": "write-new-root-kmz",
+                    "segment": index,
+                    "target": str(root / kmz_name),
+                    "sha256": stats["sha256"],
+                },
+                {
+                    "op": "write-shot-snap",
+                    "segment": index,
+                    "target": str(folder / "image" / "ShotSnap.json"),
+                    "waypoint_photo_count": len(_mission_photo_indices(mission, profile)),
+                },
+            ]
+        )
+    actions.append({"op": "leave-template-mission-untouched", "target": str(template["folder_path"])})
+    actions.append({"op": "leave-capability-json-untouched", "target": str(root / "capability")})
+    return actions
+
+
+def plan_add_mission_set(
+    waypoint_root: str | Path,
+    missions: list[MissionPlan],
+    profile: CompatibilityProfile,
+    mission_set: dict[str, Any],
+    *,
+    template_selector: str | None = None,
+    planned_mission_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    validation = validate_segmented_mission_set(
+        missions,
+        mission_set,
+        profile,
+        require_exportable_profile=True,
+    )
+    if not validation["ok"]:
+        return {
+            "ok": False,
+            "mode": "dry-run",
+            "install_mode": "add_mission_set",
+            "errors": [issue["message"] for issue in validation["categories"]["blocking_errors"][:8]],
+            "validation": validation,
+            "states": {
+                "device_not_found": False,
+                "waypoint_folder_found": False,
+                "placeholder_selected": False,
+                "backup_created": False,
+                "mission_installed": False,
+                "verification_passed": False,
+                "manual_check_required": True,
+            },
+        }
+    root = coerce_waypoint_root(waypoint_root)
+    scan = scan_waypoint_root(root)
+    if not scan.get("found"):
+        return {
+            "ok": False,
+            "mode": "dry-run",
+            "install_mode": "add_mission_set",
+            "errors": scan.get("errors", ["Waypoint folder was not found."]),
+            "validation": validation,
+            "states": {
+                "device_not_found": True,
+                "waypoint_folder_found": False,
+                "placeholder_selected": False,
+                "backup_created": False,
+                "mission_installed": False,
+                "verification_passed": False,
+                "manual_check_required": True,
+            },
+        }
+    template = select_companion_template(scan["missions"], template_selector)
+    if not template:
+        return {
+            "ok": False,
+            "mode": "dry-run",
+            "install_mode": "add_mission_set",
+            "root": scan,
+            "errors": ["No saved DJI Fly mission was found to use as a verified companion-file template."],
+            "solution": "Create and save one tiny waypoint mission in DJI Fly once, then let DroneStrata add all generated mission parts automatically.",
+            "states": {**scan["states"], "placeholder_selected": False, "manual_check_required": True},
+        }
+    if template.get("kmz_selection_ambiguous"):
+        return {
+            "ok": False,
+            "mode": "dry-run",
+            "install_mode": "add_mission_set",
+            "root": scan,
+            "placeholder": template,
+            "template": template,
+            "errors": ["The selected template mission contains an ambiguous set of KMZ files."],
+            "states": {**scan["states"], "placeholder_selected": True, "manual_check_required": True},
+        }
+    try:
+        mission_ids = _validated_new_mission_ids(planned_mission_ids, len(missions))
+        preconditions = _addition_preimage(root, template, mission_ids)
+    except (OSError, ValueError) as exc:
+        return {
+            "ok": False,
+            "mode": "dry-run",
+            "install_mode": "add_mission_set",
+            "root": scan,
+            "placeholder": template,
+            "template": template,
+            "errors": [str(exc)],
+            "states": {**scan["states"], "placeholder_selected": True, "manual_check_required": True},
+        }
+    generated = [_kmz_stats(build_kmz_bytes(mission, profile)) for mission in missions]
+    additions = [
+        {
+            "segment": index,
+            "mission_id": mission_id,
+            "folder_name": mission_id,
+            "kmz_name": f"{mission_id}.kmz",
+            "mission_name": mission.settings.name,
+            "generated": stats,
+        }
+        for index, (mission_id, mission, stats) in enumerate(
+            zip(mission_ids, missions, generated),
+            start=1,
+        )
+    ]
+    actions = _addition_actions(root, template, missions, profile, mission_ids, generated)
+    return {
+        "ok": True,
+        "mode": "dry-run",
+        "install_mode": "add_mission_set",
+        "root": scan,
+        "placeholder": template,
+        "template": template,
+        "mission_set": dict(mission_set),
+        "mission_set_validation": validation,
+        "planned_mission_ids": mission_ids,
+        "planned_missions": additions,
+        "preconditions": preconditions,
+        "actions": actions,
+        "warnings": [
+            "DroneStrata will add new UUID-named DJI missions and will not replace the selected template mission.",
+            "Fly the numbered mission parts in order and retain the overlap photos for reconstruction.",
+        ],
+        "states": {
+            **scan["states"],
+            "placeholder_selected": True,
+            "manual_check_required": True,
+        },
+        "plain_language": [
+            f"Waypoint folder found: {root}",
+            f"Companion-file template selected without modifying it: {template['folder_name']}",
+            f"Prepared {len(missions)} new DJI mission entries containing {validation['executed_photo_action_count']} photo actions ({validation['unique_photo_count']} unique capture locations).",
+            "Dry run only. Nothing has been modified.",
+        ],
+    }
+
+
 def _copytree_replace(src: Path, dst: Path) -> None:
     staging = dst.parent / f".{dst.name}.restore-{uuid.uuid4().hex}"
     displaced = dst.parent / f".{dst.name}.displaced-{uuid.uuid4().hex}"
@@ -725,14 +996,61 @@ def _update_hash_field(data: Any, kmz_name: str, digest: str) -> bool:
     return changed
 
 
-def _regenerate_known_manifests(folder: Path, kmz_name: str, digest: str) -> list[str]:
+def _retarget_kmz_manifest_entry(
+    data: Any,
+    previous_kmz_name: str,
+    kmz_name: str,
+    digest: str,
+) -> bool:
+    changed = False
+    if isinstance(data, dict):
+        files = data.get("files")
+        if isinstance(files, dict) and previous_kmz_name in files and previous_kmz_name != kmz_name:
+            previous = files.pop(previous_kmz_name)
+            if isinstance(previous, dict):
+                for hash_key in ("sha256", "hash"):
+                    if hash_key in previous:
+                        previous[hash_key] = digest
+            elif isinstance(previous, str):
+                previous = digest
+            files[kmz_name] = previous
+            changed = True
+        for key, value in list(data.items()):
+            if isinstance(value, str) and value == previous_kmz_name and key.lower() in {
+                "file",
+                "filename",
+                "kmz",
+                "kmz_name",
+                "kmzname",
+            }:
+                data[key] = kmz_name
+                changed = True
+            else:
+                changed = _retarget_kmz_manifest_entry(value, previous_kmz_name, kmz_name, digest) or changed
+    elif isinstance(data, list):
+        for value in data:
+            changed = _retarget_kmz_manifest_entry(value, previous_kmz_name, kmz_name, digest) or changed
+    return changed
+
+
+def _regenerate_known_manifests(
+    folder: Path,
+    kmz_name: str,
+    digest: str,
+    *,
+    previous_kmz_name: str | None = None,
+) -> list[str]:
     updated: list[str] = []
     for path in _known_manifest_paths(folder):
         try:
             parsed = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             raise ValueError(f"Known checksum manifest is unreadable and cannot be updated safely: {path.name}") from exc
-        if _update_hash_field(parsed, kmz_name, digest):
+        changed = False
+        if previous_kmz_name:
+            changed = _retarget_kmz_manifest_entry(parsed, previous_kmz_name, kmz_name, digest)
+        changed = _update_hash_field(parsed, kmz_name, digest) or changed
+        if changed:
             _write_json(path, parsed)
             updated.append(str(path))
     return updated
@@ -893,6 +1211,166 @@ def _restored_matches(root: Path, manifest: dict[str, Any]) -> bool:
     return not preview.exists()
 
 
+def _create_addition_receipt(
+    root: Path,
+    template: dict[str, Any],
+    preimage: dict[str, Any],
+    added_missions: list[dict[str, Any]],
+) -> tuple[Path, dict[str, Any]]:
+    backup_root = root / BACKUP_DIR_NAME
+    if backup_root.exists() and (_is_linklike(backup_root) or not backup_root.is_dir()):
+        raise ValueError("DJI rollback-receipt location is not a safe directory.")
+    backup_root.mkdir(parents=True, exist_ok=True)
+    _assert_contained(root, backup_root, label="DJI rollback-receipt directory")
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+    receipt_dir = backup_root / f"{timestamp}-addition-{uuid.uuid4().hex}"
+    receipt_dir.mkdir(mode=0o700)
+    try:
+        entries: list[dict[str, Any]] = []
+        for item in added_missions:
+            mission_id = str(item["mission_id"])
+            folder = _assert_contained(root, root / mission_id, label="Added mission folder")
+            root_kmz = _assert_contained(root, root / f"{mission_id}.kmz", label="Added root-level KMZ")
+            entries.append(
+                {
+                    "segment": int(item["segment"]),
+                    "mission_id": mission_id,
+                    "folder_name": mission_id,
+                    "kmz_name": f"{mission_id}.kmz",
+                    "generated_sha256": str(item["generated"]["sha256"]),
+                    "folder": _tree_snapshot(folder),
+                    "root_kmz": {
+                        "sha256": sha256_file(root_kmz),
+                        "size_bytes": root_kmz.stat().st_size,
+                    },
+                }
+            )
+        manifest = {
+            "schema": ADDITION_BACKUP_SCHEMA,
+            "created_at": _utc_now(),
+            "root": str(root.resolve(strict=True)),
+            "template_folder_name": str(template["folder_name"]),
+            "preimage_sha256": str(preimage.get("preimage_sha256") or ""),
+            "entries": entries,
+        }
+        manifest["record_sha256"] = _sha256_bytes(_canonical_json(manifest))
+        _write_json(receipt_dir / BACKUP_MANIFEST_NAME, manifest)
+        _validate_addition_receipt(root, receipt_dir)
+        return receipt_dir, manifest
+    except Exception:
+        shutil.rmtree(receipt_dir, ignore_errors=True)
+        raise
+
+
+def _validate_addition_receipt(root: Path, receipt_dir: Path) -> dict[str, Any]:
+    root = root.resolve(strict=True)
+    receipt_dir = _assert_contained(root, receipt_dir, label="DJI addition rollback receipt")
+    if receipt_dir.parent != root / BACKUP_DIR_NAME:
+        raise ValueError("Addition receipt is not inside this waypoint root's managed rollback directory.")
+    manifest_path = _assert_contained(root, receipt_dir / BACKUP_MANIFEST_NAME, label="Addition receipt manifest")
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError("Addition rollback receipt is missing or unreadable.") from exc
+    if not isinstance(manifest, dict) or manifest.get("schema") != ADDITION_BACKUP_SCHEMA:
+        raise ValueError("Addition rollback receipt schema is invalid.")
+    if manifest.get("root") != str(root):
+        raise ValueError("Addition rollback receipt belongs to a different waypoint root.")
+    recorded_hash = str(manifest.get("record_sha256") or "")
+    unhashed = dict(manifest)
+    unhashed.pop("record_sha256", None)
+    if recorded_hash != _sha256_bytes(_canonical_json(unhashed)):
+        raise ValueError("Addition rollback receipt failed its integrity check.")
+    entries = manifest.get("entries")
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("Addition rollback receipt has no created missions.")
+    seen: set[str] = set()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ValueError("Addition rollback receipt entry is invalid.")
+        mission_id = str(entry.get("mission_id") or "")
+        try:
+            canonical = str(uuid.UUID(mission_id)).upper()
+        except (ValueError, AttributeError) as exc:
+            raise ValueError("Addition rollback receipt contains an unsafe mission ID.") from exc
+        if (
+            mission_id != canonical
+            or entry.get("folder_name") != mission_id
+            or entry.get("kmz_name") != f"{mission_id}.kmz"
+            or mission_id in seen
+        ):
+            raise ValueError("Addition rollback receipt contains inconsistent mission identities.")
+        seen.add(mission_id)
+    allowed_top_level = {BACKUP_MANIFEST_NAME, "install_report.json", "removed"}
+    unexpected = {item.name for item in receipt_dir.iterdir()} - allowed_top_level
+    if unexpected:
+        raise ValueError("Addition rollback receipt contains unexpected entries: " + ", ".join(sorted(unexpected)))
+    return manifest
+
+
+def _rollback_added_missions_locked(root: Path, receipt_dir: Path) -> dict[str, Any]:
+    manifest = _validate_addition_receipt(root, receipt_dir)
+    entries = list(manifest["entries"])
+    for entry in entries:
+        mission_id = str(entry["mission_id"])
+        folder = _assert_contained(root, root / mission_id, label="Added mission folder")
+        root_kmz = _assert_contained(root, root / str(entry["kmz_name"]), label="Added root-level KMZ")
+        preview = root / "map_preview" / mission_id
+        if preview.exists():
+            raise ValueError(
+                f"DJI Fly created or changed preview data for {mission_id}; automatic rollback was refused to avoid deleting post-install phone data."
+            )
+        if _tree_snapshot(folder) != entry.get("folder"):
+            raise ValueError(f"Added mission {mission_id} changed after installation; automatic rollback was refused.")
+        expected_root = entry.get("root_kmz") or {}
+        if (
+            sha256_file(root_kmz) != expected_root.get("sha256")
+            or root_kmz.stat().st_size != expected_root.get("size_bytes")
+        ):
+            raise ValueError(f"Root-level KMZ for added mission {mission_id} changed after installation.")
+
+    removed_root = receipt_dir / "removed"
+    if removed_root.exists():
+        raise ValueError("This addition receipt was already rolled back or contains an incomplete rollback.")
+    (removed_root / "mission_folders").mkdir(parents=True)
+    (removed_root / "root_kmz").mkdir()
+    moved: list[tuple[Path, Path]] = []
+    try:
+        for entry in entries:
+            mission_id = str(entry["mission_id"])
+            for source, target in (
+                (root / mission_id, removed_root / "mission_folders" / mission_id),
+                (root / str(entry["kmz_name"]), removed_root / "root_kmz" / str(entry["kmz_name"])),
+            ):
+                os.replace(source, target)
+                moved.append((source, target))
+        if any((root / str(entry["mission_id"])).exists() for entry in entries) or any(
+            (root / str(entry["kmz_name"])).exists() for entry in entries
+        ):
+            raise RuntimeError("Added mission rollback did not remove every published path.")
+    except Exception:
+        for source, target in reversed(moved):
+            if target.exists() and not source.exists():
+                os.replace(target, source)
+        shutil.rmtree(removed_root, ignore_errors=True)
+        raise
+    return {
+        "ok": True,
+        "rollback_supported": True,
+        "rollback_verified": True,
+        "root": str(root),
+        "backup_dir": str(receipt_dir),
+        "removed": [
+            str(root / str(entry["mission_id"]))
+            for entry in entries
+        ] + [
+            str(root / str(entry["kmz_name"]))
+            for entry in entries
+        ],
+        "recoverable_removed_copy": str(removed_root),
+    }
+
+
 def _restore_backup_locked(root: Path, backup: Path) -> dict[str, Any]:
     manifest = _validate_backup_manifest(root, backup)
     folder_name = str(manifest["folder_name"])
@@ -952,6 +1430,10 @@ def rollback_install_backup(waypoint_root: str | Path, backup_dir: str | Path) -
         }
     with _root_transaction_lock(root):
         try:
+            manifest_path = _assert_contained(root, backup / BACKUP_MANIFEST_NAME, label="Backup manifest")
+            manifest_header = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(manifest_header, dict) and manifest_header.get("schema") == ADDITION_BACKUP_SCHEMA:
+                return _rollback_added_missions_locked(root, backup)
             return _restore_backup_locked(root, backup)
         except Exception as exc:
             return {
@@ -1023,6 +1505,333 @@ def _verify_installed(
         "expected": generated_stats,
         "command_audit": command_audit,
     }
+
+
+def _replace_exact_json_identity(data: Any, replacements: dict[str, str]) -> tuple[Any, bool]:
+    if isinstance(data, dict):
+        changed = False
+        updated: dict[Any, Any] = {}
+        for key, value in data.items():
+            new_key = replacements.get(key, key) if isinstance(key, str) else key
+            new_value, value_changed = _replace_exact_json_identity(value, replacements)
+            changed = changed or new_key != key or value_changed
+            updated[new_key] = new_value
+        return updated, changed
+    if isinstance(data, list):
+        changed = False
+        updated_list = []
+        for value in data:
+            new_value, value_changed = _replace_exact_json_identity(value, replacements)
+            changed = changed or value_changed
+            updated_list.append(new_value)
+        return updated_list, changed
+    if isinstance(data, str):
+        updated = data
+        for previous, replacement in replacements.items():
+            if previous:
+                updated = updated.replace(previous, replacement)
+        if updated != data:
+            return updated, True
+    return data, False
+
+
+def _retarget_cloned_json_companions(
+    folder: Path,
+    *,
+    previous_folder_name: str,
+    previous_mission_id: str,
+    previous_kmz_name: str,
+    mission_id: str,
+) -> list[str]:
+    replacements = {
+        previous_folder_name: mission_id,
+        previous_mission_id: mission_id,
+        previous_kmz_name: f"{mission_id}.kmz",
+    }
+    updated: list[str] = []
+    shot_snap = folder / "image" / "ShotSnap.json"
+    for path in sorted(folder.rglob("*.json")):
+        if path == shot_snap or _is_linklike(path):
+            continue
+        try:
+            parsed = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Cloned DJI companion JSON is unreadable: {path.relative_to(folder)}") from exc
+        retargeted, changed = _replace_exact_json_identity(parsed, replacements)
+        if changed:
+            _write_json(path, retargeted)
+            updated.append(str(path))
+    return updated
+
+
+def apply_add_mission_set(
+    waypoint_root: str | Path,
+    missions: list[MissionPlan],
+    profile: CompatibilityProfile,
+    mission_set: dict[str, Any],
+    *,
+    template_selector: str | None = None,
+    planned_mission_ids: list[str] | None = None,
+    expected_preimage: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    if not isinstance(expected_preimage, dict) or expected_preimage.get("schema") != ADDITION_PREIMAGE_SCHEMA:
+        return {
+            "ok": False,
+            "mode": "apply",
+            "install_mode": "add_mission_set",
+            "error": "A current mission-set import preview is required before DJI Fly files can be changed.",
+            "errors": ["Preview the automatic import again, then apply that exact content-bound plan."],
+            "states": {
+                "device_not_found": False,
+                "waypoint_folder_found": False,
+                "placeholder_selected": False,
+                "backup_created": False,
+                "mission_installed": False,
+                "verification_passed": False,
+                "manual_check_required": True,
+            },
+        }
+    try:
+        mission_ids = _validated_new_mission_ids(planned_mission_ids, len(missions))
+    except ValueError as exc:
+        return {
+            "ok": False,
+            "mode": "apply",
+            "install_mode": "add_mission_set",
+            "error": str(exc),
+            "states": {
+                "device_not_found": False,
+                "waypoint_folder_found": False,
+                "placeholder_selected": False,
+                "backup_created": False,
+                "mission_installed": False,
+                "verification_passed": False,
+                "manual_check_required": True,
+            },
+        }
+    root = coerce_waypoint_root(waypoint_root)
+    with _root_transaction_lock(root):
+        dry = plan_add_mission_set(
+            waypoint_root,
+            missions,
+            profile,
+            mission_set,
+            template_selector=template_selector,
+            planned_mission_ids=mission_ids,
+        )
+        if not dry.get("ok"):
+            return dry
+        current_preimage = dry.get("preconditions") or {}
+        if not preimages_match(current_preimage, expected_preimage):
+            return {
+                "ok": False,
+                "mode": "apply",
+                "install_mode": "add_mission_set",
+                "error": "DJI Fly mission data changed after preview; no files were modified.",
+                "errors": ["Preview the automatic import again to bind the current template and target identities."],
+                "precondition_failed": True,
+                "expected_preimage_sha256": expected_preimage.get("preimage_sha256"),
+                "actual_preimage_sha256": current_preimage.get("preimage_sha256"),
+                "states": {
+                    "device_not_found": False,
+                    "waypoint_folder_found": True,
+                    "placeholder_selected": True,
+                    "backup_created": False,
+                    "mission_installed": False,
+                    "verification_passed": False,
+                    "manual_check_required": True,
+                },
+            }
+
+        template = dry["template"]
+        template_folder = _assert_contained(
+            root,
+            Path(str(template["folder_path"])),
+            label="DJI companion-file template folder",
+        )
+        generated_bytes = [build_kmz_bytes(mission, profile) for mission in missions]
+        additions = list(dry["planned_missions"])
+        capability_hashes_before = dict(dry["root"].get("capability_hashes", {}))
+        staging_paths: list[Path] = []
+        created_paths: list[Path] = []
+        receipt_dir: Path | None = None
+        verification_reports: list[dict[str, Any]] = []
+        updated_companions: list[str] = []
+        try:
+            for mission, mission_id, kmz_bytes, addition in zip(
+                missions,
+                mission_ids,
+                generated_bytes,
+                additions,
+            ):
+                target_folder = root / mission_id
+                target_root_kmz = root / f"{mission_id}.kmz"
+                _assert_contained(root, target_folder, label="New mission folder", must_exist=False)
+                _assert_contained(root, target_root_kmz, label="New root-level KMZ", must_exist=False)
+                if target_folder.exists() or target_root_kmz.exists():
+                    raise RuntimeError(f"New DJI mission identity appeared during apply: {mission_id}")
+
+                staging = root / f".dronestrata-add-{mission_id}-{uuid.uuid4().hex}"
+                _assert_contained(root, staging, label="Mission addition staging folder", must_exist=False)
+                shutil.copytree(template_folder, staging)
+                staging_paths.append(staging)
+                for old_kmz in staging.glob("*.kmz"):
+                    if _is_linklike(old_kmz):
+                        raise ValueError("DJI template contains a linked KMZ and cannot be cloned safely.")
+                    old_kmz.unlink()
+                folder_kmz = staging / f"{mission_id}.kmz"
+                _write_bytes(folder_kmz, kmz_bytes)
+
+                staged_companions = _retarget_cloned_json_companions(
+                    staging,
+                    previous_folder_name=str(template["folder_name"]),
+                    previous_mission_id=str(template["mission_id"]),
+                    previous_kmz_name=str(template["kmz_name"]),
+                    mission_id=mission_id,
+                )
+                shot_snap = staging / "image" / "ShotSnap.json"
+                if _mission_photo_indices(mission, profile):
+                    _write_json(shot_snap, _shot_snap_json(mission, profile))
+                else:
+                    shot_snap.unlink(missing_ok=True)
+                staged_companions.extend(
+                    _regenerate_known_manifests(
+                        staging,
+                        folder_kmz.name,
+                        str(addition["generated"]["sha256"]),
+                        previous_kmz_name=str(template["kmz_name"]),
+                    )
+                )
+
+                os.replace(staging, target_folder)
+                staging_paths.remove(staging)
+                created_paths.append(target_folder)
+                updated_companions.extend(
+                    str(target_folder / Path(path).relative_to(staging))
+                    for path in staged_companions
+                )
+                _write_bytes(target_root_kmz, kmz_bytes)
+                created_paths.append(target_root_kmz)
+
+                installed_descriptor = {
+                    "folder_path": str(target_folder),
+                    "kmz_path": str(target_folder / f"{mission_id}.kmz"),
+                    "root_kmz_paths": [str(target_root_kmz)],
+                }
+                verification = _verify_installed(
+                    root,
+                    installed_descriptor,
+                    addition["generated"],
+                    mission,
+                    profile,
+                    capability_hashes_before,
+                )
+                if not verification["ok"]:
+                    raise RuntimeError(f"Post-install verification failed for mission segment {addition['segment']}.")
+                verification_reports.append(verification)
+
+            receipt_dir, _receipt = _create_addition_receipt(
+                root,
+                template,
+                current_preimage,
+                additions,
+            )
+            manifest_path = receipt_dir / BACKUP_MANIFEST_NAME
+            aggregate_checks = {
+                "mission_count_match": len(verification_reports) == len(missions),
+                "every_segment_verified": all(report.get("ok") for report in verification_reports),
+                "capability_json_unchanged": all(
+                    (report.get("checks") or {}).get("capability_json_unchanged")
+                    for report in verification_reports
+                ),
+                "template_unchanged": preimages_match(
+                    _portable_preimage(_preimage_snapshot(root, template)),
+                    (current_preimage.get("template") or {}),
+                ),
+            }
+            verification = {
+                "ok": all(aggregate_checks.values()),
+                "checks": aggregate_checks,
+                "segments": verification_reports,
+            }
+            if not verification["ok"]:
+                raise RuntimeError("Aggregate mission-set verification failed.")
+            report = {
+                "ok": True,
+                "mode": "apply",
+                "install_mode": "add_mission_set",
+                "backup_dir": str(receipt_dir),
+                "backup_manifest": str(manifest_path),
+                "backup_manifest_sha256": sha256_file(manifest_path),
+                "rollback_supported": True,
+                "root": str(root),
+                "placeholder": template,
+                "template": template,
+                "mission_set": dict(mission_set),
+                "mission_set_validation": dry["mission_set_validation"],
+                "planned_mission_ids": mission_ids,
+                "added_missions": additions,
+                "actions": dry["actions"],
+                "updated_companions": updated_companions,
+                "verification": verification,
+                "states": {
+                    "device_not_found": False,
+                    "waypoint_folder_found": True,
+                    "placeholder_selected": True,
+                    "backup_created": True,
+                    "mission_installed": True,
+                    "verification_passed": True,
+                    "manual_check_required": True,
+                },
+                "plain_language": [
+                    f"Added and reopened {len(additions)} numbered DJI mission entries without modifying template {template['folder_name']}.",
+                    f"Verified {dry['mission_set_validation']['executed_photo_action_count']} Take Photo actions across the mission set.",
+                    f"Created a content-bound rollback receipt: {receipt_dir}",
+                    "Open DJI Fly, confirm every numbered mission is visible, and fly the parts in order.",
+                ],
+            }
+            _write_json(receipt_dir / "install_report.json", report)
+            return report
+        except Exception as exc:
+            for staging in staging_paths:
+                shutil.rmtree(staging, ignore_errors=True)
+            cleanup_errors: list[str] = []
+            for path in reversed(created_paths):
+                try:
+                    if path.is_dir() and not _is_linklike(path):
+                        shutil.rmtree(path)
+                    elif path.exists() and not _is_linklike(path):
+                        path.unlink()
+                except Exception as cleanup_exc:
+                    cleanup_errors.append(f"{path}: {cleanup_exc}")
+            if receipt_dir is not None:
+                shutil.rmtree(receipt_dir, ignore_errors=True)
+            remaining = [str(path) for path in created_paths if path.exists()]
+            return {
+                "ok": False,
+                "mode": "apply",
+                "install_mode": "add_mission_set",
+                "error": str(exc),
+                "errors": cleanup_errors,
+                "rolled_back": not remaining,
+                "rollback": {
+                    "ok": not remaining,
+                    "rollback_supported": True,
+                    "rollback_verified": not remaining,
+                    "remaining_paths": remaining,
+                    "errors": cleanup_errors,
+                },
+                "backup_dir": None,
+                "states": {
+                    "device_not_found": False,
+                    "waypoint_folder_found": True,
+                    "placeholder_selected": True,
+                    "backup_created": False,
+                    "mission_installed": False,
+                    "verification_passed": False,
+                    "manual_check_required": True,
+                },
+            }
 
 
 def apply_install(

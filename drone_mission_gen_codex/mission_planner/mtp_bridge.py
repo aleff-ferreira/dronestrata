@@ -159,6 +159,49 @@ class WindowsMtpWaypointBridge:
     def verify_phone_copy(self, mtp_path: str, report: dict[str, Any], export_report: dict[str, Any] | None = None) -> dict[str, Any]:
         imported = self.import_waypoint(mtp_path, purpose=f"verify_{int(time.time())}")
         root = Path(str(imported["mirror_wsl_path"]))
+        added_missions = report.get("added_missions")
+        if isinstance(added_missions, list) and added_missions:
+            checks: dict[str, bool] = {}
+            details: list[dict[str, Any]] = []
+            for item in added_missions:
+                mission_id = str(item.get("mission_id") or "")
+                kmz_name = str(item.get("kmz_name") or "")
+                expected_hash = str((item.get("generated") or {}).get("sha256") or "")
+                folder_kmz = root / mission_id / kmz_name
+                root_kmz = root / kmz_name
+                shot_snap = root / mission_id / "image" / "ShotSnap.json"
+                expected_photos = int((item.get("generated") or {}).get("take_photo_count") or 0)
+                folder_hash = sha256_file(folder_kmz) if folder_kmz.is_file() else None
+                root_hash = sha256_file(root_kmz) if root_kmz.is_file() else None
+                segment_checks = {
+                    "folder_kmz_hash_match": bool(expected_hash and folder_hash == expected_hash),
+                    "root_kmz_hash_match": bool(expected_hash and root_hash == expected_hash),
+                    "shot_snap_present": expected_photos <= 0 or shot_snap.is_file(),
+                }
+                key = f"segment_{int(item.get('segment') or len(details) + 1):03d}"
+                checks[key] = all(segment_checks.values())
+                details.append(
+                    {
+                        "segment": int(item.get("segment") or len(details) + 1),
+                        "mission_id": mission_id,
+                        "kmz_name": kmz_name,
+                        "expected_sha256": expected_hash,
+                        "folder_kmz_sha256": folder_hash,
+                        "root_kmz_sha256": root_hash,
+                        "shot_snap_path": str(shot_snap),
+                        "checks": segment_checks,
+                    }
+                )
+            return {
+                "ok": bool(checks) and all(checks.values()),
+                "checks": checks,
+                "details": {
+                    "mode": "mission_set_add",
+                    "segment_count": len(details),
+                    "segments": details,
+                },
+                "verification_mirror_wsl_path": imported["mirror_wsl_path"],
+            }
         placeholder = dict(report.get("placeholder") or {})
         generated = dict(report.get("generated") or {})
         expected_hash = str(generated.get("sha256") or "")
@@ -606,9 +649,53 @@ function NewFallbackMissionInsert($waypointItem, [string]$mirrorWindowsPath, [st
     reason="Created a fresh mission id because Windows MTP did not replace every existing placeholder file."
   }
 }
+function CopyNewMissionSetEntry($waypointItem, [string]$mirrorWindowsPath, $entry) {
+  $folderName = [string]$entry.folder_name
+  $kmzName = [string]$entry.kmz_name
+  $localFolder = Join-Path $mirrorWindowsPath $folderName
+  $localKmz = Join-Path $localFolder $kmzName
+  $localRootKmz = Join-Path $mirrorWindowsPath $kmzName
+  if ([string]::IsNullOrWhiteSpace($folderName) -or [string]::IsNullOrWhiteSpace($kmzName)) {
+    return @{ ok=$false; segment=$entry.segment; reason="mission-set entry has no folder or KMZ identity" }
+  }
+  if (!(Test-Path -LiteralPath $localFolder) -or !(Test-Path -LiteralPath $localKmz) -or !(Test-Path -LiteralPath $localRootKmz)) {
+    return @{ ok=$false; segment=$entry.segment; folder_name=$folderName; reason="staged mission-set files are incomplete" }
+  }
+  $targetFolder = $waypointItem.GetFolder
+  if ($null -ne (ChildByName $targetFolder $folderName)) {
+    return @{ ok=$false; segment=$entry.segment; folder_name=$folderName; reason="target mission identity already exists on phone" }
+  }
+  $kmzSize = [long](Get-Item -LiteralPath $localKmz).Length
+  $rootKmzSize = [long](Get-Item -LiteralPath $localRootKmz).Length
+  $targetFolder.CopyHere($localFolder, 20)
+  $missionItem = WaitForMtpChild $waypointItem $folderName 90000
+  if ($null -eq $missionItem) {
+    return @{ ok=$false; segment=$entry.segment; folder_name=$folderName; reason="new mission folder was not visible on phone after copy" }
+  }
+  $folderWait = WaitForMtpChildSize $missionItem $kmzName $kmzSize 90000
+  $targetFolder.CopyHere($localRootKmz, 20)
+  $rootWait = WaitForMtpChildSize $waypointItem $kmzName $rootKmzSize 60000
+  return @{
+    ok=[bool]($folderWait.ok -and $rootWait.ok)
+    segment=$entry.segment
+    folder_name=$folderName
+    kmz_name=$kmzName
+    folder_wait=$folderWait
+    root_wait=$rootWait
+  }
+}
 $report = $ReportJson | ConvertFrom-Json
 $waypoint = ResolveMtpPath $MtpPath
 $waypointFolder = $waypoint.GetFolder
+if ([string]$report.install_mode -eq "add_mission_set") {
+  $added = @()
+  foreach ($entry in @($report.added_missions)) {
+    $added += CopyNewMissionSetEntry $waypoint $MirrorWindowsPath $entry
+  }
+  $addedOk = $added.Count -gt 0 -and (@($added) | Where-Object { -not $_.ok }).Count -eq 0
+  OutJson @{ ok=[bool]$addedOk; added_missions=$added; fallback_insert=$null; mode="windows_mtp_bridge"; install_mode="add_mission_set" }
+  exit 0
+}
 $placeholder = $report.placeholder
 if ($null -eq $placeholder) { throw "Install report does not include placeholder metadata." }
 $folderName = [string]$placeholder.folder_name

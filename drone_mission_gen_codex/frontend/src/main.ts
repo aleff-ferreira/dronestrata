@@ -1476,10 +1476,11 @@ function showMtpPathGuidance(rawPath: string): void {
 }
 
 function installPayload(): object {
+  const segmentedPayload = segmentedMissionSetToBackendSpec(state, mission);
   return {
     waypoint_root: state.installTool.waypointRoot,
     placeholder_selector: state.installTool.selectedPlaceholder || undefined,
-    mission: missionToBackendSpec(state, mission),
+    ...(segmentedPayload ?? { mission: missionToBackendSpec(state, mission) }),
     user_acknowledgements: state.acknowledgements,
     obstacle_avoidance: {
       mode: state.settings.obstacle_avoidance_mode,
@@ -1505,8 +1506,15 @@ async function scanDjiFlyInstall(): Promise<void> {
     state.installTool.dryRunReport = null;
     state.installTool.lastInstallReport = null;
     const firstRoot = Array.isArray(report.roots) ? report.roots[0] : null;
-    if (firstRoot?.path && !state.installTool.waypointRoot) state.installTool.waypointRoot = firstRoot.path;
-    const selected = firstRoot?.selected_placeholder?.folder_name;
+    const detectedMtpPath = typeof report.mtp_bridge?.mtp_path === "string" ? report.mtp_bridge.mtp_path : "";
+    if (!state.installTool.waypointRoot) {
+      if (detectedMtpPath) state.installTool.waypointRoot = detectedMtpPath;
+      else if (firstRoot?.path) state.installTool.waypointRoot = firstRoot.path;
+    }
+    const segmented = mission.settings.photo_action_strategy === "segmented_wpml_stop_and_shoot";
+    const selected = (
+      segmented ? firstRoot?.selected_companion_template : firstRoot?.selected_placeholder
+    )?.folder_name;
     if (selected && !state.installTool.selectedPlaceholder) state.installTool.selectedPlaceholder = selected;
     recompute();
     showToast(firstRoot ? "DJI Fly waypoint folder found." : "No waypoint folder detected. Paste the path or connect/copy storage.");
@@ -1518,15 +1526,14 @@ async function scanDjiFlyInstall(): Promise<void> {
 async function dryRunDjiFlyInstall(): Promise<void> {
   if (prepareInstallRootBeforeServerCall()) return;
   if (!state.installTool.waypointRoot.trim()) {
-    showToast("Paste or detect the DJI Fly waypoint folder path first.");
-    return;
+    await scanDjiFlyInstall();
+    if (!state.installTool.waypointRoot.trim()) {
+      showToast("No DJI Fly waypoint folder was found automatically. Connect the Android device in file-transfer mode or choose the folder.");
+      return;
+    }
   }
   if (!exportReady()) {
     showToast(mission.waypoints.length ? "Resolve the blocking mission checks before installing." : "Generate a flight path before installing.");
-    return;
-  }
-  if (mission.settings.photo_action_strategy === "segmented_wpml_stop_and_shoot") {
-    showToast("Segmented automatic missions must be exported as a package and loaded into DJI Fly one part at a time.");
     return;
   }
   try {
@@ -1541,7 +1548,10 @@ async function dryRunDjiFlyInstall(): Promise<void> {
     state.installTool.lastInstallReport = null;
     if (report.placeholder?.folder_name) state.installTool.selectedPlaceholder = report.placeholder.folder_name;
     recompute();
-    showToast(report.ok ? "Dry run ready. Review the planned backup and replace actions." : `Dry run needs attention: ${(report.errors ?? [report.error ?? "check the report"])[0]}`);
+    const readyMessage = report.install_mode === "add_mission_set"
+      ? `Import preview ready for ${report.planned_missions?.length ?? 0} new DJI missions.`
+      : "Dry run ready. Review the planned backup and replace actions.";
+    showToast(report.ok ? readyMessage : `Dry run needs attention: ${(report.errors ?? [report.error ?? "check the report"])[0]}`);
   } catch (err) {
     showToast(`Dry run failed: ${(err as Error).message}`);
   }
@@ -1550,15 +1560,11 @@ async function dryRunDjiFlyInstall(): Promise<void> {
 async function applyDjiFlyInstall(): Promise<void> {
   if (prepareInstallRootBeforeServerCall()) return;
   if (!state.installTool.waypointRoot.trim()) {
-    showToast("Paste or detect the DJI Fly waypoint folder path first.");
+    showToast("Prepare the automatic import first so DroneStrata can bind the detected Android waypoint folder.");
     return;
   }
   if (!exportReady()) {
     showToast(mission.waypoints.length ? "Resolve the blocking mission checks before installing." : "Generate a flight path before installing.");
-    return;
-  }
-  if (mission.settings.photo_action_strategy === "segmented_wpml_stop_and_shoot") {
-    showToast("Segmented automatic missions must be exported as a package and loaded into DJI Fly one part at a time.");
     return;
   }
   const preview = state.installTool.dryRunReport;
@@ -1587,7 +1593,9 @@ async function applyDjiFlyInstall(): Promise<void> {
     if (report.placeholder?.folder_name) state.installTool.selectedPlaceholder = report.placeholder.folder_name;
     recompute();
     if (report.ok) {
-      showToast("Mission installed and verified. Open DJI Fly and inspect it before flight.");
+      showToast(report.install_mode === "add_mission_set"
+        ? `${report.added_missions?.length ?? 0} mission parts added and verified. Open DJI Fly and inspect them before flight.`
+        : "Mission installed and verified. Open DJI Fly and inspect it before flight.");
     } else if (report.rolled_back) {
       showToast(`Install failed and rollback completed: ${report.error ?? "check report"}`);
     } else {
@@ -1601,6 +1609,9 @@ async function applyDjiFlyInstall(): Promise<void> {
 function showPostExportTutorial(): void {
   const existing = document.getElementById("postExportModal");
   if (existing) existing.remove();
+  const segmented = mission.settings.photo_action_strategy === "segmented_wpml_stop_and_shoot";
+  const segmentedSet = segmentedMissionSetToBackendSpec(state, mission) as any;
+  const segmentCount = Number(segmentedSet?.mission_set?.segment_count ?? 1);
   const modal = document.createElement("div");
   modal.id = "postExportModal";
   modal.className = "postExportModal";
@@ -1608,7 +1619,9 @@ function showPostExportTutorial(): void {
     <div class="postExportPanel" role="dialog" aria-modal="true" aria-labelledby="postExportTitle">
       <button class="closeBtn" id="postExportClose" aria-label="Close">✕</button>
       <h2 id="postExportTitle">How to load this mission in DJI Fly</h2>
-      <p>Use the downloaded package as an audit trail. Replace only the placeholder KMZ you backed up, then inspect the mission in DJI Fly before flight.</p>
+      <p>${segmented
+        ? `Keep the downloaded package as the aggregate audit trail. Use DroneStrata's automatic importer to add all ${segmentCount} numbered DJI mission entries, then inspect them in DJI Fly.`
+        : "Use the downloaded package as an audit trail. Replace only the placeholder KMZ you backed up, then inspect the mission in DJI Fly before flight."}</p>
       ${state.settings.capture_method === "interval" ? `<p class="tinyHint"><strong>Photo capture note:</strong> this KMZ does not press the shutter. Set DJI Fly interval shooting to ${state.settings.photo_interval_sec.toFixed(1)} s, confirm storage/free space, start interval shooting, then start the waypoint mission.</p>` : ""}
       ${state.settings.capture_method === "waypoint" ? `<p class="tinyHint"><strong>Automatic photo note:</strong> this KMZ contains WPML Take Photo action groups. Inspect them in DJI Fly and confirm camera mode, storage target, free space, and every Take Photo action before flight.</p>` : ""}
       <div class="tutorialTabs">
@@ -1617,12 +1630,17 @@ function showPostExportTutorial(): void {
         <button class="miniChip" data-modal-tab="phone">phone/tablet DJI Fly</button>
       </div>
       <div class="tutorialPanel" data-modal-panel="usb">
-        <ol>
+        ${segmented ? `<ol>
+          <li>Keep the Android device unlocked and connected in file-transfer mode.</li>
+          <li>In the planner, click <strong>Prepare automatic import</strong>; DroneStrata searches for <code>Android/data/dji.go.v5/files/waypoint</code>.</li>
+          <li>Review the dry run, then add all ${segmentCount} fresh mission entries.</li>
+          <li>Reopen DJI Fly and verify every numbered part before flying them in order.</li>
+        </ol>` : `<ol>
           <li>Create and save a small temporary waypoint mission in DJI Fly.</li>
           <li>Connect the controller/device by USB and open <code>Android/data/dji.go.v5/files/waypoint</code>.</li>
           <li>Find the newest random-ID mission folder, back up the original KMZ, rename the generated KMZ to match, and replace only that KMZ.</li>
           <li>Reopen DJI Fly, load the saved waypoint mission, and verify the preview updates.</li>
-        </ol>
+        </ol>`}
       </div>
       <div class="tutorialPanel" data-modal-panel="microsd" hidden>
         <ol>
@@ -1643,6 +1661,7 @@ function showPostExportTutorial(): void {
           state.settings.capture_method === "interval" ? `Set DJI Fly interval shooting to ${state.settings.photo_interval_sec.toFixed(1)} s and start it before the waypoint mission.` : "Confirm every automatic Take Photo action in DJI Fly preview.",
           "Check camera storage target and free space.",
           "Check obstacle avoidance, RTH, battery, and route preview.",
+          ...(segmented ? ["Confirm the numbered parts are complete and fly them in order, retaining boundary-overlap photos."] : []),
           "Fly the first operational run conservatively with manual abort available."
         ].map((item, index) => `<label><input type="checkbox" data-post-check="${index}" /> <span>${esc(item)}</span></label>`).join("")}
       </div>
