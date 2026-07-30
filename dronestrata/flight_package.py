@@ -48,7 +48,7 @@ from mission_planner.models import CameraSpec, CompatibilityProfile, MissionSett
 from mission_planner.mtp_bridge import WindowsMtpWaypointBridge, looks_like_windows_mtp_path  # noqa: E402
 from mission_planner.profile import ProfileVerificationError, derive_profile_from_bytes, load_profile, profile_from_dict, save_profile  # noqa: E402
 from mission_planner.server import _camera_capture_note, _instructions_html, _obstacle_note  # noqa: E402
-from mission_planner.validation import validate_mission  # noqa: E402
+from mission_planner.validation import split_blocking_codes, validate_mission  # noqa: E402
 from mission_planner.waypoint_directory import WaypointFile, analyze_waypoint_files, derive_profile_from_report  # noqa: E402
 from mission_planner.analyzer import inspect_kmz_bytes  # noqa: E402
 from mission_planner.command_audit import audit_mission_commands  # noqa: E402
@@ -81,19 +81,45 @@ DEFAULT_CAMERA = CameraSpec(
 )
 
 
-def _require_valid_report(report: Any, *, subject: str) -> None:
-    """Reject structural flyability failures while leaving review items advisory."""
-    if bool(getattr(report, "ok", False)):
-        return
-    details = []
-    for issue in getattr(report, "issues", []):
-        category = getattr(issue, "category", None) or (
-            "blocking" if getattr(issue, "severity", "") == "error" else "pilot_review"
+def _blocking_messages(report: Any) -> list[str]:
+    issues = report.get("issues", []) if isinstance(report, Mapping) else getattr(report, "issues", [])
+    messages: list[str] = []
+    for issue in issues:
+        if isinstance(issue, Mapping):
+            severity, category, message = issue.get("severity"), issue.get("category"), issue.get("message")
+        else:
+            severity, category, message = getattr(issue, "severity", ""), getattr(issue, "category", None), getattr(issue, "message", None)
+        if (category or ("blocking" if severity == "error" else "pilot_review")) == "blocking":
+            messages.append(str(message or "Mission validation failed."))
+    return messages
+
+
+def _require_valid_report(report: Any, *, subject: str, override: Any = None) -> dict[str, Any] | None:
+    """Refuse structurally impossible exports; every other blocking check is a
+    strong recommendation the operator may proceed past with an explicit,
+    recorded override."""
+    ok = bool(report.get("ok", False) if isinstance(report, Mapping) else getattr(report, "ok", False))
+    if ok:
+        return None
+    structural, overridable = split_blocking_codes(report)
+    summary = "; ".join(_blocking_messages(report)[:4]) or "Mission validation failed."
+    if structural:
+        raise ValueError(f"{subject} has structural validation errors that cannot be overridden: {summary}")
+    accepted = isinstance(override, Mapping) and bool(override.get("accepted"))
+    reason = str(override.get("reason") or "").strip() if isinstance(override, Mapping) else ""
+    if not accepted or not reason:
+        raise ValueError(
+            f"{subject} has blocking validation checks: {summary} "
+            "DroneStrata strongly recommends resolving them; to proceed anyway, resend with "
+            'operator_override={"accepted": true, "reason": "..."} and the override will be '
+            "recorded with the exported mission."
         )
-        if category == "blocking":
-            details.append(str(getattr(issue, "message", "Mission validation failed.")))
-    summary = "; ".join(details[:4]) or "Mission validation failed."
-    raise ValueError(f"{subject} has blocking validation errors: {summary}")
+    return {
+        "accepted": True,
+        "reason": reason,
+        "overridden_codes": overridable,
+        "recorded_at": utc_now(),
+    }
 
 
 class FlightPackageService:
@@ -468,14 +494,21 @@ class FlightPackageService:
                 profile,
                 require_exportable_profile=require_exportable,
             )
+            structural, overridable = split_blocking_codes(report)
             return {
                 "mission_set": mission_set,
                 "mission_segments": [mission.to_json() for mission in missions],
                 "validation": report,
+                "override_policy": {"structural_codes": structural, "overridable_codes": overridable},
             }
         mission = self.flight_from_payload(payload)
         report = validate_mission(mission, profile, require_exportable_profile=require_exportable)
-        return {"mission": mission.to_json(), "validation": report.to_json()}
+        structural, overridable = split_blocking_codes(report)
+        return {
+            "mission": mission.to_json(),
+            "validation": report.to_json(),
+            "override_policy": {"structural_codes": structural, "overridable_codes": overridable},
+        }
 
     def build_bundle_bytes(self, payload: dict[str, Any], *, package: str = "audit") -> tuple[bytes, str, str]:
         payload = self.resolve_planner_payload(payload, include_stored_acknowledgements=True)
@@ -489,7 +522,14 @@ class FlightPackageService:
         profile = self.load_profile()
         mission = self.flight_from_payload(payload)
         report = validate_mission(mission, profile, require_exportable_profile=package != "simulation")
-        _require_valid_report(report, subject="Mission export")
+        override_record = _require_valid_report(report, subject="Mission export", override=payload.get("operator_override"))
+        if override_record:
+            self.log.record(
+                "mission-export-override",
+                "Operator exported a mission despite blocking validation checks.",
+                codes=override_record["overridden_codes"],
+                reason=override_record["reason"],
+            )
         kmz = build_kmz_bytes(mission, profile)
         digest = sha256_data(kmz)
         name = "".join(c if c.isalnum() or c in "-_" else "_" for c in mission.settings.name) or "mission"
@@ -505,9 +545,13 @@ class FlightPackageService:
             user_acknowledgements=user_acknowledgements,
             obstacle_avoidance=obstacle_avoidance,
         )
+        if override_record:
+            manifest["operator_override"] = override_record
         buffer = io.BytesIO()
         with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             zf.writestr(f"{name}.kmz", kmz)
+            if override_record:
+                zf.writestr(f"{name}.operator_override.json", json.dumps(override_record, indent=2, sort_keys=True))
             zf.writestr(f"{name}.how_to_load_in_dji_fly.html", _instructions_html(name, digest, obstacle_avoidance, mission))
             if package != "instructions":
                 zf.writestr(f"{name}.manifest.json", json.dumps(manifest, indent=2, sort_keys=True))
@@ -553,12 +597,14 @@ class FlightPackageService:
             profile,
             require_exportable_profile=package != "simulation",
         )
-        if not aggregate["ok"]:
-            summary = "; ".join(
-                str(issue.get("message") or "Mission-set validation failed.")
-                for issue in aggregate["categories"]["blocking_errors"][:6]
+        override_record = _require_valid_report(aggregate, subject="Mission-set export", override=payload.get("operator_override"))
+        if override_record:
+            self.log.record(
+                "mission-export-override",
+                "Operator exported a segmented mission set despite blocking validation checks.",
+                codes=override_record["overridden_codes"],
+                reason=override_record["reason"],
             )
-            raise ValueError(f"Mission set has blocking validation errors: {summary}")
         data, _manifest = build_segmented_export_bundle(
             missions,
             profile,

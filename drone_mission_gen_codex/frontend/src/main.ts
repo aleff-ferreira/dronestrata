@@ -575,12 +575,89 @@ function exportReady(): boolean {
   return mission.waypoints.length > 0 && !hasBlockingIssue;
 }
 
+// Mirrors STRUCTURAL_EXPORT_CODES in mission_planner/validation.py: checks that
+// make a coherent KMZ impossible. Every other blocking check is a strong
+// recommendation the operator may override with a recorded reason.
+const STRUCTURAL_EXPORT_CODES = new Set([
+  "no-waypoints",
+  "nan-coordinate",
+  "coordinate-bounds",
+  "unsupported-height-mode",
+  "enum-invalid",
+  "payload-position-invalid",
+  "hover-before-photo-negative"
+]);
+
+function blockingIssues() {
+  return validation.issues.filter((issue) =>
+    (issue.category ?? (issue.severity === "error" ? "blocking" : "pilot_review")) === "blocking"
+  );
+}
+
+function structuralBlockers() {
+  return blockingIssues().filter((issue) => STRUCTURAL_EXPORT_CODES.has(issue.code) || issue.code.startsWith("mission-set-"));
+}
+
+function overridableBlockers() {
+  return blockingIssues().filter((issue) => !STRUCTURAL_EXPORT_CODES.has(issue.code) && !issue.code.startsWith("mission-set-"));
+}
+
+function confirmOperatorOverride(actionLabel: string): Promise<string | null> {
+  const esc = (s: string): string =>
+    s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[c]!));
+  const issues = overridableBlockers();
+  return new Promise((resolve) => {
+    const overlay = document.createElement("div");
+    overlay.className = "modalOverlay";
+    overlay.innerHTML = `
+      <div class="modalCard" role="dialog" aria-modal="true" aria-labelledby="overrideTitle">
+        <div class="modalHeader">
+          <div>
+            <h2 id="overrideTitle" class="modalTitle">Blocking checks: proceed with a recorded override?</h2>
+            <p class="modalSubtitle">DroneStrata strongly recommends resolving these before you ${esc(actionLabel)}. You stay in command: you can proceed anyway, and your decision is recorded with the mission.</p>
+          </div>
+          <button class="modalClose" id="overrideCancelX" aria-label="Close">x</button>
+        </div>
+        <div class="modalBody">
+          <ul class="wizardCauses">
+            ${issues.map((issue) => `<li><strong>${esc(issue.code)}</strong>: ${esc(issue.message)}${issue.consequence ? `<br><em>${esc(issue.consequence)}</em>` : ""}</li>`).join("")}
+          </ul>
+          <label for="overrideReason"><strong>Why are you proceeding?</strong> (required, saved in the export audit)</label>
+          <textarea id="overrideReason" class="tutorialSearch" rows="3" style="width:100%;margin-top:6px;" placeholder="Example: survey site is private land with clearance; accepted longer mission"></textarea>
+          <div class="modalActions">
+            <button class="chipBtn" id="overrideCancel">Go back and resolve</button>
+            <button class="primaryCta compact danger" id="overrideConfirm">Proceed with recorded override</button>
+          </div>
+        </div>
+      </div>
+    `;
+    const close = (value: string | null): void => {
+      overlay.remove();
+      resolve(value);
+    };
+    overlay.addEventListener("click", (e) => { if (e.target === overlay) close(null); });
+    overlay.querySelector<HTMLButtonElement>("#overrideCancelX")?.addEventListener("click", () => close(null));
+    overlay.querySelector<HTMLButtonElement>("#overrideCancel")?.addEventListener("click", () => close(null));
+    overlay.querySelector<HTMLButtonElement>("#overrideConfirm")?.addEventListener("click", () => {
+      const reason = overlay.querySelector<HTMLTextAreaElement>("#overrideReason")?.value.trim() ?? "";
+      if (!reason) {
+        showToast("Enter a short reason; it is recorded with the overridden export.");
+        return;
+      }
+      close(reason);
+    });
+    document.body.appendChild(overlay);
+    overlay.querySelector<HTMLTextAreaElement>("#overrideReason")?.focus();
+  });
+}
+
 function refreshCta(): void {
   const wrap = document.getElementById("primaryCtaWrap")!;
   const spec = ctaForState({
     state,
     hasGeometry: hasGeometry(),
     exportReady: exportReady(),
+    exportOverridable: mission.waypoints.length > 0 && !structuralBlockers().length && overridableBlockers().length > 0,
     finishGeometry: () => drawing.finish(),
     cancelDrawing: () => drawing.cancel(),
     popLastVertex: () => drawing.popLastVertex(),
@@ -1149,9 +1226,18 @@ async function importPlaceholder(file: File): Promise<void> {
 }
 
 async function exportKmz(): Promise<void> {
-  if (!exportReady()) {
-    showToast(mission.waypoints.length ? "Resolve the blocking mission checks before exporting." : "Generate a flight path before exporting.");
+  if (!mission.waypoints.length) {
+    showToast("Generate a flight path before exporting.");
     return;
+  }
+  if (structuralBlockers().length) {
+    showToast("Fix the structural mission errors before exporting; they cannot be overridden.");
+    return;
+  }
+  let overrideReason: string | null = null;
+  if (overridableBlockers().length) {
+    overrideReason = await confirmOperatorOverride("export this mission");
+    if (overrideReason === null) return;
   }
   try {
     const segmentedPayload = segmentedMissionSetToBackendSpec(state, mission);
@@ -1174,7 +1260,8 @@ async function exportKmz(): Promise<void> {
           source: state.settings.obstacle_avoidance_source
         },
         pilot_authority_confirmed: state.pilotAuthorityConfirmed,
-        export_package: packageOption
+        export_package: packageOption,
+        ...(overrideReason ? { operator_override: { accepted: true, reason: overrideReason } } : {})
       })
     });
     if (!response.ok) {
@@ -1589,7 +1676,13 @@ async function dryRunDjiFlyInstall(): Promise<void> {
     }
   }
   if (!exportReady()) {
-    showToast(mission.waypoints.length ? "Resolve the blocking mission checks before installing." : "Generate a flight path before installing.");
+    showToast(
+      !mission.waypoints.length
+        ? "Generate a flight path before installing."
+        : overridableBlockers().length && !structuralBlockers().length
+          ? "Automatic install into DJI Fly requires a clean mission. Use Export with the recorded override to download the KMZ, then load it in DJI Fly manually."
+          : "Resolve the blocking mission checks before installing."
+    );
     return;
   }
   try {
@@ -1620,7 +1713,13 @@ async function applyDjiFlyInstall(): Promise<void> {
     return;
   }
   if (!exportReady()) {
-    showToast(mission.waypoints.length ? "Resolve the blocking mission checks before installing." : "Generate a flight path before installing.");
+    showToast(
+      !mission.waypoints.length
+        ? "Generate a flight path before installing."
+        : overridableBlockers().length && !structuralBlockers().length
+          ? "Automatic install into DJI Fly requires a clean mission. Use Export with the recorded override to download the KMZ, then load it in DJI Fly manually."
+          : "Resolve the blocking mission checks before installing."
+    );
     return;
   }
   const preview = state.installTool.dryRunReport;

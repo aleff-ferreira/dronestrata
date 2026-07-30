@@ -283,6 +283,49 @@ def validate_mission(
     return ValidationReport(ok=ok, issues=issues, dangerous_assumptions=assumptions, stats=mission.stats)
 
 
+# Checks that make a coherent KMZ impossible to serialize (or would encode a
+# mission file whose geometry/identity is self-contradictory). Every other
+# blocking check is an operational judgment the operator may explicitly
+# override; the override is recorded in the export audit trail.
+STRUCTURAL_EXPORT_CODES = frozenset(
+    {
+        "no-waypoints",
+        "nan-coordinate",
+        "coordinate-bounds",
+        "unsupported-height-mode",
+        "enum-invalid",
+        "payload-position-invalid",
+        "hover-before-photo-negative",
+    }
+)
+
+
+def _issue_entries(report: object) -> list[dict[str, object]]:
+    issues = report.get("issues", []) if isinstance(report, dict) else getattr(report, "issues", [])
+    entries: list[dict[str, object]] = []
+    for issue in issues:
+        if isinstance(issue, dict):
+            entries.append(issue)
+        else:
+            entries.append({"severity": issue.severity, "code": issue.code, "message": issue.message, "category": issue.category})
+    return entries
+
+
+def split_blocking_codes(report: object) -> tuple[list[str], list[str]]:
+    """Partition a report's blocking issue codes into (structural, overridable)."""
+    structural: list[str] = []
+    overridable: list[str] = []
+    for issue in _issue_entries(report):
+        category = issue.get("category") or ("blocking" if issue.get("severity") == "error" else "pilot_review")
+        if category != "blocking":
+            continue
+        code = str(issue.get("code") or "unclassified-blocking-check")
+        bucket = structural if (code in STRUCTURAL_EXPORT_CODES or code.startswith("mission-set-")) else overridable
+        if code not in bucket:
+            bucket.append(code)
+    return sorted(structural), sorted(overridable)
+
+
 def split_by_waypoint_limit(mission: MissionPlan, profile: CompatibilityProfile, overlap_waypoints: int = 1) -> list[MissionPlan]:
     if len(mission.waypoints) <= profile.max_waypoints:
         return [mission]
