@@ -332,6 +332,8 @@ function FindChildPath($startItem, [string[]]$segments) {
 }
 $shell = New-Object -ComObject Shell.Application
 $pc = $shell.Namespace(17)
+$rootLabel = [string]$pc.Self.Name
+if (-not $rootLabel) { $rootLabel = "This PC" }
 $candidates = @()
 foreach ($item in @($pc.Items())) {
   $name = [string]$item.Name
@@ -352,7 +354,7 @@ foreach ($item in @($pc.Items())) {
   if ($isPhone) {
     $candidates += @{
       label = "Android phone: $name"
-      path = "Este Computador\$name"
+      path = "$rootLabel\$name"
       source = "windows_mtp"
       kind = "phone"
       description = "Connected Android phone visible in Windows This PC."
@@ -360,7 +362,7 @@ foreach ($item in @($pc.Items())) {
     }
     foreach ($storage in @($item.GetFolder.Items())) {
       $storageName = [string]$storage.Name
-      $mtpStoragePath = "Este Computador\$name\$storageName"
+      $mtpStoragePath = "$rootLabel\$name\$storageName"
       $target = FindChildPath $storage @("Android", "data", "dji.go.v5", "files", "waypoint")
       if ($null -ne $target) {
         $candidates += @{
