@@ -94,6 +94,20 @@ def _blocking_messages(report: Any) -> list[str]:
     return messages
 
 
+class OperatorOverrideRequired(ValueError):
+    """Blocking-but-overridable checks refused because no valid override was supplied.
+
+    Shaped like app_server.OperatorDecisionRequired (code + evidence) so the API
+    can answer 422 with a machine-readable override contract instead of a bare 400.
+    """
+
+    def __init__(self, message: str, *, codes: list[str], messages: list[str]) -> None:
+        super().__init__(message)
+        self.code = "flight.operator_override_required"
+        deduped = list(dict.fromkeys(messages))
+        self.evidence = {"overridable_codes": codes, "messages": deduped}
+
+
 def _require_valid_report(report: Any, *, subject: str, override: Any = None) -> dict[str, Any] | None:
     """Refuse structurally impossible exports; every other blocking check is a
     strong recommendation the operator may proceed past with an explicit,
@@ -108,11 +122,13 @@ def _require_valid_report(report: Any, *, subject: str, override: Any = None) ->
     accepted = isinstance(override, Mapping) and bool(override.get("accepted"))
     reason = str(override.get("reason") or "").strip() if isinstance(override, Mapping) else ""
     if not accepted or not reason:
-        raise ValueError(
+        raise OperatorOverrideRequired(
             f"{subject} has blocking validation checks: {summary} "
             "DroneStrata strongly recommends resolving them; to proceed anyway, resend with "
             'operator_override={"accepted": true, "reason": "..."} and the override will be '
-            "recorded with the exported mission."
+            "recorded with the exported mission.",
+            codes=overridable,
+            messages=_blocking_messages(report),
         )
     return {
         "accepted": True,

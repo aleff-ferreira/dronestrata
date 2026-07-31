@@ -585,7 +585,13 @@ const STRUCTURAL_EXPORT_CODES = new Set([
   "unsupported-height-mode",
   "enum-invalid",
   "payload-position-invalid",
-  "hover-before-photo-negative"
+  "hover-before-photo-negative",
+  // Client-side analogs from core/validation.ts.
+  "nan-values",
+  "invalid-coordinate",
+  "too-few-waypoints",
+  "polygon-too-small",
+  "polygon-self-intersection"
 ]);
 
 function blockingIssues() {
@@ -602,10 +608,13 @@ function overridableBlockers() {
   return blockingIssues().filter((issue) => !STRUCTURAL_EXPORT_CODES.has(issue.code) && !issue.code.startsWith("mission-set-"));
 }
 
-function confirmOperatorOverride(actionLabel: string): Promise<string | null> {
+function confirmOperatorOverride(
+  actionLabel: string,
+  issueList?: Array<{ code?: string; message: string; consequence?: string | null }>
+): Promise<string | null> {
   const esc = (s: string): string =>
     s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[c]!));
-  const issues = overridableBlockers();
+  const issues = issueList ?? overridableBlockers();
   return new Promise((resolve) => {
     const overlay = document.createElement("div");
     overlay.className = "modalOverlay";
@@ -620,7 +629,7 @@ function confirmOperatorOverride(actionLabel: string): Promise<string | null> {
         </div>
         <div class="modalBody">
           <ul class="wizardCauses">
-            ${issues.map((issue) => `<li><strong>${esc(issue.code)}</strong>: ${esc(issue.message)}${issue.consequence ? `<br><em>${esc(issue.consequence)}</em>` : ""}</li>`).join("")}
+            ${issues.map((issue) => `<li>${issue.code ? `<strong>${esc(issue.code)}</strong>: ` : ""}${esc(issue.message)}${issue.consequence ? `<br><em>${esc(issue.consequence)}</em>` : ""}</li>`).join("")}
           </ul>
           <label for="overrideReason"><strong>Why are you proceeding?</strong> (required, saved in the export audit)</label>
           <textarea id="overrideReason" class="tutorialSearch" rows="3" style="width:100%;margin-top:6px;" placeholder="Example: survey site is private land with clearance; accepted longer mission"></textarea>
@@ -1247,27 +1256,42 @@ async function exportKmz(): Promise<void> {
       : packageOption === "instructions"
         ? "?package=instructions"
         : "?package=audit";
-    const response = await fetch(`/api/export${query}`, {
+    const exportBody = (reason: string | null): string => JSON.stringify({
+      ...(segmentedPayload ? segmentedPayload : { mission: missionToBackendSpec(state, mission) }),
+      user_acknowledgements: state.acknowledgements,
+      obstacle_avoidance: {
+        mode: state.settings.obstacle_avoidance_mode,
+        confirmed_in_dji_fly: state.settings.obstacle_avoidance_confirmed,
+        encoded_in_kmz: state.settings.obstacle_avoidance_encoded,
+        source: state.settings.obstacle_avoidance_source
+      },
+      pilot_authority_confirmed: state.pilotAuthorityConfirmed,
+      export_package: packageOption,
+      ...(reason ? { operator_override: { accepted: true, reason } } : {})
+    });
+    const send = (reason: string | null): Promise<Response> => fetch(`/api/export${query}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        ...(segmentedPayload ? segmentedPayload : { mission: missionToBackendSpec(state, mission) }),
-        user_acknowledgements: state.acknowledgements,
-        obstacle_avoidance: {
-          mode: state.settings.obstacle_avoidance_mode,
-          confirmed_in_dji_fly: state.settings.obstacle_avoidance_confirmed,
-          encoded_in_kmz: state.settings.obstacle_avoidance_encoded,
-          source: state.settings.obstacle_avoidance_source
-        },
-        pilot_authority_confirmed: state.pilotAuthorityConfirmed,
-        export_package: packageOption,
-        ...(overrideReason ? { operator_override: { accepted: true, reason: overrideReason } } : {})
-      })
+      body: exportBody(reason)
     });
+    let response = await send(overrideReason);
     if (!response.ok) {
-      const err = await response.json().catch(() => ({}));
-      showToast(`Export failed: ${err.error ?? "the KMZ could not be generated"}`);
-      return;
+      let err = await response.json().catch(() => ({})) as { error?: string; error_code?: string; evidence?: { overridable_codes?: string[]; messages?: string[] } };
+      // The server is the authority on validation. If it reports checks the local
+      // validator missed, offer the same recorded-override flow and retry once.
+      if (err.error_code === "flight.operator_override_required" && overrideReason === null) {
+        const serverIssues = err.evidence?.messages?.length
+          ? err.evidence.messages.map((message) => ({ message }))
+          : (err.evidence?.overridable_codes ?? []).map((code) => ({ code, message: "Blocking validation check reported by the server." }));
+        overrideReason = await confirmOperatorOverride("export this mission", serverIssues.length ? serverIssues : undefined);
+        if (overrideReason === null) return;
+        response = await send(overrideReason);
+        if (!response.ok) err = await response.json().catch(() => ({}));
+      }
+      if (!response.ok) {
+        showToast(`Export failed: ${err.error ?? "the KMZ could not be generated"}`);
+        return;
+      }
     }
     const blob = await response.blob();
     const url = URL.createObjectURL(blob);

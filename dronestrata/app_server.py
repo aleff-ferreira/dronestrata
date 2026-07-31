@@ -33,7 +33,7 @@ from .dependency_doctor import (
     uninstall_dependency,
 )
 from .file_access import FileAccessService, parse_multipart_upload
-from .flight_package import FlightPackageService
+from .flight_package import FlightPackageService, OperatorOverrideRequired
 from .local_security import ServerSecurity
 from .operator_journey import ProjectLifecycle, readiness_cards, transition
 from .paths import LEGACY_MISSION_ROOT, LEGACY_PLANNER_WEB, OP_LOG_DIR, RUNTIME_ROOT, SUITE_WEB, WORKSPACE_ROOT
@@ -715,7 +715,7 @@ class DroneStrataHandler(BaseHTTPRequestHandler):
                 self.log_message("request failed after response started: %s", exc)
                 return
             client_errors = (ValueError, KeyError, TypeError, json.JSONDecodeError)
-            if isinstance(exc, OperatorDecisionRequired):
+            if isinstance(exc, (OperatorDecisionRequired, OperatorOverrideRequired)):
                 self._json(
                     HTTPStatus.UNPROCESSABLE_ENTITY,
                     {

@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from dronestrata.flight_package import FlightPackageService, demo_flight_payload
+from dronestrata.flight_package import FlightPackageService, OperatorOverrideRequired, demo_flight_payload
 from dronestrata.safe_ops import OperationLog
 from mission_planner.validation import STRUCTURAL_EXPORT_CODES, split_blocking_codes
 
@@ -48,8 +48,12 @@ def test_split_blocking_codes_partitions_structural_and_operational() -> None:
 
 def test_export_refuses_overridable_blockers_without_override(tmp_path: Path) -> None:
     service = _service(tmp_path)
-    with pytest.raises(ValueError, match="operator_override"):
+    with pytest.raises(OperatorOverrideRequired, match="operator_override") as excinfo:
         service.build_bundle_bytes(_overridable_payload(), package="audit")
+    assert excinfo.value.code == "flight.operator_override_required"
+    assert "speed-range" in excinfo.value.evidence["overridable_codes"]
+    assert excinfo.value.evidence["messages"]
+    assert len(excinfo.value.evidence["messages"]) == len(set(excinfo.value.evidence["messages"]))
 
 
 def test_export_with_operator_override_records_the_decision(tmp_path: Path) -> None:
@@ -100,7 +104,7 @@ def test_override_without_reason_is_rejected(tmp_path: Path) -> None:
     payload = _overridable_payload()
     payload["operator_override"] = {"accepted": True, "reason": "   "}
 
-    with pytest.raises(ValueError, match="operator_override"):
+    with pytest.raises(OperatorOverrideRequired, match="operator_override"):
         service.build_bundle_bytes(payload, package="audit")
 
 

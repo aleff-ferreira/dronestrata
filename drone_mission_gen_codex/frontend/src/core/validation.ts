@@ -137,6 +137,11 @@ export function validateLocal(mission: MissionPlan, state: MissionState): Valida
   if (mission.waypoints.length > maxWaypoints && !segmentedWaypointPhotos) {
     issues.push(issue("error", "too-many-waypoints", `Mission has ${mission.waypoints.length} waypoints; profile limit is ${maxWaypoints}.`, undefined, "blocking", "Reduce overlap, raise altitude, or split the mission.", "DJI Fly can reject over-limit routes."));
   }
+  const maxDistance = limitsConfirmed ? profile?.max_mission_distance_m ?? 5000 : 5000;
+  const missionDistance = pathDistanceM(mission.waypoints.map((wp) => wp.point));
+  if (missionDistance > maxDistance) {
+    issues.push(issue("error", "mission-distance-limit", `Mission path is ${Math.round(missionDistance)} m; profile limit is ${Math.round(maxDistance)} m.`, undefined, "blocking", "Split the mission, shrink the area, or raise altitude to shorten the route.", "Routes beyond the verified distance limit can exceed battery and signal margins."));
+  }
 
   mission.waypoints.forEach((wp, index) => {
     const p = wp.point;
