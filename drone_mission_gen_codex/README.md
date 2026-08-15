@@ -66,8 +66,7 @@ The built-in Mini 5 Pro total-route ceiling is 18 km: a 10% planning margin from
 DJI's 20 km FCC maximum transmission specification. This manufacturer maximum
 assumes unobstructed, interference-free conditions and is not a link guarantee.
 Operators may configure a lower limit; battery/RTH, VLOS, terrain, interference,
-airspace, and regulatory constraints remain independent and authoritative. See
-the [safety model](docs/safety_model.md) for the recorded policy semantics.
+airspace, and regulatory constraints remain independent and authoritative..
 
 ## Commands
 
@@ -120,16 +119,3 @@ Photogrammetry outputs include GSD, image footprint, line spacing, trigger or
 waypoint spacing, estimated image count, estimated flight time, and battery
 segmentation. DJI Fly may ignore some waypoint camera actions; use manual
 interval shooting unless validated.
-
-## Documentation
-
-- [Architecture](docs/architecture.md)
-- [Safety model](docs/safety_model.md)
-- [Supported and unsupported features](docs/supported_features.md)
-- [Sample workflow](docs/sample_workflow.md)
-- [Validation checklist](docs/validation_checklist.md)
-- [Field-test protocol](docs/field_test_protocol.md)
-- [WPML field status](docs/format_field_report.md)
-- [Acceptance criteria](docs/acceptance_criteria.md)
-- [Privacy](docs/privacy.md)
-- [UI screenshot](docs/ui_screenshots.md)
