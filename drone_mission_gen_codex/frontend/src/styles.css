@@ -246,6 +246,7 @@ body[data-theme="dark"] .maplibregl-ctrl-attrib a { color: var(--brand-cyan); }
   display: grid; place-items: center;
   color: var(--muted);
 }
+.searchClear[hidden] { display: none; }
 .searchClear:hover { background: var(--surface-3); color: var(--ink); }
 .searchResults {
   border-top: 1px solid var(--line);
@@ -549,6 +550,8 @@ body[data-theme="dark"] .maplibregl-ctrl-attrib a { color: var(--brand-cyan); }
   box-shadow: var(--shadow-lg);
   white-space: nowrap;
 }
+/* the class display would otherwise defeat the hidden attribute */
+.primaryCta[hidden] { display: none; }
 .primaryCta:hover { filter: brightness(1.05); }
 .primaryCta.danger { background: var(--danger); }
 .primaryCta.success { background: var(--good); }
@@ -1254,7 +1257,8 @@ body[data-theme="dark"] .maplibregl-ctrl-attrib a { color: var(--brand-cyan); }
   padding: 24px;
 }
 .modalCard {
-  background: var(--surface-elev);
+  /* fully opaque: sheet text must not ghost through modal dialogs */
+  background: var(--surface);
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow-lg);
   width: min(640px, calc(100vw - 32px));
@@ -1262,6 +1266,57 @@ body[data-theme="dark"] .maplibregl-ctrl-attrib a { color: var(--brand-cyan); }
   display: flex;
   flex-direction: column;
   overflow: hidden;
+}
+
+.acquisitionOptimizerModal {
+  width: min(780px, calc(100vw - 28px));
+}
+
+.acquisitionFormGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.acquisitionFormGrid label {
+  display: grid;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.acquisitionFormGrid input,
+.acquisitionFormGrid select {
+  width: 100%;
+  box-sizing: border-box;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px;
+  color: var(--text);
+  background: var(--panel);
+}
+
+.acquisitionFormGrid .acquisitionCheckbox {
+  display: flex;
+  align-items: center;
+  align-self: end;
+  min-height: 40px;
+}
+
+.acquisitionFormGrid .acquisitionCheckbox input {
+  width: auto;
+}
+
+.acquisitionOptimizerCard {
+  margin-bottom: 12px;
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+}
+
+@media (max-width: 640px) {
+  .acquisitionFormGrid {
+    grid-template-columns: 1fr;
+  }
 }
 .modalHeader {
   display: flex;

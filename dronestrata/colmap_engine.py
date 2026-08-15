@@ -35,6 +35,7 @@ import sys
 import threading
 import time
 import uuid
+from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -68,6 +69,7 @@ POST_DENSE_CHECKPOINT_RELATIVE_PATH = Path("checkpoints") / "post_dense" / "chec
 CODE_PROVENANCE_SCHEMA = "dronestrata.code-provenance/v1"
 CODE_PROVENANCE_RELATIVE_PATH = Path("QA") / "code_provenance.json"
 _CODE_PROVENANCE_MODULES = (
+    "dronestrata/acquisition.py",
     "dronestrata/colmap_engine.py",
     "dronestrata/orthorectify.py",
     "dronestrata/raster_integrity.py",
@@ -117,6 +119,17 @@ _EXTRACTION_CAMERA_MODEL = "RADIAL"
 _PRIOR_SIGMA_FLOOR_XY_M = 0.03
 _PRIOR_SIGMA_FLOOR_Z_M = 0.05
 _PRIOR_SURVEY_GRADE_MAX_H_ACCURACY_M = 0.5
+# Hierarchical acquisition orchestration record (QA/acquisition_orchestration.json).
+# The record vouches for exactly one model: the all-level authoritative bundle.
+# Any later recovery or refinement that displaces that model rewrites the record
+# to the superseded status, and product publication refuses to attach
+# acquisition evidence to a model the record does not vouch for.
+ACQUISITION_ORCHESTRATION_SCHEMA = "dronestrata.acquisition-orchestration/v1"
+ACQUISITION_ORCHESTRATION_COMPLETE = "authoritative_bundle_complete"
+ACQUISITION_ORCHESTRATION_SUPERSEDED = "superseded_by_recovery"
+# Wall-clock ceiling handed to the pose-prior all-level bundle; COLMAP stops
+# silently when it is reached, so the record carries elapsed/cap/truncation.
+_HIERARCHY_BUNDLE_MAX_RUNTIME_SECONDS = 1800
 
 
 def _dsm_cell_size_m(ortho_resolution_m: float) -> float:
@@ -131,6 +144,26 @@ def _dsm_cell_size_m(ortho_resolution_m: float) -> float:
     """
 
     return min(0.5, max(0.2, 4.0 * float(ortho_resolution_m)))
+
+
+def _publication_footprint_policy(ortho_resolution_m: float) -> str:
+    """Use observed support for native detail without changing coarse products."""
+
+    resolution = float(ortho_resolution_m)
+    if not math.isfinite(resolution) or resolution <= 0:
+        raise ValueError("Orthomosaic resolution must be positive and finite")
+    return "observed" if resolution < 0.05 else "overlap2"
+
+
+def _dsm_neighborhood_window_size(ortho_resolution_m: float) -> int:
+    """Do not disguise native direct-support gaps as PDAL raster support."""
+
+    resolution = float(ortho_resolution_m)
+    if not math.isfinite(resolution) or resolution <= 0:
+        raise ValueError("Orthomosaic resolution must be positive and finite")
+    return 0 if resolution < 0.05 else 2
+
+
 _ALIKED_MODEL_ROOT = TOOLS_ROOT / "models" / "colmap-3.13.0"
 _ALIKED_MODEL_SPECS = {
     "extractor": (
@@ -392,6 +425,8 @@ def post_dense_checkpoint_config(
     spatial_max_num_neighbors: int | None,
     min_registration_ratio: float,
     min_aoi_extent_ratio: float,
+    ortho_resolution_m: float | None = None,
+    acquisition_manifest_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Return only settings that can change sparse, global-frame, or dense output."""
 
@@ -402,7 +437,7 @@ def post_dense_checkpoint_config(
     if not math.isfinite(extent_gate) or not 0 <= extent_gate <= 1:
         raise ValueError("Minimum AOI extent ratio must be finite and between 0 and 1")
 
-    return {
+    config = {
         # Sparse-calibration semantics version the checkpoint: extraction
         # camera model and the accuracy-derived pose-prior policy both change
         # sparse output, so pre-RADIAL checkpoints must not silently resume
@@ -420,6 +455,23 @@ def post_dense_checkpoint_config(
         "min_registration_ratio": registration_gate,
         "min_aoi_extent_ratio": extent_gate,
     }
+    if acquisition_manifest_sha256 is not None:
+        digest = str(acquisition_manifest_sha256)
+        if not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise ValueError("Acquisition manifest identity must be a SHA-256 digest")
+        config["acquisition_manifest_sha256"] = digest
+    # Dense fusion historically did not depend on output GSD.  Preserve that
+    # exact configuration identity for 6.6 cm and coarser products.  Native
+    # high-detail requests use a separately named, content-bound profile
+    # because the finer DSM grid needs spatially complete direct support.
+    if ortho_resolution_m is not None:
+        selected_profile = _dense_fusion_profile_for_request(
+            str(dense_quality),
+            float(ortho_resolution_m),
+        )
+        if selected_profile is not None:
+            config["dense_fusion_profile"] = selected_profile
+    return config
 
 
 def _checkpoint_config_digest(config: Mapping[str, Any]) -> str:
@@ -2592,6 +2644,14 @@ _POST_DENSE_REQUIRED_TARGETS = {
     ".staging/DenseCloud.laz",
     ".staging/DenseCloud.validation.json",
 }
+_POST_DENSE_ACQUISITION_TARGETS = {
+    "dense/fused.ply.vis",
+    "dense/stereo/fusion.cfg",
+    "QA/acquisition_manifest.json",
+    "QA/acquisition_binding.json",
+    "QA/acquisition_levels.json",
+    "QA/acquisition_orchestration.json",
+}
 _POST_DENSE_RETAINED_STAGES = (
     "match_photos",
     "calibrate_camera",
@@ -2747,10 +2807,17 @@ def _post_dense_checkpoint_sources(run_dir: Path) -> list[tuple[str, Path]]:
     exact = set(_POST_DENSE_REQUIRED_TARGETS)
     for optional in (
         "dense/fused.ply.vis",
+        "dense/stereo/fusion.cfg",
         "QA/georeference_preflight.json",
         "QA/dense_cloud.json",
         "QA/transform_working.txt",
         "QA/transform_global.txt",
+        "QA/acquisition_manifest.json",
+        "QA/acquisition_binding.json",
+        "QA/acquisition_levels.json",
+        "QA/acquisition_orchestration.json",
+        "QA/acquisition_pairs.txt",
+        "QA/acquisition_scaffold.txt",
     ):
         if (run_dir / optional).is_file():
             exact.add(optional)
@@ -2799,6 +2866,15 @@ def _create_post_dense_checkpoint(
     artifacts: list[dict[str, Any]] = []
     try:
         sources = _post_dense_checkpoint_sources(run_dir)
+        if upstream_config.get("acquisition_manifest_sha256"):
+            source_targets = {target for target, _source in sources}
+            missing_acquisition = sorted(_POST_DENSE_ACQUISITION_TARGETS - source_targets)
+            if missing_acquisition:
+                raise CheckpointValidationError(
+                    "checkpoint_acquisition_evidence_incomplete",
+                    "Hierarchical saved surface is missing acquisition evidence: "
+                    + ", ".join(missing_acquisition),
+                )
         total_sources = len(sources)
         for index, (target, source) in enumerate(sources):
             _emit_checkpoint_progress(
@@ -4890,6 +4966,14 @@ def _stage_publication_debug_artifacts(
         "QA/Misregistration.png": run_dir / "ortho_debug" / "overlap_misregistration.png",
         "QA/TargetedInfillPlan.json": run_dir / "ortho_debug" / "targeted_infill_plan.json",
         "QA/TargetedInfill.geojson": run_dir / "ortho_debug" / "targeted_infill.geojson",
+        "QA/AcquisitionManifest.json": run_dir / "QA" / "acquisition_manifest.json",
+        "QA/AcquisitionBinding.json": run_dir / "QA" / "acquisition_binding.json",
+        "QA/AcquisitionLevels.json": run_dir / "QA" / "acquisition_levels.json",
+        "QA/AcquisitionOrchestration.json": run_dir / "QA" / "acquisition_orchestration.json",
+        "QA/ObservationEvidence.tif": run_dir / "evidence" / "evidence_store.tif",
+        "QA/ObservationEvidence.json": run_dir / "evidence" / "evidence_store.json",
+        "QA/MultiscaleEvidence.tif": run_dir / "evidence" / "multiscale_evidence.tif",
+        "QA/MultiscaleEvidence.json": run_dir / "evidence" / "multiscale_evidence.json",
         "QA/PreviewCheckerboard.png": run_dir / "ortho_debug" / "ortho_preview_checkerboard.png",
         "QA/PreviewBlack.png": run_dir / "ortho_debug" / "ortho_preview_black.png",
         "QA/PreviewWhite.png": run_dir / "ortho_debug" / "ortho_preview_white.png",
@@ -4903,6 +4987,48 @@ def _stage_publication_debug_artifacts(
         staged_artifact.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, staged_artifact)
         extra_artifacts[relative_name] = staged_artifact
+
+
+def _build_multiscale_run_evidence(
+    run_dir: Path,
+    *,
+    stop_event: threading.Event,
+) -> Iterator[dict[str, Any]]:
+    """Rebuild content-bound observation and level evidence after rasterization."""
+
+    checkpoint_path = run_dir / POST_DENSE_CHECKPOINT_RELATIVE_PATH
+    if not checkpoint_path.is_file():
+        raise RuntimeError(
+            "Hierarchical product evidence requires the content-bound post-dense checkpoint; "
+            "the acquisition-aware product was refused."
+        )
+    yield from _stream(
+        _env_run(
+            "python",
+            "-m",
+            "dronestrata.evidence.store",
+            "build",
+            "--run-dir",
+            str(run_dir),
+        ),
+        "Building multiscale raster evidence",
+        run_dir,
+        progress_stage="inspect_outputs",
+        stop_event=stop_event,
+    )
+    required_evidence = (
+        run_dir / "evidence" / "evidence_store.tif",
+        run_dir / "evidence" / "evidence_store.json",
+        run_dir / "evidence" / "multiscale_evidence.tif",
+        run_dir / "evidence" / "multiscale_evidence.json",
+        run_dir / "QA" / "multiscale_evidence.json",
+    )
+    missing_evidence = [str(path) for path in required_evidence if not path.is_file()]
+    if missing_evidence:
+        raise RuntimeError(
+            "Hierarchical evidence builder omitted required artifacts: "
+            + ", ".join(missing_evidence)
+        )
 
 
 def _build_publication_bundle(
@@ -5033,6 +5159,382 @@ def _combined_validation_failures(
     return failures
 
 
+_ATTEMPT_SUMMARY_KEYS = (
+    "name",
+    "matching",
+    "model",
+    "registered_images",
+    "registration_ratio",
+    "aoi_extent_ratio",
+    "passes_registration_gate",
+    "passes_aoi_gate",
+    "passes_reconstruction_gates",
+    "error",
+)
+
+
+def _reconstruction_attempt_summary(attempt: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    if attempt is None:
+        return None
+    return {key: attempt[key] for key in _ATTEMPT_SUMMARY_KEYS if key in attempt}
+
+
+def _reconcile_acquisition_orchestration(
+    orchestration: Mapping[str, Any],
+    *,
+    selected_model: str,
+    attempts: Sequence[Mapping[str, Any]],
+) -> dict[str, Any] | None:
+    """Rewrite the orchestration record when it vouches for a displaced model.
+
+    The record asserts one authoritative all-level bundle.  When any recovery
+    or refinement attempt is selected in its place, the record must say so
+    (status, ``authoritative: false``, the winning attempt and the recorded
+    reason) instead of continuing to assert bounded-manifest completeness for
+    a model it never produced.  Returns the rewritten record, or None when the
+    selected model is the vouched-for one and nothing changes.
+    """
+
+    authoritative_model = orchestration.get("authoritative_model")
+    if not isinstance(authoritative_model, str) or not authoritative_model:
+        raise ValueError("Acquisition orchestration record does not name its authoritative model")
+    if str(selected_model) == authoritative_model:
+        return None
+    winning: Mapping[str, Any] | None = None
+    authoritative_attempt: Mapping[str, Any] | None = None
+    for attempt in attempts:
+        if not isinstance(attempt, Mapping):
+            continue
+        if authoritative_attempt is None and attempt.get("name") == "hierarchy_authoritative_bundle":
+            authoritative_attempt = attempt
+        if winning is None and attempt.get("selected") is True and attempt.get("model") == str(selected_model):
+            winning = attempt
+    if winning is None:
+        for attempt in attempts:
+            if not isinstance(attempt, Mapping):
+                continue
+            component_models = {
+                component.get("model")
+                for component in (attempt.get("components") or [])
+                if isinstance(component, Mapping)
+            }
+            if str(selected_model) in component_models:
+                winning = attempt
+                break
+    winning_name = str((winning or {}).get("name") or "unknown")
+    winning_matching = str((winning or {}).get("matching") or "unknown")
+    if authoritative_attempt is not None and authoritative_attempt.get("passes_reconstruction_gates") is False:
+        reason = (
+            "the authoritative all-level bundle failed the recorded reconstruction gates "
+            f"(passes_registration_gate={authoritative_attempt.get('passes_registration_gate')}, "
+            f"passes_aoi_gate={authoritative_attempt.get('passes_aoi_gate')}, "
+            "passes_reconstruction_gates=False); "
+            f"the {winning_name!r} attempt ({winning_matching}) was selected in its place"
+        )
+    else:
+        reason = (
+            f"the {winning_name!r} attempt ({winning_matching}) was selected over the "
+            "authoritative all-level bundle by the recorded selection rule"
+        )
+    return {
+        **dict(orchestration),
+        "status": ACQUISITION_ORCHESTRATION_SUPERSEDED,
+        "authoritative": False,
+        "superseded": {
+            "selected_model": str(selected_model),
+            "authoritative_model": authoritative_model,
+            "winning_attempt": _reconstruction_attempt_summary(winning),
+            "authoritative_attempt": _reconstruction_attempt_summary(authoritative_attempt),
+            "reason": reason,
+        },
+    }
+
+
+def _reconcile_acquisition_orchestration_record(
+    path: Path,
+    *,
+    selected_model: str,
+    attempts: Sequence[Mapping[str, Any]],
+) -> dict[str, Any] | None:
+    """Reconcile the on-disk record; returns the rewritten record or None."""
+
+    orchestration = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(orchestration, Mapping):
+        raise ValueError("Acquisition orchestration record is not an object")
+    rewritten = _reconcile_acquisition_orchestration(
+        orchestration,
+        selected_model=selected_model,
+        attempts=attempts,
+    )
+    if rewritten is not None:
+        _write_json_atomic(path, rewritten)
+    return rewritten
+
+
+def _acquisition_orchestration_publication_issue(
+    orchestration: Mapping[str, Any],
+    *,
+    selected_model: str | None,
+) -> str | None:
+    """Explain why acquisition evidence cannot attach to the published model.
+
+    None means the record vouches for exactly the published model.  Anything
+    else is a fail-closed refusal with the operator's escapes named.
+    """
+
+    status = orchestration.get("status")
+    authoritative_model = orchestration.get("authoritative_model")
+    superseded = orchestration.get("superseded")
+    detail: str | None = None
+    if status != ACQUISITION_ORCHESTRATION_COMPLETE or orchestration.get("authoritative") is False:
+        detail = (
+            f"the orchestration record status is {status!r}"
+            + (
+                f", not {ACQUISITION_ORCHESTRATION_COMPLETE!r}"
+                if status != ACQUISITION_ORCHESTRATION_COMPLETE
+                else " but the record is marked non-authoritative"
+            )
+        )
+        if isinstance(superseded, Mapping):
+            winning = superseded.get("winning_attempt")
+            winning_name = (
+                str(winning.get("name") or "unknown") if isinstance(winning, Mapping) else "unknown"
+            )
+            detail += (
+                f" (the authoritative bundle {superseded.get('authoritative_model')!r} was superseded by "
+                f"the {winning_name!r} attempt: {superseded.get('reason')})"
+            )
+    elif not isinstance(authoritative_model, str) or not authoritative_model:
+        detail = "the orchestration record does not name its authoritative model"
+    elif not selected_model:
+        detail = (
+            "the published reconstruction identity is not recorded "
+            "(QA/registration.json has no selected_component)"
+        )
+    elif str(selected_model) != authoritative_model:
+        detail = (
+            f"the published reconstruction {str(selected_model)!r} is not the recorded "
+            f"authoritative all-level bundle {authoritative_model!r}"
+        )
+    if detail is None:
+        return None
+    return (
+        f"Hierarchical product publication was refused: {detail}. The acquisition-evidence claim can "
+        "only attach to the model the orchestration record vouches for. Escapes: rerun with recovery "
+        "matching set to Off so the authoritative bundle is the only candidate (its registration "
+        "shortfall stays an overridable QA gate); rerun without the acquisition manifest (ordinary "
+        "matching, and the product carries no acquisition claim); or re-fly the acquisition so the "
+        "bounded hierarchy registers on its own."
+    )
+
+
+def _acquisition_orchestration_superseded_failure(
+    superseded_orchestration: Mapping[str, Any],
+    *,
+    selected_model: str,
+) -> PipelineStageFailure:
+    """Stop before dense work: the product could never carry the acquisition claim."""
+
+    message = _acquisition_orchestration_publication_issue(
+        superseded_orchestration,
+        selected_model=selected_model,
+    ) or "Hierarchical product publication was refused: the orchestration record was superseded."
+    superseded = superseded_orchestration.get("superseded")
+    return PipelineStageFailure({
+        "schema": "dronestrata.pipeline-failure/v1",
+        "status": "action_required",
+        "category": "provenance",
+        "code": "acquisition_orchestration_superseded",
+        "stage": "solve_cameras",
+        "summary": (
+            "Recovery replaced the authoritative all-level bundle "
+            "[acquisition_orchestration_superseded]"
+        ),
+        "message": message,
+        "retryable": True,
+        "overrideable": False,
+        "evidence": {
+            "selected_model": selected_model,
+            "orchestration_status": superseded_orchestration.get("status"),
+            "superseded": dict(superseded) if isinstance(superseded, Mapping) else None,
+        },
+        "actions": [
+            {
+                "code": "rebuild_recovery_off",
+                "label": "Rebuild with recovery matching Off (authoritative bundle only)",
+            },
+            {
+                "code": "rebuild_without_acquisition_manifest",
+                "label": "Rebuild without the acquisition manifest (no acquisition claim)",
+            },
+            {
+                "code": "refly_acquisition",
+                "label": "Re-fly the acquisition so the bounded hierarchy registers on its own",
+                "mode": "recapture",
+            },
+        ],
+    })
+
+
+def _product_acquisition_evidence(
+    run_dir: Path,
+    *,
+    selected_model: str | None,
+    registered_image_count: int | None = None,
+) -> dict[str, Any] | None:
+    """Collect the content-bound acquisition evidence the product may claim.
+
+    ``registered_image_count`` is the published reconstruction's registered
+    image count from QA/registration.json; the evidence summary's dropout
+    block is reconciled against it and against the capture binding because
+    the summary document itself is not content-bound.
+    """
+
+    manifest_path = run_dir / "QA" / "acquisition_manifest.json"
+    binding_path = run_dir / "QA" / "acquisition_binding.json"
+    orchestration_path = run_dir / "QA" / "acquisition_orchestration.json"
+    if not manifest_path.is_file() and not binding_path.is_file() and not orchestration_path.is_file():
+        return None
+    if not all(path.is_file() for path in (manifest_path, binding_path, orchestration_path)):
+        raise ValueError("Hierarchical acquisition evidence is incomplete; product publication was refused")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    binding = json.loads(binding_path.read_text(encoding="utf-8"))
+    orchestration = json.loads(orchestration_path.read_text(encoding="utf-8"))
+    from .acquisition import acquisition_document_digest, validate_acquisition_manifest
+
+    validation = validate_acquisition_manifest(manifest)
+    if not validation["ok"]:
+        raise ValueError("Acquisition evidence manifest is invalid: " + "; ".join(validation["errors"]))
+    if not isinstance(binding, Mapping) or not isinstance(binding.get("integrity"), Mapping):
+        raise ValueError("Acquisition binding record is not an object with an integrity record")
+    binding_integrity = binding["integrity"]
+    binding_digest = acquisition_document_digest(binding)
+    if binding_integrity.get("sha256") != binding_digest:
+        raise ValueError("Acquisition binding changed after capture-to-plan binding")
+    if binding.get("manifest_sha256") != manifest["integrity"]["sha256"]:
+        raise ValueError("Acquisition binding belongs to a different manifest")
+    if not isinstance(orchestration, Mapping):
+        raise ValueError("Acquisition orchestration record is not an object")
+    orchestration_issue = _acquisition_orchestration_publication_issue(
+        orchestration,
+        selected_model=selected_model,
+    )
+    if orchestration_issue is not None:
+        raise ValueError(orchestration_issue)
+    if orchestration.get("manifest_sha256") != manifest["integrity"]["sha256"]:
+        raise ValueError("Acquisition orchestration belongs to a different manifest")
+    level_counts: dict[str, int] = defaultdict(int)
+    for image in manifest.get("images") or []:
+        if isinstance(image, Mapping):
+            level_counts[str(image.get("level_id") or "unknown")] += 1
+    raster_summary_path = run_dir / "QA" / "multiscale_evidence.json"
+    raster_path = run_dir / "evidence" / "multiscale_evidence.tif"
+    if not raster_summary_path.is_file() or not raster_path.is_file():
+        raise ValueError("Hierarchical acquisition has no content-bound multiscale raster evidence")
+    loaded = json.loads(raster_summary_path.read_text(encoding="utf-8"))
+    if not isinstance(loaded, Mapping):
+        raise ValueError("Multiscale raster evidence summary is invalid")
+    raster_summary: Mapping[str, Any] = loaded
+    if raster_summary.get("schema") != "dronestrata.multiscale-raster-evidence/v1":
+        raise ValueError("Multiscale raster evidence has an unsupported schema")
+    if raster_summary.get("manifest_sha256") != manifest["integrity"]["sha256"]:
+        raise ValueError("Multiscale raster evidence belongs to a different acquisition manifest")
+    if raster_summary.get("binding_sha256") != binding_digest:
+        raise ValueError("Multiscale raster evidence belongs to a different capture binding")
+    if raster_summary.get("synthetic_observations_count_as_independent") is not False:
+        raise ValueError("Multiscale raster evidence assigned independent credit to synthetic observations")
+    if raster_summary.get("raster_sha256") != _sha256_file(raster_path):
+        raise ValueError("Multiscale raster evidence changed after its summary was written")
+    fine_fraction = float(raster_summary.get("fine_measured_geometry_fraction", 0.0))
+    coarse_fraction = float(raster_summary.get("coarse_fallback_geometry_fraction", 0.0))
+    unresolved_fraction = float(raster_summary.get("unresolved_geometry_fraction", 1.0))
+    if not (math.isfinite(fine_fraction) and 0.0 <= fine_fraction <= 1.0):
+        raise ValueError("Fine measured geometry fraction is invalid")
+    if not (math.isfinite(coarse_fraction) and 0.0 <= coarse_fraction <= 1.0):
+        raise ValueError("Coarse fallback geometry fraction is invalid")
+    if not (math.isfinite(unresolved_fraction) and 0.0 <= unresolved_fraction <= 1.0):
+        raise ValueError("Unresolved geometry fraction is invalid")
+    if fine_fraction + coarse_fraction + unresolved_fraction > 1.0 + 1e-6:
+        raise ValueError("Multiscale geometry-source fractions are inconsistent")
+    # The evidence builder tolerates bound captures that failed to register
+    # and records the shortfall verbatim; the tier consumes that fact, so an
+    # evidence summary that does not record it cannot support a claim.
+    registration_dropout = raster_summary.get("registration_dropout")
+    if not isinstance(registration_dropout, Mapping) or not isinstance(registration_dropout.get("present"), bool):
+        raise ValueError(
+            "Multiscale raster evidence does not record capture-registration dropout; "
+            "rebuild the evidence with the current builder"
+        )
+    # The summary is not content-bound, so its counts are reconciled against
+    # the two records that are: the capture binding (bound files) and the
+    # published reconstruction (registered images).  A stale or edited
+    # summary cannot then keep a survey claim over captures that dropped out.
+    bound_filenames = binding.get("filename_by_image_id")
+    if not isinstance(bound_filenames, Mapping) or not bound_filenames:
+        raise ValueError("Acquisition binding names no captured files")
+    bound_names = {str(name) for name in bound_filenames.values()}
+    counts: dict[str, int] = {}
+    for key in ("bound_image_count", "registered_image_count", "dropped_image_count"):
+        value = registration_dropout.get(key)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError(f"Multiscale raster evidence records an invalid registration dropout {key}")
+        counts[key] = int(value)
+    dropped_filenames = registration_dropout.get("dropped_filenames")
+    if not isinstance(dropped_filenames, list) or any(not isinstance(name, str) for name in dropped_filenames):
+        raise ValueError("Multiscale raster evidence records invalid registration dropout filenames")
+    dropped_names = {str(name) for name in dropped_filenames}
+    if len(dropped_names) != len(dropped_filenames) or len(dropped_filenames) != counts["dropped_image_count"]:
+        raise ValueError("Registration dropout filenames do not match the recorded dropped image count")
+    if counts["bound_image_count"] != len(bound_names) or counts["bound_image_count"] != int(
+        binding.get("captured_file_count") or -1
+    ):
+        raise ValueError(
+            "Registration dropout bound image count "
+            f"{counts['bound_image_count']} does not match the capture binding ({len(bound_names)} bound files)"
+        )
+    if counts["registered_image_count"] + counts["dropped_image_count"] != counts["bound_image_count"]:
+        raise ValueError("Registration dropout counts do not add up to the bound capture")
+    if not dropped_names <= bound_names:
+        raise ValueError("Registration dropout names files outside the capture binding")
+    if registration_dropout["present"] is not (counts["dropped_image_count"] > 0):
+        raise ValueError("Registration dropout presence flag contradicts its dropped image count")
+    if isinstance(registered_image_count, bool) or not isinstance(registered_image_count, int):
+        raise ValueError(
+            "The published reconstruction's registered image count is not recorded; "
+            "capture-registration dropout cannot be reconciled"
+        )
+    if counts["registered_image_count"] != int(registered_image_count):
+        raise ValueError(
+            "Registration dropout registered image count "
+            f"{counts['registered_image_count']} does not match the published reconstruction "
+            f"({int(registered_image_count)} registered images)"
+        )
+    return {
+        "schema": "dronestrata.product-acquisition-evidence/v1",
+        "manifest_sha256": manifest["integrity"]["sha256"],
+        "binding_sha256": binding_digest,
+        "orchestration_status": orchestration["status"],
+        "authoritative_model": orchestration.get("authoritative_model"),
+        "registration_dropout": dict(registration_dropout),
+        "target_product_tier": manifest.get("target_product_tier"),
+        "level_count": len(manifest.get("levels") or []),
+        "image_count_by_level": dict(sorted(level_counts.items())),
+        "geometry_source": "accepted_measured_camera_rays",
+        "texture_source": "winner_measured_image_through_accepted_geometry",
+        "synthetic_observations_count_as_independent": False,
+        "multiscale_raster_sha256": raster_summary["raster_sha256"],
+        "fine_measured_geometry_fraction": fine_fraction,
+        "coarse_fallback_geometry_fraction": coarse_fraction,
+        "unresolved_geometry_fraction": unresolved_fraction,
+        "effective_texture_gsd": dict(raster_summary.get("effective_texture_gsd") or {}),
+        "effective_geometry_gsd": dict(raster_summary.get("effective_geometry_gsd") or {}),
+        "view_count_by_level": dict(raster_summary.get("view_count_by_level") or {}),
+        "surface_uncertainty": dict(raster_summary.get("surface_uncertainty") or {}),
+        "gsd_basis": raster_summary.get("gsd_basis"),
+        "coarse_surface_policy": "prior_or_explicit_qualified_fallback_only",
+    }
+
+
 def _validate_and_publish(
     ortho: Path,
     dsm: Path,
@@ -5119,6 +5621,17 @@ def _validate_and_publish(
         for code, value in (qa_overrides or {}).items()
         if value
     }
+    selected_component = registration.get("selected_component")
+    registered_images = registration.get("registered_images")
+    acquisition_evidence = _product_acquisition_evidence(
+        run_dir,
+        selected_model=str(selected_component) if selected_component else None,
+        registered_image_count=(
+            int(registered_images)
+            if isinstance(registered_images, int) and not isinstance(registered_images, bool)
+            else None
+        ),
+    )
     contract = build_product_contract(
         engine=engine,
         dataset=dataset,
@@ -5134,7 +5647,28 @@ def _validate_and_publish(
             # monocular-fill producer records otherwise (plan S1/S3 wiring).
             "sparse_origin": "classical",
             "monocular_fill_present": False,
+            "coarse_fallback_present": bool(
+                acquisition_evidence is not None
+                and float(acquisition_evidence.get("coarse_fallback_geometry_fraction") or 0.0) > 0.0
+            ),
+            "fine_geometry_incomplete": bool(
+                acquisition_evidence is not None
+                and float(acquisition_evidence.get("fine_measured_geometry_fraction") or 0.0) < 1.0 - 1e-9
+            ),
+            **(
+                {
+                    "acquisition_target_tier": acquisition_evidence.get("target_product_tier"),
+                    # Recorded by the evidence builder; caps the claim at
+                    # qualified_fallback and leaves the overridable
+                    # partial_registration gate above untouched.
+                    "capture_registration_dropout": bool(
+                        acquisition_evidence["registration_dropout"]["present"]
+                    ),
+                }
+                if acquisition_evidence is not None else {}
+            ),
         },
+        acquisition_evidence=acquisition_evidence,
         require_utm=require_utm,
         require_dsm_nodata=True,
         stop_event=stop_event,
@@ -5229,6 +5763,19 @@ _DENSE_FUSION_MIN_POINTS = 10_000
 _DENSE_FUSION_MIN_POINTS_PER_IMAGE = 1_000
 _DENSE_FUSION_MIN_POINTS_PER_SQUARE_METRE = 2.0
 _DENSE_FUSION_PROFILES: dict[str, dict[str, float | int]] = {
+    # Fine-output DSMs require spatially complete *direct* geometric support.
+    # The July 2026 forest ablation increased direct expected-domain support
+    # from 61.6% to 84.9%, while LiDAR disagreement stayed materially below
+    # the old bounded interpolation (NMAD 0.728 m vs 2.381 m on the shared
+    # two-view comparison domain).  Agreement limits remain the conservative
+    # three-view profile's 3 px / 3% / 20 degrees; only the observation count
+    # changes from three to two.
+    "native_detail_geometric": {
+        "min_num_pixels": 2,
+        "max_reproj_error": 3.0,
+        "max_depth_error": 0.03,
+        "max_normal_error": 20.0,
+    },
     # This is deliberately narrower than the last-resort canopy profile. It
     # recovers spatial completeness while retaining three-view consensus and
     # materially tighter geometric agreement on the July 2026 forest case.
@@ -5245,6 +5792,24 @@ _DENSE_FUSION_PROFILES: dict[str, dict[str, float | int]] = {
         "max_normal_error": 30.0,
     },
 }
+
+
+def _dense_fusion_profile_for_request(
+    dense_quality: str,
+    ortho_resolution_m: float,
+) -> str | None:
+    """Select a named dense profile without altering the 6.6 cm workflow."""
+
+    resolution = float(ortho_resolution_m)
+    if not math.isfinite(resolution) or resolution <= 0:
+        raise ValueError("Orthomosaic resolution must be positive and finite")
+    _, geometric_consistency = _DENSE_TIERS.get(
+        str(dense_quality),
+        _DENSE_TIERS["balanced"],
+    )
+    if geometric_consistency and resolution < 0.05:
+        return "native_detail_geometric"
+    return None
 _PLY_SCALAR_BYTES = {
     "char": 1,
     "int8": 1,
@@ -6549,6 +7114,497 @@ def _matcher_command(
             "30000",
         ))
     return command
+
+
+def _acquisition_natural_key(name: str) -> list[Any]:
+    return [int(part) if part.isdigit() else part.casefold() for part in re.split(r"(\d+)", name)]
+
+
+def _acquisition_capture_positions(
+    records: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any] | None] | None:
+    """Aligned per-capture GNSS entries for ``bind_acquisition_manifest``.
+
+    Chronological binding is count-preserving, so a swapped or misplaced
+    capture binds silently unless the recorded positions are checked against
+    the plan.  Each entry carries ``latitude``/``longitude``/``altitude_m``
+    (any of them None when unknown); a capture without any position is None,
+    and ``None`` overall means no capture carried a position, which the binder
+    records as ``not_available`` rather than as a passed check.
+
+    Altitude is compared median-centred by the binder, so every entry must
+    share one reference: relative-to-takeoff when every altitude-bearing
+    capture has it, else absolute GPS when every one has that, else no
+    altitude at all (mixed references are not comparable).
+    """
+
+    with_altitude = [
+        record for record in records
+        if record.get("relative_altitude_m") is not None or record.get("absolute_altitude_m") is not None
+    ]
+    if with_altitude and all(record.get("relative_altitude_m") is not None for record in with_altitude):
+        altitude_key = "relative_altitude_m"
+    elif with_altitude and all(record.get("absolute_altitude_m") is not None for record in with_altitude):
+        altitude_key = "absolute_altitude_m"
+    else:
+        altitude_key = None
+    positions: list[dict[str, Any] | None] = []
+    for record in records:
+        latitude = record.get("lat")
+        longitude = record.get("lon")
+        if latitude is None or longitude is None:
+            latitude = longitude = None
+        altitude = record.get(altitude_key) if altitude_key is not None else None
+        if latitude is None and altitude is None:
+            positions.append(None)
+            continue
+        positions.append({
+            "latitude": None if latitude is None else float(latitude),
+            "longitude": None if longitude is None else float(longitude),
+            "altitude_m": None if altitude is None else float(altitude),
+        })
+    if all(entry is None for entry in positions):
+        return None
+    return positions
+
+
+def _acquisition_capture_order(
+    source_images: Sequence[Path],
+) -> tuple[list[str], dict[str, Any], list[dict[str, Any] | None] | None]:
+    """Recover an unambiguous capture order and per-capture positions from image evidence.
+
+    DateTimeOriginal is the primary sequence evidence. Camera filename sequence
+    numbers are used only to break equal-second timestamps; filesystem mtimes
+    and lexical order are never treated as chronology.  The recorded GNSS
+    position of every capture is returned aligned with the ordered names so
+    the binder can refuse count-preserving execution deviations.
+    """
+
+    from .capture_success import _extract_photo_point
+
+    records: list[dict[str, Any]] = []
+    for path in source_images:
+        point = _extract_photo_point(path, include_quality=False)
+        captured_at = str(point.captured_at or "").strip()
+        try:
+            parsed = datetime.fromisoformat(captured_at) if captured_at else None
+        except ValueError:
+            parsed = None
+        records.append({
+            "name": path.name,
+            "captured_at": captured_at or None,
+            "parsed": parsed,
+            "sequence": point.sequence,
+            # Position fields are optional evidence: absent means "no GNSS
+            # record", never a refusal (chronology-only extractors stay valid).
+            "lat": getattr(point, "lat", None),
+            "lon": getattr(point, "lon", None),
+            "relative_altitude_m": getattr(point, "relative_altitude_m", None),
+            "absolute_altitude_m": getattr(point, "absolute_altitude_m", None),
+        })
+    missing = sorted(record["name"] for record in records if record["parsed"] is None)
+    if missing:
+        raise ValueError(
+            "Acquisition hierarchy requires a complete EXIF capture chronology; "
+            f"DateTimeOriginal is missing or invalid for {missing[:5]}"
+        )
+    timezone_modes = {
+        record["parsed"].utcoffset() is not None
+        for record in records
+    }
+    if len(timezone_modes) != 1:
+        raise ValueError(
+            "Acquisition capture chronology mixes timezone-qualified and naive EXIF timestamps"
+        )
+    groups: dict[datetime, list[dict[str, Any]]] = defaultdict(list)
+    for record in records:
+        groups[record["parsed"]].append(record)
+    for timestamp, tied in groups.items():
+        if len(tied) <= 1:
+            continue
+        sequences = [record["sequence"] for record in tied]
+        if any(sequence is None for sequence in sequences) or len(sequences) != len(set(sequences)):
+            raise ValueError(
+                "Acquisition capture chronology is ambiguous at "
+                f"{timestamp.isoformat()}: equal-second images lack unique camera sequence numbers"
+            )
+    ordered = sorted(
+        records,
+        key=lambda record: (
+            record["parsed"],
+            int(record["sequence"]) if record["sequence"] is not None else -1,
+            _acquisition_natural_key(str(record["name"])),
+        ),
+    )
+    evidence_records = [
+        {
+            "name": str(record["name"]),
+            "captured_at": str(record["captured_at"]),
+            "camera_sequence": record["sequence"],
+        }
+        for record in ordered
+    ]
+    positions = _acquisition_capture_positions(ordered)
+    return [str(record["name"]) for record in ordered], {
+        "status": "verified",
+        "method": "exif_datetime_original_then_camera_sequence",
+        "record_count": len(evidence_records),
+        "same_second_group_count": sum(len(group) > 1 for group in groups.values()),
+        "position_record_count": (
+            sum(entry is not None for entry in positions) if positions is not None else 0
+        ),
+        "ordered_records": evidence_records,
+        "ordered_records_sha256": hashlib.sha256(
+            json.dumps(
+                evidence_records,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=True,
+            ).encode("utf-8")
+        ).hexdigest(),
+    }, positions
+
+
+def _prepare_acquisition_hierarchy(
+    manifest: Mapping[str, Any],
+    source_images: Sequence[Path],
+    qa_dir: Path,
+) -> dict[str, Any]:
+    """Validate, bind, and materialize the bounded COLMAP pair graph."""
+
+    from .acquisition import bind_acquisition_manifest
+
+    explicit_names = [
+        str(image.get("captured_filename") or "")
+        for image in manifest.get("images") or []
+        if isinstance(image, Mapping)
+    ]
+    captured_positions: list[dict[str, Any] | None] | None = None
+    if explicit_names and all(explicit_names):
+        ordered_names = sorted((path.name for path in source_images), key=_acquisition_natural_key)
+        order_evidence = {
+            "status": "verified",
+            "method": "manifest_explicit_filename",
+            "record_count": len(ordered_names),
+        }
+    else:
+        ordered_names, order_evidence, captured_positions = _acquisition_capture_order(source_images)
+    binding = bind_acquisition_manifest(
+        manifest,
+        ordered_names,
+        binding_method=str(order_evidence["method"]),
+        capture_order_evidence=order_evidence,
+        captured_positions=captured_positions,
+    )
+    pairs_path = qa_dir / "acquisition_pairs.txt"
+    scaffold_path = qa_dir / "acquisition_scaffold.txt"
+    levels_path = qa_dir / "acquisition_levels.json"
+    _write_text_atomic(
+        pairs_path,
+        "".join(f"{pair['filename_a']} {pair['filename_b']}\n" for pair in binding["pairs"]),
+    )
+    _write_text_atomic(
+        scaffold_path,
+        "".join(f"{name}\n" for name in binding["scaffold_filenames"]),
+    )
+    if len(binding["pairs"]) < max(1, len(source_images) - 1):
+        raise ValueError("Acquisition graph does not contain enough pairs to connect every captured image")
+    if len(binding["scaffold_filenames"]) < 2:
+        raise ValueError("Acquisition scaffold requires at least two captured images")
+    level_by_id = {
+        str(level["level_id"]): dict(level)
+        for level in manifest.get("levels") or []
+        if isinstance(level, Mapping)
+    }
+    filename_by_id = dict(binding["filename_by_image_id"])
+    image_records = []
+    for image in manifest.get("images") or []:
+        if not isinstance(image, Mapping):
+            continue
+        image_id = str(image["image_id"])
+        image_records.append({
+            "image_id": image_id,
+            "filename": filename_by_id[image_id],
+            "level_id": str(image["level_id"]),
+            "level_index": int(image["level_index"]),
+            "level": level_by_id.get(str(image["level_id"]), {}),
+            "geometry_source": str(image.get("geometry_source") or "unknown"),
+            "counts_as_independent_observation": image.get("counts_as_independent_observation") is True,
+            "effective_gsd_cm_px": image.get("effective_gsd_cm_px"),
+            "view_role": image.get("view_role"),
+            "parent_image_ids": list(image.get("parent_image_ids") or []),
+        })
+    level_document = {
+        "schema": "dronestrata.acquisition-level-binding/v1",
+        "manifest_sha256": binding["manifest_sha256"],
+        "binding_sha256": binding["integrity"]["sha256"],
+        "images": image_records,
+        "synthetic_observation_policy": binding["synthetic_observation_policy"],
+    }
+    _write_json_atomic(qa_dir / "acquisition_manifest.json", manifest)
+    _write_json_atomic(qa_dir / "acquisition_binding.json", binding)
+    _write_json_atomic(levels_path, level_document)
+    return {
+        "binding": binding,
+        "pairs_path": pairs_path,
+        "scaffold_path": scaffold_path,
+        "levels_path": levels_path,
+        "pair_count": len(binding["pairs"]),
+        "scaffold_count": len(binding["scaffold_filenames"]),
+    }
+
+
+def _hierarchy_matches_command(
+    colmap: str,
+    database: Path,
+    pair_list: Path,
+    *,
+    tiepoint_profile: str,
+) -> list[str]:
+    command = _env_run(
+        colmap,
+        "matches_importer",
+        "--database_path",
+        str(database),
+        "--match_list_path",
+        str(pair_list),
+        "--match_type",
+        "pairs",
+        "--FeatureMatching.type",
+        "SIFT_BRUTEFORCE",
+        "--FeatureMatching.use_gpu",
+        "1",
+        "--FeatureMatching.gpu_index",
+        "0",
+        "--FeatureMatching.guided_matching",
+        "1",
+    )
+    if str(tiepoint_profile or "standard").lower() == "forest_low_texture":
+        command.extend((
+            "--SiftMatching.max_ratio",
+            "0.85",
+            "--SiftMatching.max_distance",
+            "0.8",
+            "--TwoViewGeometry.min_num_inliers",
+            "12",
+            "--TwoViewGeometry.min_inlier_ratio",
+            "0.15",
+            "--TwoViewGeometry.max_num_trials",
+            "30000",
+        ))
+    return command
+
+
+def _hierarchy_scaffold_mapper_command(
+    colmap: str,
+    database: Path,
+    images_dir: Path,
+    output_path: Path,
+    scaffold_list: Path,
+    *,
+    prior_position_std_xy_m: float | None = None,
+    prior_position_std_z_m: float | None = None,
+    robust_prior_loss: bool = True,
+    refine_principal_point: bool = False,
+    fix_focal_length: bool = False,
+) -> list[str]:
+    if (prior_position_std_xy_m is None) != (prior_position_std_z_m is None):
+        raise ValueError("Both hierarchy pose-prior standard deviations must be supplied together")
+    if prior_position_std_xy_m is None:
+        command = _env_run(
+            colmap,
+            "mapper",
+            "--database_path",
+            str(database),
+            "--image_path",
+            str(images_dir),
+            "--output_path",
+            str(output_path),
+        )
+    else:
+        command = _pose_prior_mapper_command(
+            colmap,
+            database,
+            images_dir,
+            output_path,
+            prior_position_std_xy_m=float(prior_position_std_xy_m),
+            prior_position_std_z_m=float(prior_position_std_z_m),
+            robust_prior_loss=robust_prior_loss,
+            refine_principal_point=refine_principal_point,
+            fix_focal_length=fix_focal_length,
+        )
+    command.extend((
+        "--Mapper.image_list_path",
+        str(scaffold_list),
+        "--Mapper.multiple_models",
+        "0",
+        "--Mapper.init_min_num_inliers",
+        "15",
+        "--Mapper.abs_pose_min_num_inliers",
+        "10",
+        "--Mapper.min_num_matches",
+        "10",
+    ))
+    return command
+
+
+def _hierarchy_image_registrator_command(
+    colmap: str,
+    database: Path,
+    input_path: Path,
+    output_path: Path,
+) -> list[str]:
+    return _env_run(
+        colmap,
+        "image_registrator",
+        "--database_path",
+        str(database),
+        "--input_path",
+        str(input_path),
+        "--output_path",
+        str(output_path),
+        "--Mapper.fix_existing_frames",
+        "0",
+        "--Mapper.abs_pose_min_num_inliers",
+        "10",
+        "--Mapper.min_num_matches",
+        "10",
+    )
+
+
+def _hierarchy_triangulator_command(
+    colmap: str,
+    database: Path,
+    images_dir: Path,
+    input_path: Path,
+    output_path: Path,
+) -> list[str]:
+    return _env_run(
+        colmap,
+        "point_triangulator",
+        "--database_path",
+        str(database),
+        "--image_path",
+        str(images_dir),
+        "--input_path",
+        str(input_path),
+        "--output_path",
+        str(output_path),
+        "--clear_points",
+        "1",
+        "--Mapper.tri_ignore_two_view_tracks",
+        "0",
+        "--Mapper.tri_min_angle",
+        "0.5",
+        "--Mapper.filter_min_tri_angle",
+        "0.75",
+    )
+
+
+def _hierarchy_bundle_adjuster_command(
+    colmap: str,
+    input_path: Path,
+    output_path: Path,
+) -> list[str]:
+    return _env_run(
+        colmap,
+        "bundle_adjuster",
+        "--input_path",
+        str(input_path),
+        "--output_path",
+        str(output_path),
+        "--BundleAdjustment.refine_focal_length",
+        "1",
+        "--BundleAdjustment.refine_principal_point",
+        "0",
+        "--BundleAdjustment.refine_extra_params",
+        "1",
+        "--BundleAdjustment.refine_points3D",
+        "1",
+        "--BundleAdjustmentCeres.max_num_iterations",
+        "100",
+    )
+
+
+def _hierarchy_pose_prior_bundle_command(
+    colmap: str,
+    database: Path,
+    images_dir: Path,
+    input_path: Path,
+    output_path: Path,
+    *,
+    prior_position_std_xy_m: float,
+    prior_position_std_z_m: float,
+    robust_prior_loss: bool,
+    refine_principal_point: bool,
+    fix_focal_length: bool,
+) -> list[str]:
+    """Refine the complete hierarchy while retaining GPS uncertainty weights."""
+
+    command = _pose_prior_mapper_command(
+        colmap,
+        database,
+        images_dir,
+        output_path,
+        input_path=input_path,
+        prior_position_std_xy_m=prior_position_std_xy_m,
+        prior_position_std_z_m=prior_position_std_z_m,
+        robust_prior_loss=robust_prior_loss,
+        refine_principal_point=refine_principal_point,
+        fix_focal_length=fix_focal_length,
+    )
+    command.extend((
+        "--Mapper.multiple_models",
+        "0",
+        "--Mapper.fix_existing_frames",
+        "0",
+        "--Mapper.ba_global_max_num_iterations",
+        "100",
+        "--Mapper.ba_global_max_refinements",
+        "5",
+        "--Mapper.max_runtime_seconds",
+        str(_HIERARCHY_BUNDLE_MAX_RUNTIME_SECONDS),
+    ))
+    return command
+
+
+def _hierarchy_bundle_runtime_record(
+    *,
+    elapsed_seconds: float,
+    cap_seconds: int | None,
+) -> dict[str, Any]:
+    """Describe the authoritative bundle's wall clock against its runtime cap.
+
+    COLMAP's ``max_runtime_seconds`` stops the mapper between iterations
+    without any failure signal, so a capped bundle that ran for at least the
+    cap may have been truncated; one that finished under the cap cannot have
+    been.  Only the wall clock is observable here, hence "possible".
+    """
+
+    elapsed = round(float(elapsed_seconds), 3)
+    if not math.isfinite(elapsed) or elapsed < 0.0:
+        raise ValueError("authoritative bundle elapsed time must be a finite, non-negative number of seconds")
+    cap = int(cap_seconds) if cap_seconds is not None else None
+    if cap is not None and cap <= 0:
+        raise ValueError("authoritative bundle runtime cap must be positive when present")
+    return {
+        "elapsed_seconds": elapsed,
+        "cap_seconds": cap,
+        "capped": cap is not None,
+        "possible_truncation": cap is not None and elapsed >= float(cap),
+    }
+
+
+def _hierarchy_scaffold_model(root: Path) -> Path:
+    models = sorted(
+        directory
+        for directory in root.iterdir()
+        if directory.is_dir()
+        and ((directory / "images.bin").is_file() or (directory / "images.txt").is_file())
+    ) if root.is_dir() else []
+    if not models:
+        raise RuntimeError("COLMAP did not produce an overview scaffold model")
+    return max(models, key=lambda model: (_model_image_count(model), model.name))
 
 
 def _aliked_feature_extractor_command(
@@ -9160,6 +10216,8 @@ def _run_post_dense_resume(
         raise EngineCancelled(str(exc), progress_stage="inspect_outputs") from exc
     if final_dataset["digest"] != source_manifest["dataset_fingerprint"]:
         raise RuntimeError("Source photos changed while the saved surface was being resumed; no candidate was published.")
+    if upstream_config.get("acquisition_manifest_sha256"):
+        yield from _build_multiscale_run_evidence(run_dir, stop_event=stop_event)
     _stage_publication_debug_artifacts(run_dir, staging, extra_artifacts)
     yield {
         "status": "Validating product integrity",
@@ -9224,6 +10282,7 @@ def run_colmap(
     sequential_overlap: int | None = None,
     spatial_max_distance_m: float | None = None,
     spatial_max_num_neighbors: int | None = None,
+    acquisition_manifest: Mapping[str, Any] | None = None,
     resume_run_dir: str | Path | None = None,
 ) -> Iterator[dict]:
     """Full GPU reconstruction to a georeferenced orthophoto. Yields progress updates."""
@@ -9238,6 +10297,13 @@ def run_colmap(
         spatial_max_num_neighbors=spatial_max_num_neighbors,
         min_registration_ratio=min_registration_ratio,
         min_aoi_extent_ratio=min_aoi_extent_ratio,
+        ortho_resolution_m=ortho_resolution_m,
+        acquisition_manifest_sha256=(
+            str((acquisition_manifest.get("integrity") or {}).get("sha256"))
+            if isinstance(acquisition_manifest, Mapping)
+            and isinstance(acquisition_manifest.get("integrity"), Mapping)
+            else None
+        ),
     )
     if resume_run_dir is not None and not restart_support(resume_run_dir).get("supported"):
         failure = _checkpoint_failure(CheckpointValidationError(
@@ -9387,12 +10453,38 @@ def run_colmap(
     preflight_issues: list[dict[str, Any]] = []
     georeference_preflight: dict[str, Any] | None = None
     camera_group_lists: list[Path | None] = [None]
+    hierarchy_runtime: dict[str, Any] | None = None
     cuda_routing_token: contextvars.Token[dict[str, Any] | None] | None = None
 
     try:
         code_provenance = _capture_code_provenance(stop_event=event)
         _write_json_atomic(qa_dir / CODE_PROVENANCE_RELATIVE_PATH.name, code_provenance)
         if resume_run_dir is None:
+            if str(matching_strategy or "auto").lower() == "hierarchy":
+                if not isinstance(acquisition_manifest, Mapping):
+                    raise ValueError("Hierarchy reconstruction requires an acquisition manifest")
+                hierarchy_runtime = _prepare_acquisition_hierarchy(
+                    acquisition_manifest,
+                    source_images,
+                    qa_dir,
+                )
+                yield {
+                    "status": "Acquisition graph bound",
+                    "stage": "prepare_dataset",
+                    "running": True,
+                    "run_dir": str(run_dir),
+                    "acquisition_manifest_sha256": hierarchy_runtime["binding"]["manifest_sha256"],
+                    "log": (
+                        f"Bound {len(source_images)} captured observations to "
+                        f"{hierarchy_runtime['pair_count']} planned match pairs and "
+                        f"{hierarchy_runtime['scaffold_count']} scaffold images."
+                    ),
+                }
+            elif acquisition_manifest is not None:
+                raise ValueError(
+                    "An acquisition manifest was supplied but hierarchy matching was not selected; "
+                    "refusing to ignore its reconstruction contract."
+                )
             cuda_routing = _resolve_cuda_routing()
             cuda_routing_token = _CUDA_ROUTING_CONTEXT.set(cuda_routing)
             _write_json_atomic(qa_dir / "cuda_routing.json", cuda_routing)
@@ -9593,6 +10685,13 @@ def run_colmap(
                 ), run_dir,
                 progress_stage="match_photos", stop_event=event)
 
+        # Feature extraction imports EXIF/XMP position priors into the COLMAP
+        # database.  Resolve their availability before the hierarchy scaffold
+        # so both the coarse seed and final all-level adjustment can use the
+        # same accuracy-derived weighting policy.
+        pose_prior_count = _database_pose_prior_count(db)
+        enough_pose_priors = _enough_pose_priors(pose_prior_count)
+
         # 2. GPS-aware matching for geotagged aerial blocks. A sequential pass is
         # added to keep along-track connectivity; operators can explicitly select
         # exhaustive matching for unusual/non-geotagged datasets.
@@ -9603,39 +10702,201 @@ def run_colmap(
         strategy = matching_strategy.lower()
         if strategy == "auto":
             strategy = "spatial" if gps_count / len(source_images) >= 0.65 else "sequential"
-        if strategy not in {"spatial", "sequential", "exhaustive"}:
+        if strategy not in {"spatial", "sequential", "exhaustive", "hierarchy"}:
             raise ValueError(f"Unknown COLMAP matching strategy: {matching_strategy}")
-        matcher = f"{strategy}_matcher"
-        yield from _stream(_matcher_command(
-            colmap,
-            matcher,
-            db,
-            tiepoint_profile=tiepoint_profile,
-            sequential_overlap=sequential_overlap if strategy == "sequential" else None,
-            spatial_max_distance_m=spatial_max_distance_m if strategy == "spatial" else None,
-            spatial_max_num_neighbors=spatial_max_num_neighbors if strategy == "spatial" else None,
-            relaxed_forest_matching=strategy != "exhaustive",
-        ),
-            f"COLMAP {strategy} matching (GPU)", run_dir,
-            progress_stage="match_photos", stop_event=event)
-        if strategy == "spatial":
+        if strategy == "hierarchy":
+            if hierarchy_runtime is None:
+                raise RuntimeError("Validated acquisition hierarchy was not prepared")
+            yield from _stream(
+                _hierarchy_matches_command(
+                    colmap,
+                    db,
+                    hierarchy_runtime["pairs_path"],
+                    tiepoint_profile=tiepoint_profile,
+                ),
+                "COLMAP bounded acquisition-graph matching (GPU)",
+                run_dir,
+                progress_stage="match_photos",
+                stop_event=event,
+            )
+        else:
+            matcher = f"{strategy}_matcher"
             yield from _stream(_matcher_command(
                 colmap,
-                "sequential_matcher",
+                matcher,
                 db,
                 tiepoint_profile=tiepoint_profile,
-                sequential_overlap=sequential_overlap,
+                sequential_overlap=sequential_overlap if strategy == "sequential" else None,
+                spatial_max_distance_m=spatial_max_distance_m if strategy == "spatial" else None,
+                spatial_max_num_neighbors=spatial_max_num_neighbors if strategy == "spatial" else None,
+                relaxed_forest_matching=strategy != "exhaustive",
             ),
-                "COLMAP along-track matching (GPU)", run_dir,
+                f"COLMAP {strategy} matching (GPU)", run_dir,
                 progress_stage="match_photos", stop_event=event)
+            if strategy == "spatial":
+                yield from _stream(_matcher_command(
+                    colmap,
+                    "sequential_matcher",
+                    db,
+                    tiepoint_profile=tiepoint_profile,
+                    sequential_overlap=sequential_overlap,
+                ),
+                    "COLMAP along-track matching (GPU)", run_dir,
+                    progress_stage="match_photos", stop_event=event)
 
         # 3. Incremental SfM with thresholds relaxed for low-texture aerial data.
-        yield from _stream(_env_run(colmap, "mapper",
-            "--database_path", str(db), "--image_path", str(images_dir), "--output_path", str(sparse),
-            "--Mapper.init_min_num_inliers", "15", "--Mapper.abs_pose_min_num_inliers", "10",
-            "--Mapper.min_num_matches", "10"),
-            "COLMAP SfM mapper", run_dir,
-            progress_stage="solve_cameras", stop_event=event)
+        hierarchy_stage_counts: dict[str, int] | None = None
+        if strategy == "hierarchy":
+            hierarchy_root = run_dir / "hierarchy"
+            scaffold_root = hierarchy_root / "scaffold"
+            registered_model = hierarchy_root / "registered"
+            triangulated_model = hierarchy_root / "triangulated"
+            final_model = sparse / "0"
+            for directory in (scaffold_root, registered_model, triangulated_model, final_model):
+                directory.mkdir(parents=True, exist_ok=False)
+            hierarchy_prior_policy = _prior_position_policy(source_geofixes)
+            yield from _stream(
+                _hierarchy_scaffold_mapper_command(
+                    colmap,
+                    db,
+                    images_dir,
+                    scaffold_root,
+                    hierarchy_runtime["scaffold_path"],
+                    prior_position_std_xy_m=(
+                        float(hierarchy_prior_policy["prior_position_std_xy_m"])
+                        if enough_pose_priors else None
+                    ),
+                    prior_position_std_z_m=(
+                        float(hierarchy_prior_policy["prior_position_std_z_m"])
+                        if enough_pose_priors else None
+                    ),
+                    robust_prior_loss=bool(hierarchy_prior_policy["robust_prior_loss"]),
+                    refine_principal_point=bool(hierarchy_prior_policy["refine_principal_point"]),
+                    fix_focal_length=bool(hierarchy_prior_policy["fix_focal_length"]),
+                ),
+                "COLMAP overview scaffold mapper",
+                run_dir,
+                progress_stage="solve_cameras",
+                stop_event=event,
+            )
+            scaffold_model = _hierarchy_scaffold_model(scaffold_root)
+            scaffold_registered = _model_image_count(scaffold_model)
+            yield from _stream(
+                _hierarchy_image_registrator_command(
+                    colmap,
+                    db,
+                    scaffold_model,
+                    registered_model,
+                ),
+                "COLMAP parent-child image registration",
+                run_dir,
+                progress_stage="solve_cameras",
+                stop_event=event,
+            )
+            child_registered = _model_image_count(registered_model)
+            yield from _stream(
+                _hierarchy_triangulator_command(
+                    colmap,
+                    db,
+                    images_dir,
+                    registered_model,
+                    triangulated_model,
+                ),
+                "COLMAP all-level measured-ray triangulation",
+                run_dir,
+                progress_stage="solve_cameras",
+                stop_event=event,
+            )
+            if enough_pose_priors:
+                authoritative_command = _hierarchy_pose_prior_bundle_command(
+                    colmap,
+                    db,
+                    images_dir,
+                    triangulated_model,
+                    final_model,
+                    prior_position_std_xy_m=float(hierarchy_prior_policy["prior_position_std_xy_m"]),
+                    prior_position_std_z_m=float(hierarchy_prior_policy["prior_position_std_z_m"]),
+                    robust_prior_loss=bool(hierarchy_prior_policy["robust_prior_loss"]),
+                    refine_principal_point=bool(hierarchy_prior_policy["refine_principal_point"]),
+                    fix_focal_length=bool(hierarchy_prior_policy["fix_focal_length"]),
+                )
+                authoritative_method = "pose_prior_mapper_all_levels"
+                authoritative_runtime_cap: int | None = _HIERARCHY_BUNDLE_MAX_RUNTIME_SECONDS
+            else:
+                authoritative_command = _hierarchy_bundle_adjuster_command(
+                    colmap,
+                    triangulated_model,
+                    final_model,
+                )
+                authoritative_method = "visual_bundle_adjuster_all_levels"
+                authoritative_runtime_cap = None
+            authoritative_started = time.monotonic()
+            yield from _stream(
+                authoritative_command,
+                "COLMAP authoritative uncertainty-aware all-level bundle adjustment",
+                run_dir,
+                progress_stage="solve_cameras",
+                stop_event=event,
+            )
+            authoritative_runtime = _hierarchy_bundle_runtime_record(
+                elapsed_seconds=time.monotonic() - authoritative_started,
+                cap_seconds=authoritative_runtime_cap,
+            )
+            hierarchy_stage_counts = {
+                "source_images": len(source_images),
+                "scaffold_registered_images": scaffold_registered,
+                "after_child_registration_images": child_registered,
+                "after_authoritative_bundle_images": _model_image_count(final_model),
+            }
+            _write_json_atomic(qa_dir / "acquisition_orchestration.json", {
+                "schema": ACQUISITION_ORCHESTRATION_SCHEMA,
+                "status": ACQUISITION_ORCHESTRATION_COMPLETE,
+                "authoritative": True,
+                "manifest_sha256": hierarchy_runtime["binding"]["manifest_sha256"],
+                "binding_sha256": hierarchy_runtime["binding"]["integrity"]["sha256"],
+                "matching": {
+                    "method": "bounded_manifest_pairs",
+                    "pair_count": hierarchy_runtime["pair_count"],
+                    "synthetic_pair_proposals_count_as_observations": False,
+                },
+                "scaffold_pose_priors": {
+                    "enabled": enough_pose_priors,
+                    "finite_prior_count": pose_prior_count,
+                    "policy": hierarchy_prior_policy,
+                },
+                "stages": hierarchy_stage_counts,
+                "authoritative_model": str(final_model.relative_to(run_dir)),
+                "authority": "one final adjustment over all registered measured levels",
+                "authoritative_adjustment_method": authoritative_method,
+                "authoritative_adjustment_runtime": authoritative_runtime,
+                "uncertainty_weighting": (
+                    hierarchy_prior_policy if enough_pose_priors else {
+                        "status": "unavailable",
+                        "reason": "fewer than the minimum finite imported GPS priors",
+                    }
+                ),
+                "coarse_geometry_policy": "registration prior or qualified fallback; never silent fine-geometry replacement",
+            })
+            if authoritative_runtime["possible_truncation"]:
+                yield {
+                    "status": "Authoritative bundle reached its runtime cap",
+                    "stage": "solve_cameras",
+                    "running": True,
+                    "run_dir": str(run_dir),
+                    "authoritative_adjustment_runtime": authoritative_runtime,
+                    "log": (
+                        f"The all-level bundle ran {authoritative_runtime['elapsed_seconds']:.0f} s against a "
+                        f"{authoritative_runtime['cap_seconds']} s cap and may have stopped before convergence; "
+                        "the orchestration record carries this fact for QA."
+                    ),
+                }
+        else:
+            yield from _stream(_env_run(colmap, "mapper",
+                "--database_path", str(db), "--image_path", str(images_dir), "--output_path", str(sparse),
+                "--Mapper.init_min_num_inliers", "15", "--Mapper.abs_pose_min_num_inliers", "10",
+                "--Mapper.min_num_matches", "10"),
+                "COLMAP SfM mapper", run_dir,
+                progress_stage="solve_cameras", stop_event=event)
 
         source_image_names = [path.name for path in source_images]
         source_control_names = {
@@ -9663,7 +10924,7 @@ def run_colmap(
         initial_registration_passed = initial_candidate.passes_registration_gate
         initial_aoi_passed = initial_candidate.passes_aoi_gate
         reconstruction_attempts: list[dict[str, Any]] = [{
-            "name": "initial",
+            "name": "hierarchy_authoritative_bundle" if strategy == "hierarchy" else "initial",
             "matching": strategy,
             "tiepoint_profile": tiepoint_profile,
             "recovery_matching": recovery_matching,
@@ -9681,6 +10942,7 @@ def run_colmap(
             "model": str(model.relative_to(run_dir)),
             "selected": True,
             "components": [_candidate_qa(candidate, run_dir) for candidate in initial_candidates],
+            **({"hierarchy_stages": hierarchy_stage_counts} if hierarchy_stage_counts is not None else {}),
         }]
         aliked_evidence: dict[str, Any] | None = None
         aliked_evidence_path = qa_dir / "aliked_recovery.json"
@@ -9811,10 +11073,8 @@ def run_colmap(
                 yield {"status": "Registration recovery incomplete", "stage": "solve_cameras", "running": True, "run_dir": str(run_dir),
                        "log": f"Recovery pass did not improve the model: {exc}"}
 
-        pose_prior_count = _database_pose_prior_count(db)
         from . import georeference as georeference_module
 
-        enough_pose_priors = _enough_pose_priors(pose_prior_count)
         all_candidates.sort(key=_candidate_selection_key, reverse=True)
         georef_component_rejections: list[dict[str, Any]] = []
         georef_selection_error: BaseException | None = None
@@ -10293,6 +11553,31 @@ def run_colmap(
             })
 
         if (
+            hierarchy_runtime is not None
+            and require_utm
+            and existing_global_selection is not None
+            and _recovery_enabled(recovery_matching)
+            and enough_pose_priors
+        ):
+            # The hierarchical authoritative bundle already applied this exact
+            # GPS-prior policy over all levels (pose_prior_mapper_all_levels),
+            # so a second refinement pass could only displace the recorded
+            # all-level bundle: the orchestration record would be superseded
+            # and the run would stop before dense work with no operator
+            # escape other than rerunning with recovery Off. Skip it and
+            # record why, so the attempt list still explains the decision.
+            reconstruction_attempts.append({
+                "name": "prior_refinement",
+                "matching": "pose_prior_refinement",
+                "pose_prior_count": pose_prior_count,
+                "selected": False,
+                "skipped": (
+                    "The hierarchical authoritative bundle already applied the GPS-prior "
+                    "policy over all levels; a separate refinement pass would displace "
+                    "the recorded all-level bundle instead of improving it"
+                ),
+            })
+        elif (
             require_utm
             and existing_global_selection is not None
             and _recovery_enabled(recovery_matching)
@@ -10506,6 +11791,29 @@ def run_colmap(
 
         selected_model_path = str(model.relative_to(run_dir))
         _mark_selected_reconstruction_attempts(reconstruction_attempts, selected_model_path)
+        superseded_orchestration: dict[str, Any] | None = None
+        if hierarchy_runtime is not None:
+            # Every recovery/refinement route above may have displaced the
+            # all-level bundle; the orchestration record must stop vouching
+            # for a model that is not the one carried forward.
+            superseded_orchestration = _reconcile_acquisition_orchestration_record(
+                qa_dir / "acquisition_orchestration.json",
+                selected_model=selected_model_path,
+                attempts=reconstruction_attempts,
+            )
+            if superseded_orchestration is not None:
+                yield {
+                    "status": "Acquisition orchestration superseded",
+                    "stage": "solve_cameras",
+                    "running": True,
+                    "run_dir": str(run_dir),
+                    "acquisition_orchestration": superseded_orchestration["superseded"],
+                    "log": (
+                        "A recovery attempt replaced the authoritative all-level bundle "
+                        f"({superseded_orchestration['superseded']['reason']}); the product could not carry "
+                        "the hierarchical acquisition claim for that model, so the run stops before dense work."
+                    ),
+                }
         if aliked_evidence_path.is_file():
             if aliked_evidence is None:
                 try:
@@ -10605,6 +11913,22 @@ def run_colmap(
                 })
                 _write_json_atomic(qa_dir / "registration.json", registration_qa)
                 raise
+        if superseded_orchestration is not None:
+            # Publication would refuse this model anyway (the orchestration
+            # record no longer vouches for it); stop before hours of dense
+            # work and leave the attempt evidence on disk for diagnosis.
+            superseded_failure = _acquisition_orchestration_superseded_failure(
+                superseded_orchestration,
+                selected_model=selected_model_path,
+            )
+            registration_qa.setdefault("validation_failures", []).append({
+                "code": superseded_failure.failure["code"],
+                "message": superseded_failure.failure["message"],
+                "overrideable": False,
+                "context": superseded_failure.failure["evidence"],
+            })
+            _write_json_atomic(qa_dir / "registration.json", registration_qa)
+            raise superseded_failure
         _write_json_atomic(qa_dir / "registration.json", registration_qa)
         if sparse_geometry_failure is not None and not sparse_geometry_override:
             raise PipelineStageFailure(sparse_geometry_failure)
@@ -10821,6 +12145,10 @@ def run_colmap(
                                   max_image_size=max_size, geom_consistency=geom,
                                   expected_footprint_area_m2=expected_footprint_area_m2,
                                   crop_bounds_xyz=crop_bounds_xyz,
+                                  primary_profile_name=_dense_fusion_profile_for_request(
+                                      dense_quality,
+                                      ortho_resolution_m,
+                                  ),
                                   stop_event=event)
 
         surface_model = run_dir / "geo"
@@ -10967,6 +12295,9 @@ def run_colmap(
             preflight_path = qa_dir / "georeference_preflight.json"
             if preflight_path.is_file():
                 shutil.copy2(preflight_path, sparse_evidence / "georeference_preflight.json")
+
+        if hierarchy_runtime is not None:
+            yield from _build_multiscale_run_evidence(run_dir, stop_event=event)
 
         from .product_contract import fingerprint_dataset
 
@@ -11465,6 +12796,7 @@ def _dense(
     geom_consistency=True,
     expected_footprint_area_m2=None,
     crop_bounds_xyz: Sequence[Sequence[float]] | None = None,
+    primary_profile_name: str | None = None,
     stop_event=None,
 ):
     """Undistort, run patch match, and return only an audited dense cloud."""
@@ -11512,7 +12844,11 @@ def _dense(
 
     registered_images = _model_image_count(Path(model))
     primary_input_type = "geometric" if geom_consistency else "photometric"
-    primary_strategy = (
+    if primary_profile_name is not None and not geom_consistency:
+        raise ValueError("A geometric primary fusion profile requires geometric-consistency depths")
+    if primary_profile_name is not None and primary_profile_name not in _DENSE_FUSION_PROFILES:
+        raise ValueError(f"Unknown dense-fusion profile: {primary_profile_name}")
+    primary_strategy = primary_profile_name or (
         "geometric_consistency" if geom_consistency else "standard_photometric"
     )
     primary = dense / f"fused.{primary_strategy}.candidate.ply"
@@ -11556,6 +12892,12 @@ def _dense(
         "strategy": primary_strategy,
         "input_type": primary_input_type,
         "canopy_tolerant": False,
+        "profile_name": primary_profile_name,
+        "profile": (
+            dict(_DENSE_FUSION_PROFILES[primary_profile_name])
+            if primary_profile_name is not None
+            else None
+        ),
         "output": str(primary.relative_to(run_dir)),
         "status": "running",
     }
@@ -11570,6 +12912,7 @@ def _dense(
                 primary,
                 input_type=primary_input_type,
                 canopy_tolerant=False,
+                profile_name=primary_profile_name,
             ),
             "COLMAP fusion",
             run_dir,
@@ -12009,10 +13352,13 @@ def _rasterize(
     _validate_filtered_dense_surface(pdal, clean, run_dir)
 
     # Surface for orthorectification (canopy-top max-Z; holes are filled to a
-    # continuous surface inside orthorectify.py). window_size=2 lets GDAL fill
-    # an empty cell from measured points within two cells (sub-metre, real
-    # data); larger gaps stay for the labelled bounded-fill stage.
+    # continuous surface inside orthorectify.py). Native detail uses only
+    # measured cells here: on the July 2026 LiDAR audit, the old two-cell PDAL
+    # fallback had 6.60 m bias-removed p90 error versus 1.49 m for direct
+    # fused-point cells. The accepted 6.6 cm workflow retains its historical
+    # window; downstream evidence rasters distinguish the two origins.
     dsm_cell_m = _dsm_cell_size_m(resolution_m)
+    dsm_window_size = _dsm_neighborhood_window_size(resolution_m)
     dsm_raw = run_dir / "dsm_raw.tif"
     if post_dense_resume:
         yield {
@@ -12029,12 +13375,15 @@ def _rasterize(
         }
     yield from _stream(_env_run(pdal, "translate", str(clean), str(dsm_raw),
         "--writers.gdal.dimension=Z", "--writers.gdal.output_type=max",
-        f"--writers.gdal.resolution={dsm_cell_m:g}", "--writers.gdal.window_size=2"),
+        f"--writers.gdal.resolution={dsm_cell_m:g}",
+        f"--writers.gdal.window_size={dsm_window_size}"),
         "Building DSM surface", run_dir,
         progress_stage="build_surface", stop_event=stop_event)
 
-    # Advisory per-cell evidence for calibrated-uncertainty work: the spread
-    # and count of fused points behind every DSM cell. Never gates a build.
+    # Per-cell evidence for calibrated uncertainty.  The zero-window count
+    # raster separates cells containing fused points from values introduced by
+    # the max-Z writer's two-cell neighborhood fallback; orthorectification
+    # uses that distinction in support provenance and confidence.
     for statistic, artifact in (("stdev", "dsm_raw_stdev.tif"), ("count", "dsm_raw_count.tif")):
         try:
             yield from _stream(_env_run(pdal, "translate", str(clean), str(run_dir / artifact),
@@ -12113,6 +13462,7 @@ def _rasterize(
         "--model-dir", str(model_txt), "--images-dir", str(images_src),
         "--dsm", str(dsm_raw), "--out-ortho", str(ortho), "--out-dsm", str(dsm_out),
         "--resolution", str(resolution_m), "--blend", str(blend),
+        "--publish-footprint", _publication_footprint_policy(resolution_m),
         "--consensus-risk-adapt",
         *(["--source-manifest", str(source_manifest)] if source_manifest else []),
         *(["--georef-manifest", str(georef_manifest)] if georef_manifest else []),

@@ -180,6 +180,51 @@ def test_contract_qa_override_never_overrides_corrupt_artifact(tmp_path: Path) -
     assert overridden["publishable"] is False
 
 
+def test_product_contract_carries_strict_optional_acquisition_evidence(tmp_path: Path) -> None:
+    photos = tmp_path / "photos"
+    photos.mkdir()
+    (photos / "capture.jpg").write_bytes(b"photo")
+    ortho, dsm = tmp_path / "ortho.tif", tmp_path / "dsm.tif"
+    _geotiff(ortho, rgba=True)
+    _geotiff(dsm, rgba=False)
+    evidence = {
+        "schema": "dronestrata.product-acquisition-evidence/v1",
+        "manifest_sha256": "a" * 64,
+        "binding_sha256": "b" * 64,
+        "geometry_source": "accepted_measured_camera_rays",
+        "texture_source": "winner_measured_image_through_accepted_geometry",
+        "synthetic_observations_count_as_independent": False,
+        "multiscale_raster_sha256": "c" * 64,
+        "fine_measured_geometry_fraction": 0.95,
+        "coarse_fallback_geometry_fraction": 0.05,
+        "unresolved_geometry_fraction": 0.0,
+    }
+
+    contract = build_product_contract(
+        engine="colmap",
+        dataset=photos,
+        ortho=ortho,
+        dsm=dsm,
+        qa_metrics=_metrics(),
+        acquisition_evidence=evidence,
+        raster_backend="pillow",
+    )
+
+    assert contract["acquisition_evidence"] == evidence
+    assert validate_product_contract(contract) == []
+    contract["acquisition_evidence"]["synthetic_observations_count_as_independent"] = True
+    issues = validate_product_contract(contract)
+    assert any(issue["code"] == "contract.acquisition.synthetic" for issue in issues)
+
+    contract["acquisition_evidence"]["synthetic_observations_count_as_independent"] = False
+    contract["acquisition_evidence"]["coarse_fallback_geometry_fraction"] = 1.2
+    issues = validate_product_contract(contract)
+    assert any(
+        issue["code"] == "contract.acquisition.coarse_fallback_geometry_fraction"
+        for issue in issues
+    )
+
+
 def test_rejected_staging_area_moves_to_quarantine(tmp_path: Path) -> None:
     source = tmp_path / "raw.tif"
     source.write_bytes(b"artifact")

@@ -3638,16 +3638,22 @@ async function exportRetakeMission() {
 
 async function discoverWaypoint() {
   try {
-    const response = await api("/api/waypoint/discover", { query: $("waypointRoot").value.trim() || undefined });
-    const candidates = response.locations || response.roots || response.candidates || [];
-    const path = (candidates[0] && (candidates[0].path || candidates[0])) || response.path;
+    const response = await api("/api/waypoint/discover", {});
+    const candidates = response.candidates || response.locations || response.roots || [];
+    const best = candidates.find((c) => c && c.kind === "dji_waypoint_folder" && c.selectable !== false)
+      || candidates.find((c) => c && c.selectable !== false && c.recommended);
+    const path = (best && best.path) || response.path;
     if (path) {
       invalidateDjiPreview();
       $("waypointRoot").value = path;
       renderDjiAvailability();
       toast("Waypoint folder found", shortPath(path), "success");
+    } else if (response.windows_available === false) {
+      toast("No waypoint folder found", "Windows PowerShell is not reachable, so a connected phone cannot be scanned. Browse a mounted device or paste its server-visible path.", "warning");
+    } else if (candidates.some((c) => c && (c.kind === "phone" || c.kind === "phone_storage"))) {
+      toast("Phone found, but no DJI Fly waypoint folder", "Open DJI Fly once so it creates Android/data/dji.go.v5/files/waypoint, then set the phone's USB mode to File transfer.", "warning");
     } else {
-      toast("No waypoint folder found", "Browse a mounted device or paste its server-visible path.", "warning");
+      toast("No waypoint folder found", "Connect the phone in USB File transfer mode, or paste the folder path.", "warning");
     }
   } catch (error) {
     toast("Waypoint detection failed", error.message, "error");

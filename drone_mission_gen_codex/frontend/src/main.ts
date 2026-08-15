@@ -10,20 +10,39 @@ import maplibregl, {
 
 import { createDefaultState, FOREST_PRESET } from "./core/defaults";
 import { CAPTURE_PRESETS, recommendedCaptureMethod, recommendedPhotoIntervalSec } from "./core/capture";
+import { effectiveMissionDistanceLimitM } from "./core/distancePolicy";
 import type {
   Basemap,
+  CompatibilityProfile,
   MissionPlan,
   MissionState,
   PilotAcknowledgement,
   PlaceholderReport,
   Point,
   UiMode,
-  ValidationReport
+  ValidationReport,
+  WaypointDirectoryReport
 } from "./core/models";
 import { buildMission, missionToBackendSpec, segmentedMissionSetToBackendSpec } from "./core/mission";
+import {
+  acquisitionInputSignature,
+  formatCheckValue,
+  humanizeCheckName,
+  normalizeOptimizedMission,
+  withPilotReviewSettings
+} from "./core/acquisitionPlan";
 import { validateLocal } from "./core/validation";
 import { polygonAreaM2 } from "./core/geo";
-import { downloadJson, loadSavedState, readFile, readFileAsDataUrl, saveState } from "./storage";
+import {
+  clearAcquisitionPlan,
+  downloadJson,
+  loadSavedAcquisitionPlan,
+  loadSavedState,
+  readFile,
+  readFileAsDataUrl,
+  saveAcquisitionPlan,
+  saveState
+} from "./storage";
 import { styleFor } from "./mapStyle";
 import {
   draftLinesGeojson,
@@ -201,8 +220,39 @@ root.innerHTML = `
 // ============================================================ STATE
 
 let state: MissionState = loadSavedState();
-let mission: MissionPlan = buildMission(state, state.gridGenerated);
-let validation: ValidationReport = validateLocal(mission, state);
+let optimizedMission: MissionPlan | null = null;
+let acquisitionManifest: Record<string, any> | null = null;
+let acquisitionSourceSignature: string | null = null;
+const storedAcquisitionPlan = loadSavedAcquisitionPlan();
+if (storedAcquisitionPlan.status === "plan" && storedAcquisitionPlan.plan.signature === acquisitionInputSignature(state)) {
+  optimizedMission = storedAcquisitionPlan.plan.optimizedMission;
+  acquisitionManifest = storedAcquisitionPlan.plan.acquisitionManifest;
+  acquisitionSourceSignature = storedAcquisitionPlan.plan.signature;
+  showToast("Restored optimized acquisition plan.");
+} else if (storedAcquisitionPlan.status !== "none") {
+  clearAcquisitionPlan();
+  showToast(storedAcquisitionPlan.status === "plan"
+    ? "Saved optimized acquisition plan discarded: mission inputs changed since it was computed. Re-optimize to restore."
+    : "Saved optimized acquisition plan discarded: the stored record was unreadable.");
+}
+let mission: MissionPlan;
+let validation: ValidationReport;
+try {
+  mission = activeMission();
+  validation = validateLocal(mission, state);
+} catch (error) {
+  // A restored plan that the decoder accepted but validation cannot walk
+  // must not boot-loop the planner: discard it (fail closed) and fall back to
+  // the locally generated mission instead of crashing at module load.
+  if (!optimizedMission) throw error;
+  optimizedMission = null;
+  acquisitionManifest = null;
+  acquisitionSourceSignature = null;
+  clearAcquisitionPlan();
+  showToast("Saved optimized acquisition plan discarded: the stored record could not be validated.");
+  mission = activeMission();
+  validation = validateLocal(mission, state);
+}
 const undoStack: MissionState[] = [];
 const redoStack: MissionState[] = [];
 let simulator: MissionSimulator | null = null;
@@ -428,6 +478,30 @@ const sheet = new Sheet({
     recompute();
   },
   simulate: openSimulation,
+  optimizeAcquisition: () => openAcquisitionOptimizer(),
+  acquisitionSummary: () => acquisitionManifest ? {
+    level_count: acquisitionManifest.levels?.length ?? 0,
+    photograph_count: acquisitionManifest.estimate?.photograph_count ?? 0,
+    target_product_tier: acquisitionManifest.target_product_tier,
+    oblique_tie_count: acquisitionManifest.selected_design?.oblique_tie_count ?? 0,
+    flight_distance_m: acquisitionManifest.estimate?.flight_distance_m ?? 0
+  } : null,
+  downloadAcquisitionManifest: () => {
+    if (acquisitionManifest) downloadJson(`${state.settings.name}.acquisition-manifest.json`, acquisitionManifest);
+  },
+  discardAcquisitionPlan: () => {
+    // Operator escape named by the server's manifest refusals: fly the
+    // locally generated route without an acquisition claim. The flight
+    // parameters the plan applied stay as the operator sees them.
+    if (!optimizedMission && !acquisitionManifest) return;
+    pushUndo();
+    optimizedMission = null;
+    acquisitionManifest = null;
+    acquisitionSourceSignature = null;
+    clearAcquisitionPlan();
+    recompute();
+    showToast("Optimized acquisition plan discarded. The locally generated route is active; exports carry no acquisition manifest or evidence claim.");
+  },
   applyAltitude: applyAltitudeToGeometry,
   saveState: () => saveState(state)
 });
@@ -440,45 +514,53 @@ const onboarding = new Onboarding(state, {
   saveState: () => saveState(state)
 });
 
+function adoptWaypointEvidence(
+  report: WaypointDirectoryReport,
+  profile: CompatibilityProfile | null,
+  placeholder: PlaceholderReport | null
+): void {
+  state.waypointReport = report;
+  if (profile) state.profile = profile;
+  if (placeholder) {
+    state.placeholder = placeholder;
+    state.preflight.placeholder = true;
+    state.preflight.sameController = true;
+  }
+  if (profile?.camera) state.camera = { ...state.camera, ...profile.camera };
+  if (profile) {
+    state.settings.speed_mps = clampNumber(state.settings.speed_mps, profile.min_speed_mps, profile.max_speed_mps);
+    if (profile.action_support?.takePhoto && state.settings.capture_mode === "orthomosaic") {
+      state.settings.capture_method = "waypoint";
+      state.settings.trigger_mode = "waypoint";
+      state.settings.manual_interval_required = false;
+    } else if (!profile.action_support?.takePhoto) {
+      state.settings.capture_method = "interval";
+      state.settings.trigger_mode = "interval";
+      state.settings.manual_interval_required = true;
+    }
+  }
+  const limits = report.derived_limits ?? {};
+  if (Number.isFinite(Number(limits.gimbal_pitch_min_deg)) && Number.isFinite(Number(limits.gimbal_pitch_max_deg))) {
+    state.settings.gimbal_pitch_deg = clampNumber(
+      state.settings.gimbal_pitch_deg,
+      Number(limits.gimbal_pitch_min_deg),
+      Number(limits.gimbal_pitch_max_deg)
+    );
+  }
+  if (Array.isArray(limits.obstacle_avoidance_options) && limits.obstacle_avoidance_options.length) {
+    state.settings.obstacle_avoidance_source = "confirmed from imported DJI Fly capability files";
+  } else {
+    state.settings.obstacle_avoidance_source = "not found in imported DJI Fly capability files; user must verify in DJI Fly";
+    state.settings.obstacle_avoidance_encoded = false;
+    state.settings.obstacle_avoidance_confirmed = false;
+  }
+  if (state.settings.capture_mode === "orthomosaic") recomputePhotoInterval();
+}
+
 const waypointAnalyzer = new WaypointAnalyzer({
   onAnalyzed: (report, profile, placeholder) => {
     pushUndo();
-    state.waypointReport = report;
-    if (profile) state.profile = profile;
-    if (placeholder) {
-      state.placeholder = placeholder;
-      state.preflight.placeholder = true;
-      state.preflight.sameController = true;
-    }
-    if (profile?.camera) state.camera = { ...state.camera, ...profile.camera };
-    if (profile) {
-      state.settings.speed_mps = clampNumber(state.settings.speed_mps, profile.min_speed_mps, profile.max_speed_mps);
-      if (profile.action_support?.takePhoto && state.settings.capture_mode === "orthomosaic") {
-        state.settings.capture_method = "waypoint";
-        state.settings.trigger_mode = "waypoint";
-        state.settings.manual_interval_required = false;
-      } else if (!profile.action_support?.takePhoto) {
-        state.settings.capture_method = "interval";
-        state.settings.trigger_mode = "interval";
-        state.settings.manual_interval_required = true;
-      }
-    }
-    const limits = report.derived_limits ?? {};
-    if (Number.isFinite(Number(limits.gimbal_pitch_min_deg)) && Number.isFinite(Number(limits.gimbal_pitch_max_deg))) {
-      state.settings.gimbal_pitch_deg = clampNumber(
-        state.settings.gimbal_pitch_deg,
-        Number(limits.gimbal_pitch_min_deg),
-        Number(limits.gimbal_pitch_max_deg)
-      );
-    }
-    if (Array.isArray(limits.obstacle_avoidance_options) && limits.obstacle_avoidance_options.length) {
-      state.settings.obstacle_avoidance_source = "confirmed from imported DJI Fly capability files";
-    } else {
-      state.settings.obstacle_avoidance_source = "not found in imported DJI Fly capability files; user must verify in DJI Fly";
-      state.settings.obstacle_avoidance_encoded = false;
-      state.settings.obstacle_avoidance_confirmed = false;
-    }
-    if (state.settings.capture_mode === "orthomosaic") recomputePhotoInterval();
+    adoptWaypointEvidence(report, profile, placeholder);
     recompute();
     showToast(profile ? "Mini 5 Pro profile verified from waypoint folder." : "Waypoint folder analyzed.");
   }
@@ -516,7 +598,7 @@ function redo(): void {
 }
 
 function recomputeLight(): void {
-  mission = buildMission(state, state.gridGenerated);
+  mission = activeMission();
   validation = validateLocal(mission, state);
   refreshMapData();
   refreshCta();
@@ -524,10 +606,27 @@ function recomputeLight(): void {
 }
 
 function recompute(): void {
-  mission = buildMission(state, state.gridGenerated);
+  mission = activeMission();
   validation = validateLocal(mission, state);
   saveState(state);
   refreshAll();
+}
+
+function activeMission(): MissionPlan {
+  if (optimizedMission && acquisitionSourceSignature === acquisitionInputSignature(state)) {
+    // Pilot-review settings (obstacle avoidance acknowledgement, RTH, wind
+    // risk, ...) are not bound by the signature, so they are read live
+    // instead of from the applied snapshot.
+    return withPilotReviewSettings(optimizedMission, state.settings);
+  }
+  if (optimizedMission || acquisitionManifest) {
+    optimizedMission = null;
+    acquisitionManifest = null;
+    acquisitionSourceSignature = null;
+    clearAcquisitionPlan();
+    showToast("Optimized acquisition plan cleared — inputs changed. Re-optimize to restore.");
+  }
+  return buildMission(state, state.gridGenerated);
 }
 
 function refreshAll(): void {
@@ -549,6 +648,186 @@ function applyAltitudeToGeometry(): void {
   recompute();
 }
 
+function openAcquisitionOptimizer(): void {
+  if (state.polygon.length < 3) {
+    showToast("Draw an AOI polygon before optimizing acquisition geometry.");
+    return;
+  }
+  document.getElementById("acquisitionOptimizerOverlay")?.remove();
+  const currentGsd = mission.stats?.gsd_cm_px ?? 2.5;
+  const profileMax = state.profile?.max_regulatory_altitude_m ?? state.settings.max_regulatory_altitude_m;
+  const effectiveMax = Math.min(250, profileMax);
+  const overlay = document.createElement("div");
+  overlay.id = "acquisitionOptimizerOverlay";
+  overlay.className = "modalOverlay";
+  overlay.innerHTML = `
+    <div class="modalCard acquisitionOptimizerModal" role="dialog" aria-modal="true" aria-labelledby="acquisitionOptimizerTitle">
+      <div class="modalHeader">
+        <div>
+          <h2 id="acquisitionOptimizerTitle" class="modalTitle">Optimize evidence-driven acquisition</h2>
+          <p class="modalSubtitle">Searches camera networks from footprint, GSD, relief, matchability, ray diversity, boundary support, route cost, and target product claim. It does not assume 1+4+16 or fixed 60% overlap.</p>
+        </div>
+        <button class="modalClose" id="acquisitionOptimizerClose" aria-label="Close">x</button>
+      </div>
+      <div class="modalBody">
+        <div class="acquisitionFormGrid">
+          <label><span>Target product</span><select id="acquisitionTier">
+            <option value="survey">Survey</option>
+            <option value="reconnaissance">Reconnaissance</option>
+            <option value="qualified_fallback">Qualified fallback</option>
+          </select></label>
+          <label><span>Target GSD (cm/pixel)</span><input id="acquisitionGsd" type="number" min="0.1" max="100" step="0.1" value="${Number(currentGsd).toFixed(2)}" /></label>
+          <label><span>Operational maximum altitude (m)</span><input id="acquisitionMaxAltitude" type="number" min="5" max="${effectiveMax}" step="1" value="${effectiveMax}" /></label>
+          <label><span>Minimum altitude (m)</span><input id="acquisitionMinAltitude" type="number" min="1" max="${effectiveMax}" step="1" value="${state.profile?.min_altitude_m ?? 20}" /></label>
+          <label><span>Terrain relief (m)</span><input id="acquisitionTerrainRelief" type="number" min="0" max="500" step="1" value="0" /></label>
+          <label><span>Canopy/object relief (m)</span><input id="acquisitionCanopyRelief" type="number" min="0" max="250" step="1" value="20" /></label>
+          <label><span>Expected matchability</span><select id="acquisitionMatchability">
+            <option value="good">Good / distinctive</option>
+            <option value="medium" selected>Medium</option>
+            <option value="poor">Poor / repetitive canopy</option>
+          </select></label>
+          <label><span>Altitude reference</span><select id="acquisitionAltitudeReference">
+            <option value="above_takeoff">Above takeoff (relief-conservative)</option>
+          </select></label>
+          <label><span>Minimum clearance over highest relief (m)</span><input id="acquisitionClearance" type="number" min="2" max="200" step="1" value="15" /></label>
+          <label class="acquisitionCheckbox"><input id="acquisitionObliques" type="checkbox" checked /><span>Allow optimizer-selected oblique ties</span></label>
+        </div>
+        <div class="tinyHint strongHint">Generated flight altitudes are capped at ${effectiveMax.toFixed(0)} m here: the lower profile/operational limit wins, and 250 m is absolute. Relief inputs conservatively raise the above-takeoff clearance floor; they are not a terrain model. DSM-backed terrain following is not emitted by this exporter.</div>
+        <div id="acquisitionOptimizerResult" class="reportPlain compact"></div>
+        <div class="modalActions">
+          <button class="chipBtn" id="acquisitionOptimizerCancel">Cancel</button>
+          <button class="primaryCta compact" id="acquisitionOptimizerRun">Simulate and optimize</button>
+          <button class="primaryCta compact success" id="acquisitionOptimizerApply" hidden>Apply optimized route</button>
+        </div>
+      </div>
+    </div>
+  `;
+  document.body.appendChild(overlay);
+  const close = () => overlay.remove();
+  overlay.addEventListener("click", (event) => { if (event.target === overlay) close(); });
+  document.getElementById("acquisitionOptimizerClose")?.addEventListener("click", close);
+  document.getElementById("acquisitionOptimizerCancel")?.addEventListener("click", close);
+  let pending: { manifest: Record<string, any>; mission: any } | null = null;
+  const applyButton = () => document.getElementById("acquisitionOptimizerApply") as HTMLButtonElement | null;
+  document.getElementById("acquisitionOptimizerRun")?.addEventListener("click", async () => {
+    const button = document.getElementById("acquisitionOptimizerRun") as HTMLButtonElement;
+    const resultBox = document.getElementById("acquisitionOptimizerResult")!;
+    const value = (id: string) => Number((document.getElementById(id) as HTMLInputElement).value);
+    // A previous search's plan must not stay applicable while a new search
+    // runs or after it fails: only the plan shown in the result box is
+    // ever the one Apply installs.
+    pending = null;
+    const apply = applyButton();
+    if (apply) apply.hidden = true;
+    button.disabled = true;
+    button.textContent = "Searching camera networks…";
+    resultBox.innerHTML = "<p>Evaluating connected view graphs, per-cell rays, GSD support, boundary coverage, and flight cost.</p>";
+    try {
+      const response = await fetch("/api/acquisition/optimize", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: state.settings.name,
+          polygon: state.polygon,
+          camera: state.profile?.camera ?? state.camera,
+          target_product_tier: (document.getElementById("acquisitionTier") as HTMLSelectElement).value,
+          target_gsd_cm_px: value("acquisitionGsd"),
+          operational_min_altitude_m: value("acquisitionMinAltitude"),
+          operational_max_altitude_m: value("acquisitionMaxAltitude"),
+          terrain_relief_m: value("acquisitionTerrainRelief"),
+          canopy_relief_m: value("acquisitionCanopyRelief"),
+          minimum_clearance_m: value("acquisitionClearance"),
+          expected_matchability: (document.getElementById("acquisitionMatchability") as HTMLSelectElement).value,
+          altitude_reference: (document.getElementById("acquisitionAltitudeReference") as HTMLSelectElement).value,
+          allow_oblique_views: (document.getElementById("acquisitionObliques") as HTMLInputElement).checked,
+          speed_mps: state.settings.speed_mps,
+          capture_dwell_s: state.settings.hover_before_photo_sec,
+          capture_method: "waypoint",
+          preferred_heading_deg: state.settings.grid_angle_deg,
+          max_mission_distance_m: effectiveMissionDistanceLimitM(state.profile)
+        })
+      });
+      const result = await response.json().catch(() => ({} as any));
+      if (response.status === 401 || response.status === 403) {
+        // Authentication problem, not a geometric result: say so explicitly
+        // instead of reporting "No exportable plan".
+        resultBox.innerHTML = `<p><strong>Server authorization required.</strong> ${esc(String(result.error ?? "Pair this browser with the DroneStrata server."))} Open the paired DroneStrata URL in this browser, then run the optimization again. No camera-network search was performed.</p>`;
+        pending = null;
+        return;
+      }
+      if (!response.ok || !result.ok) {
+        const reasons = result.manifest?.reasons ?? [result.error ?? "No feasible camera network was found."];
+        const failed = result.manifest?.closest_attempts?.[0]?.checks?.filter((check: any) => !check.passed) ?? [];
+        resultBox.innerHTML = `<p><strong>No exportable plan.</strong> ${reasons.map((reason: string) => esc(reason)).join(" ")}</p>${failed.length ? `<ul>${failed.map((check: any) => `<li>${esc(humanizeCheckName(String(check.name)))}: ${formatCheckValue(check.observed)} observed; ${formatCheckValue(check.required)} required</li>`).join("")}</ul>` : ""}${result.manifest ? `<div class="modalActions"><button class="chipBtn" id="acquisitionInfeasibilityDownload">Download infeasibility record</button></div>` : ""}`;
+        if (result.manifest) {
+          document.getElementById("acquisitionInfeasibilityDownload")?.addEventListener("click", () => {
+            downloadJson(`${state.settings.name}.acquisition-infeasibility.json`, result.manifest);
+          });
+        }
+        pending = null;
+        return;
+      }
+      pending = result;
+      const manifest = result.manifest;
+      const coverage = manifest.acquisition_geometry_qa?.coverage ?? {};
+      const levels = Array.isArray(manifest.levels) ? manifest.levels : [];
+      const batterySegments = Number(manifest.estimate.battery_segments);
+      resultBox.innerHTML = `
+        <p><strong>${Number(manifest.estimate.photograph_count)} photos across ${levels.length} level${levels.length === 1 ? "" : "s"}.</strong> ${Number(manifest.estimate.flight_distance_m).toFixed(0)} m, ${Number(manifest.estimate.flight_time_min).toFixed(1)} min, ${batterySegments} battery segment${batterySegments === 1 ? "" : "s"}.</p>
+        <ul>${levels.map((level: any) => `<li>${esc(String(level.level_id))} ${esc(String(level.role ?? ""))}: ${Number(level.altitude_m).toFixed(0)} m, ${Math.round(100 * Number(level.forward_overlap))}%/${Math.round(100 * Number(level.side_overlap))}% forward/side overlap, heading ${Number(level.heading_deg).toFixed(0)}°, ${Number(level.planned_image_count)} photos</li>`).join("")}</ul>
+        <p>Fine measured geometry proxy ${(100 * Number(coverage.fine_geometry_authoritative_fraction ?? 0)).toFixed(1)}%; boundary two-view support ${(100 * Number(coverage.boundary_two_view_fraction ?? 0)).toFixed(1)}%; ${Number(manifest.parent_child_graph.global_view_graph.edge_count)} bounded match pairs.</p>
+        <p>${esc(String(manifest.decisions?.[0] ?? "Constraints passed."))}</p>
+      `;
+      const readyApply = applyButton();
+      if (readyApply) readyApply.hidden = false;
+    } catch (error) {
+      resultBox.textContent = `Optimization failed: ${(error as Error).message}`;
+      pending = null;
+    } finally {
+      button.disabled = false;
+      button.textContent = "Simulate and optimize";
+    }
+  });
+  document.getElementById("acquisitionOptimizerApply")?.addEventListener("click", () => {
+    if (!pending) return;
+    pushUndo();
+    acquisitionManifest = pending.manifest;
+    const settings = pending.mission?.settings ?? {};
+    state.settings.altitude_m = Number(settings.altitude_m ?? state.settings.altitude_m);
+    state.settings.frontal_overlap = Number(settings.frontal_overlap ?? state.settings.frontal_overlap);
+    state.settings.side_overlap = Number(settings.side_overlap ?? state.settings.side_overlap);
+    state.settings.grid_angle_deg = Number(settings.grid_angle_deg ?? state.settings.grid_angle_deg);
+    state.settings.photo_spacing_m = Number(pending.mission?.stats?.trigger_spacing_m ?? state.settings.photo_spacing_m);
+    state.settings.photo_action_strategy = String(settings.photo_action_strategy ?? state.settings.photo_action_strategy);
+    state.settings.capture_method = "waypoint";
+    state.settings.trigger_mode = "waypoint";
+    state.settings.manual_interval_required = false;
+    // The plan's RTH recommendation (its highest level, capped at the
+    // ceiling) becomes the operator-visible setting; RTH is pilot-review
+    // afterwards and no longer frozen in the applied snapshot.
+    if (typeof settings.rth_height_m === "number" && Number.isFinite(settings.rth_height_m) && settings.rth_height_m > 0) {
+      state.settings.rth_height_m = settings.rth_height_m;
+    }
+    state.gridGenerated = true;
+    const appliedMission = normalizeOptimizedMission(pending.mission, state, pending.manifest);
+    const appliedSignature = acquisitionInputSignature(state);
+    optimizedMission = appliedMission;
+    acquisitionSourceSignature = appliedSignature;
+    mission = withPilotReviewSettings(appliedMission, state.settings);
+    validation = validateLocal(mission, state);
+    saveState(state);
+    saveAcquisitionPlan({
+      optimizedMission: appliedMission,
+      acquisitionManifest: pending.manifest,
+      signature: appliedSignature
+    });
+    refreshAll();
+    fitMission();
+    close();
+    showToast(`Applied ${pending.manifest.estimate.photograph_count} evidence-optimized capture observations.`);
+  });
+}
+
 // ============================================================ CTA / HINT
 
 function hasGeometry(): boolean {
@@ -565,12 +844,98 @@ function exportReady(): boolean {
   return mission.waypoints.length > 0 && !hasBlockingIssue;
 }
 
+// Mirrors STRUCTURAL_EXPORT_CODES in mission_planner/validation.py: checks that
+// make a coherent KMZ impossible. Every other blocking check is a strong
+// recommendation the operator may override with a recorded reason.
+const STRUCTURAL_EXPORT_CODES = new Set([
+  "no-waypoints",
+  "nan-coordinate",
+  "coordinate-bounds",
+  "unsupported-height-mode",
+  "enum-invalid",
+  "payload-position-invalid",
+  "hover-before-photo-negative",
+  // Client-side analogs from core/validation.ts.
+  "nan-values",
+  "invalid-coordinate",
+  "too-few-waypoints",
+  "polygon-too-small",
+  "polygon-self-intersection"
+]);
+
+function blockingIssues() {
+  return validation.issues.filter((issue) =>
+    (issue.category ?? (issue.severity === "error" ? "blocking" : "pilot_review")) === "blocking"
+  );
+}
+
+function structuralBlockers() {
+  return blockingIssues().filter((issue) => STRUCTURAL_EXPORT_CODES.has(issue.code) || issue.code.startsWith("mission-set-"));
+}
+
+function overridableBlockers() {
+  return blockingIssues().filter((issue) => !STRUCTURAL_EXPORT_CODES.has(issue.code) && !issue.code.startsWith("mission-set-"));
+}
+
+function confirmOperatorOverride(
+  actionLabel: string,
+  issueList?: Array<{ code?: string; message: string; consequence?: string | null }>
+): Promise<string | null> {
+  const esc = (s: string): string =>
+    s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[c]!));
+  const issues = issueList ?? overridableBlockers();
+  return new Promise((resolve) => {
+    const overlay = document.createElement("div");
+    overlay.className = "modalOverlay";
+    overlay.innerHTML = `
+      <div class="modalCard" role="dialog" aria-modal="true" aria-labelledby="overrideTitle">
+        <div class="modalHeader">
+          <div>
+            <h2 id="overrideTitle" class="modalTitle">Blocking checks: proceed with a recorded override?</h2>
+            <p class="modalSubtitle">DroneStrata strongly recommends resolving these before you ${esc(actionLabel)}. You stay in command: you can proceed anyway, and your decision is recorded with the mission.</p>
+          </div>
+          <button class="modalClose" id="overrideCancelX" aria-label="Close">x</button>
+        </div>
+        <div class="modalBody">
+          <ul class="wizardCauses">
+            ${issues.map((issue) => `<li>${issue.code ? `<strong>${esc(issue.code)}</strong>: ` : ""}${esc(issue.message)}${issue.consequence ? `<br><em>${esc(issue.consequence)}</em>` : ""}</li>`).join("")}
+          </ul>
+          <label for="overrideReason"><strong>Why are you proceeding?</strong> (required, saved in the export audit)</label>
+          <textarea id="overrideReason" class="tutorialSearch" rows="3" style="width:100%;margin-top:6px;" placeholder="Example: survey site is private land with clearance; accepted longer mission"></textarea>
+          <div class="modalActions">
+            <button class="chipBtn" id="overrideCancel">Go back and resolve</button>
+            <button class="primaryCta compact danger" id="overrideConfirm">Proceed with recorded override</button>
+          </div>
+        </div>
+      </div>
+    `;
+    const close = (value: string | null): void => {
+      overlay.remove();
+      resolve(value);
+    };
+    overlay.addEventListener("click", (e) => { if (e.target === overlay) close(null); });
+    overlay.querySelector<HTMLButtonElement>("#overrideCancelX")?.addEventListener("click", () => close(null));
+    overlay.querySelector<HTMLButtonElement>("#overrideCancel")?.addEventListener("click", () => close(null));
+    overlay.querySelector<HTMLButtonElement>("#overrideConfirm")?.addEventListener("click", () => {
+      const reason = overlay.querySelector<HTMLTextAreaElement>("#overrideReason")?.value.trim() ?? "";
+      if (!reason) {
+        showToast("Enter a short reason; it is recorded with the overridden export.");
+        return;
+      }
+      close(reason);
+    });
+    document.body.appendChild(overlay);
+    overlay.querySelector<HTMLTextAreaElement>("#overrideReason")?.focus();
+  });
+}
+
 function refreshCta(): void {
   const wrap = document.getElementById("primaryCtaWrap")!;
   const spec = ctaForState({
     state,
     hasGeometry: hasGeometry(),
     exportReady: exportReady(),
+    exportOverridable: mission.waypoints.length > 0 && !structuralBlockers().length && overridableBlockers().length > 0,
     finishGeometry: () => drawing.finish(),
     cancelDrawing: () => drawing.cancel(),
     popLastVertex: () => drawing.popLastVertex(),
@@ -1139,51 +1504,85 @@ async function importPlaceholder(file: File): Promise<void> {
 }
 
 async function exportKmz(): Promise<void> {
-  if (!exportReady()) {
-    showToast(mission.waypoints.length ? "Resolve the blocking mission checks before exporting." : "Generate a flight path before exporting.");
+  if (!mission.waypoints.length) {
+    showToast("Generate a flight path before exporting.");
     return;
+  }
+  if (structuralBlockers().length) {
+    showToast("Fix the structural mission errors before exporting; they cannot be overridden.");
+    return;
+  }
+  let overrideReason: string | null = null;
+  if (overridableBlockers().length) {
+    overrideReason = await confirmOperatorOverride("export this mission");
+    if (overrideReason === null) return;
   }
   try {
     const segmentedPayload = segmentedMissionSetToBackendSpec(state, mission);
-    const packageOption = segmentedPayload ? "audit" : state.exportPackage;
+    const packageOption = segmentedPayload || acquisitionManifest ? "audit" : state.exportPackage;
     const query = packageOption === "kmz"
       ? ""
       : packageOption === "instructions"
         ? "?package=instructions"
         : "?package=audit";
-    const response = await fetch(`/api/export${query}`, {
+    const exportBody = (reason: string | null): string => JSON.stringify({
+      ...(segmentedPayload ? segmentedPayload : { mission: missionToBackendSpec(state, mission) }),
+      ...(acquisitionManifest ? { acquisition_manifest: acquisitionManifest } : {}),
+      user_acknowledgements: state.acknowledgements,
+      obstacle_avoidance: {
+        mode: state.settings.obstacle_avoidance_mode,
+        confirmed_in_dji_fly: state.settings.obstacle_avoidance_confirmed,
+        encoded_in_kmz: state.settings.obstacle_avoidance_encoded,
+        source: state.settings.obstacle_avoidance_source
+      },
+      pilot_authority_confirmed: state.pilotAuthorityConfirmed,
+      export_package: packageOption,
+      ...(reason ? { operator_override: { accepted: true, reason } } : {})
+    });
+    const send = (reason: string | null): Promise<Response> => fetch(`/api/export${query}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        ...(segmentedPayload ? segmentedPayload : { mission: missionToBackendSpec(state, mission) }),
-        user_acknowledgements: state.acknowledgements,
-        obstacle_avoidance: {
-          mode: state.settings.obstacle_avoidance_mode,
-          confirmed_in_dji_fly: state.settings.obstacle_avoidance_confirmed,
-          encoded_in_kmz: state.settings.obstacle_avoidance_encoded,
-          source: state.settings.obstacle_avoidance_source
-        },
-        pilot_authority_confirmed: state.pilotAuthorityConfirmed,
-        export_package: packageOption
-      })
+      body: exportBody(reason)
     });
+    let response = await send(overrideReason);
     if (!response.ok) {
-      const err = await response.json().catch(() => ({}));
-      showToast(`Export failed: ${err.error ?? "the KMZ could not be generated"}`);
-      return;
+      let err = await response.json().catch(() => ({})) as { error?: string; error_code?: string; evidence?: { overridable_codes?: string[]; messages?: string[] } };
+      // The server is the authority on validation. If it reports checks the local
+      // validator missed, offer the same recorded-override flow and retry once.
+      if (err.error_code === "flight.operator_override_required" && overrideReason === null) {
+        const serverIssues = err.evidence?.messages?.length
+          ? err.evidence.messages.map((message) => ({ message }))
+          : (err.evidence?.overridable_codes ?? []).map((code) => ({ code, message: "Blocking validation check reported by the server." }));
+        overrideReason = await confirmOperatorOverride("export this mission", serverIssues.length ? serverIssues : undefined);
+        if (overrideReason === null) return;
+        response = await send(overrideReason);
+        if (!response.ok) err = await response.json().catch(() => ({}));
+      }
+      if (!response.ok) {
+        showToast(`Export failed: ${err.error ?? "the KMZ could not be generated"}`);
+        return;
+      }
     }
     const blob = await response.blob();
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
+    // Name and toast follow the package that was actually requested: a
+    // manifest-forced audit package must never masquerade as a bare KMZ.
     a.download = segmentedPayload
       ? `${state.settings.name}.segmented-missions.zip`
-      : state.exportPackage === "kmz"
+      : packageOption === "kmz"
         ? `${state.settings.name}.kmz`
         : `${state.settings.name}.export.zip`;
     a.click();
     URL.revokeObjectURL(url);
-    showToast(segmentedPayload ? "Segmented mission package downloaded." : state.exportPackage === "kmz" ? "KMZ downloaded." : "Export package downloaded.");
+    showToast(segmentedPayload
+      ? "Segmented mission package downloaded."
+      : packageOption === "kmz"
+        ? "KMZ downloaded."
+        : acquisitionManifest
+          ? "Audit package downloaded (includes acquisition manifest)."
+          : "Export package downloaded.");
     showPostExportTutorial();
   } catch (err) {
     showToast(`Export failed: ${(err as Error).message}`);
@@ -1476,10 +1875,12 @@ function showMtpPathGuidance(rawPath: string): void {
 }
 
 function installPayload(): object {
+  const segmentedPayload = segmentedMissionSetToBackendSpec(state, mission);
   return {
     waypoint_root: state.installTool.waypointRoot,
     placeholder_selector: state.installTool.selectedPlaceholder || undefined,
-    mission: missionToBackendSpec(state, mission),
+    ...(segmentedPayload ?? { mission: missionToBackendSpec(state, mission) }),
+    ...(acquisitionManifest ? { acquisition_manifest: acquisitionManifest } : {}),
     user_acknowledgements: state.acknowledgements,
     obstacle_avoidance: {
       mode: state.settings.obstacle_avoidance_mode,
@@ -1500,16 +1901,64 @@ async function scanDjiFlyInstall(): Promise<void> {
       body: JSON.stringify({ waypoint_root: state.installTool.waypointRoot || undefined })
     });
     const report = await response.json();
+    const firstRoot = Array.isArray(report.roots) ? report.roots[0] : null;
+    const detectedMtpPath = typeof report.mtp_bridge?.mtp_path === "string" ? report.mtp_bridge.mtp_path : "";
+    const analysisRoot = (
+      typeof report.mtp_bridge?.mirror_wsl_path === "string"
+        ? report.mtp_bridge.mirror_wsl_path
+        : typeof firstRoot?.path === "string"
+          ? firstRoot.path
+          : ""
+    );
+    let waypointReport: WaypointDirectoryReport | null = null;
+    let analysisError = "";
+    if (analysisRoot) {
+      try {
+        const analysisResponse = await fetch("/api/waypoint/analyze", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ waypoint_root: analysisRoot, save_profile: true })
+        });
+        const analysis = await analysisResponse.json();
+        if (!analysisResponse.ok) {
+          throw new Error(analysis.error ?? `Waypoint analysis failed (HTTP ${analysisResponse.status}).`);
+        }
+        waypointReport = analysis as WaypointDirectoryReport;
+      } catch (err) {
+        analysisError = (err as Error).message;
+      }
+    }
     pushUndo();
     state.installTool.scanReport = report;
     state.installTool.dryRunReport = null;
     state.installTool.lastInstallReport = null;
-    const firstRoot = Array.isArray(report.roots) ? report.roots[0] : null;
-    if (firstRoot?.path && !state.installTool.waypointRoot) state.installTool.waypointRoot = firstRoot.path;
-    const selected = firstRoot?.selected_placeholder?.folder_name;
+    if (!state.installTool.waypointRoot) {
+      if (detectedMtpPath) state.installTool.waypointRoot = detectedMtpPath;
+      else if (firstRoot?.path) state.installTool.waypointRoot = firstRoot.path;
+    }
+    if (waypointReport) {
+      adoptWaypointEvidence(
+        waypointReport,
+        waypointReport.profile ?? null,
+        waypointReport.placeholder ?? null
+      );
+    }
+    const refreshedMission = activeMission();
+    const segmented = refreshedMission.settings.photo_action_strategy === "segmented_wpml_stop_and_shoot";
+    const selected = (
+      segmented ? firstRoot?.selected_companion_template : firstRoot?.selected_placeholder
+    )?.folder_name;
     if (selected && !state.installTool.selectedPlaceholder) state.installTool.selectedPlaceholder = selected;
     recompute();
-    showToast(firstRoot ? "DJI Fly waypoint folder found." : "No waypoint folder detected. Paste the path or connect/copy storage.");
+    showToast(
+      analysisError
+        ? `DJI Fly folder found, but controller-profile refresh failed: ${analysisError}`
+        : waypointReport?.profile
+          ? "DJI Fly folder found and Mini 5 Pro profile refreshed."
+          : firstRoot
+            ? "DJI Fly waypoint folder found."
+            : "No waypoint folder detected. Paste the path or connect/copy storage."
+    );
   } catch (err) {
     showToast(`Install scan failed: ${(err as Error).message}`);
   }
@@ -1517,16 +1966,26 @@ async function scanDjiFlyInstall(): Promise<void> {
 
 async function dryRunDjiFlyInstall(): Promise<void> {
   if (prepareInstallRootBeforeServerCall()) return;
-  if (!state.installTool.waypointRoot.trim()) {
-    showToast("Paste or detect the DJI Fly waypoint folder path first.");
-    return;
+  if (
+    !state.installTool.waypointRoot.trim()
+    || !state.installTool.scanReport
+    || !state.waypointReport
+    || !state.profile?.verified
+  ) {
+    await scanDjiFlyInstall();
+    if (!state.installTool.waypointRoot.trim()) {
+      showToast("No DJI Fly waypoint folder was found automatically. Connect the Android device in file-transfer mode or choose the folder.");
+      return;
+    }
   }
   if (!exportReady()) {
-    showToast(mission.waypoints.length ? "Resolve the blocking mission checks before installing." : "Generate a flight path before installing.");
-    return;
-  }
-  if (mission.settings.photo_action_strategy === "segmented_wpml_stop_and_shoot") {
-    showToast("Segmented automatic missions must be exported as a package and loaded into DJI Fly one part at a time.");
+    showToast(
+      !mission.waypoints.length
+        ? "Generate a flight path before installing."
+        : overridableBlockers().length && !structuralBlockers().length
+          ? "Automatic install into DJI Fly requires a clean mission. Use Export with the recorded override to download the KMZ, then load it in DJI Fly manually."
+          : "Resolve the blocking mission checks before installing."
+    );
     return;
   }
   try {
@@ -1541,7 +2000,10 @@ async function dryRunDjiFlyInstall(): Promise<void> {
     state.installTool.lastInstallReport = null;
     if (report.placeholder?.folder_name) state.installTool.selectedPlaceholder = report.placeholder.folder_name;
     recompute();
-    showToast(report.ok ? "Dry run ready. Review the planned backup and replace actions." : `Dry run needs attention: ${(report.errors ?? [report.error ?? "check the report"])[0]}`);
+    const readyMessage = report.install_mode === "add_mission_set"
+      ? `Import preview ready for ${report.planned_missions?.length ?? 0} new DJI missions.`
+      : "Dry run ready. Review the planned backup and replace actions.";
+    showToast(report.ok ? readyMessage : `Dry run needs attention: ${(report.errors ?? [report.error ?? "check the report"])[0]}`);
   } catch (err) {
     showToast(`Dry run failed: ${(err as Error).message}`);
   }
@@ -1550,15 +2012,17 @@ async function dryRunDjiFlyInstall(): Promise<void> {
 async function applyDjiFlyInstall(): Promise<void> {
   if (prepareInstallRootBeforeServerCall()) return;
   if (!state.installTool.waypointRoot.trim()) {
-    showToast("Paste or detect the DJI Fly waypoint folder path first.");
+    showToast("Prepare the automatic import first so DroneStrata can bind the detected Android waypoint folder.");
     return;
   }
   if (!exportReady()) {
-    showToast(mission.waypoints.length ? "Resolve the blocking mission checks before installing." : "Generate a flight path before installing.");
-    return;
-  }
-  if (mission.settings.photo_action_strategy === "segmented_wpml_stop_and_shoot") {
-    showToast("Segmented automatic missions must be exported as a package and loaded into DJI Fly one part at a time.");
+    showToast(
+      !mission.waypoints.length
+        ? "Generate a flight path before installing."
+        : overridableBlockers().length && !structuralBlockers().length
+          ? "Automatic install into DJI Fly requires a clean mission. Use Export with the recorded override to download the KMZ, then load it in DJI Fly manually."
+          : "Resolve the blocking mission checks before installing."
+    );
     return;
   }
   const preview = state.installTool.dryRunReport;
@@ -1587,7 +2051,9 @@ async function applyDjiFlyInstall(): Promise<void> {
     if (report.placeholder?.folder_name) state.installTool.selectedPlaceholder = report.placeholder.folder_name;
     recompute();
     if (report.ok) {
-      showToast("Mission installed and verified. Open DJI Fly and inspect it before flight.");
+      showToast(report.install_mode === "add_mission_set"
+        ? `${report.added_missions?.length ?? 0} mission parts added and verified. Open DJI Fly and inspect them before flight.`
+        : "Mission installed and verified. Open DJI Fly and inspect it before flight.");
     } else if (report.rolled_back) {
       showToast(`Install failed and rollback completed: ${report.error ?? "check report"}`);
     } else {
@@ -1601,6 +2067,9 @@ async function applyDjiFlyInstall(): Promise<void> {
 function showPostExportTutorial(): void {
   const existing = document.getElementById("postExportModal");
   if (existing) existing.remove();
+  const segmented = mission.settings.photo_action_strategy === "segmented_wpml_stop_and_shoot";
+  const segmentedSet = segmentedMissionSetToBackendSpec(state, mission) as any;
+  const segmentCount = Number(segmentedSet?.mission_set?.segment_count ?? 1);
   const modal = document.createElement("div");
   modal.id = "postExportModal";
   modal.className = "postExportModal";
@@ -1608,7 +2077,9 @@ function showPostExportTutorial(): void {
     <div class="postExportPanel" role="dialog" aria-modal="true" aria-labelledby="postExportTitle">
       <button class="closeBtn" id="postExportClose" aria-label="Close">✕</button>
       <h2 id="postExportTitle">How to load this mission in DJI Fly</h2>
-      <p>Use the downloaded package as an audit trail. Replace only the placeholder KMZ you backed up, then inspect the mission in DJI Fly before flight.</p>
+      <p>${segmented
+        ? `Keep the downloaded package as the aggregate audit trail. Use DroneStrata's automatic importer to add all ${segmentCount} numbered DJI mission entries, then inspect them in DJI Fly.`
+        : "Use the downloaded package as an audit trail. Replace only the placeholder KMZ you backed up, then inspect the mission in DJI Fly before flight."}</p>
       ${state.settings.capture_method === "interval" ? `<p class="tinyHint"><strong>Photo capture note:</strong> this KMZ does not press the shutter. Set DJI Fly interval shooting to ${state.settings.photo_interval_sec.toFixed(1)} s, confirm storage/free space, start interval shooting, then start the waypoint mission.</p>` : ""}
       ${state.settings.capture_method === "waypoint" ? `<p class="tinyHint"><strong>Automatic photo note:</strong> this KMZ contains WPML Take Photo action groups. Inspect them in DJI Fly and confirm camera mode, storage target, free space, and every Take Photo action before flight.</p>` : ""}
       <div class="tutorialTabs">
@@ -1617,12 +2088,17 @@ function showPostExportTutorial(): void {
         <button class="miniChip" data-modal-tab="phone">phone/tablet DJI Fly</button>
       </div>
       <div class="tutorialPanel" data-modal-panel="usb">
-        <ol>
+        ${segmented ? `<ol>
+          <li>Keep the Android device unlocked and connected in file-transfer mode.</li>
+          <li>In the planner, click <strong>Prepare automatic import</strong>; DroneStrata searches for <code>Android/data/dji.go.v5/files/waypoint</code>.</li>
+          <li>Review the dry run, then add all ${segmentCount} fresh mission entries.</li>
+          <li>Reopen DJI Fly and verify every numbered part before flying them in order.</li>
+        </ol>` : `<ol>
           <li>Create and save a small temporary waypoint mission in DJI Fly.</li>
           <li>Connect the controller/device by USB and open <code>Android/data/dji.go.v5/files/waypoint</code>.</li>
           <li>Find the newest random-ID mission folder, back up the original KMZ, rename the generated KMZ to match, and replace only that KMZ.</li>
           <li>Reopen DJI Fly, load the saved waypoint mission, and verify the preview updates.</li>
-        </ol>
+        </ol>`}
       </div>
       <div class="tutorialPanel" data-modal-panel="microsd" hidden>
         <ol>
@@ -1643,6 +2119,7 @@ function showPostExportTutorial(): void {
           state.settings.capture_method === "interval" ? `Set DJI Fly interval shooting to ${state.settings.photo_interval_sec.toFixed(1)} s and start it before the waypoint mission.` : "Confirm every automatic Take Photo action in DJI Fly preview.",
           "Check camera storage target and free space.",
           "Check obstacle avoidance, RTH, battery, and route preview.",
+          ...(segmented ? ["Confirm the numbered parts are complete and fly them in order, retaining boundary-overlap photos."] : []),
           "Fly the first operational run conservatively with manual abort available."
         ].map((item, index) => `<label><input type="checkbox" data-post-check="${index}" /> <span>${esc(item)}</span></label>`).join("")}
       </div>

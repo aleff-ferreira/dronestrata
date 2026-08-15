@@ -343,51 +343,91 @@ def test_pinhole_closure_declines_when_speckle_is_fragmentation() -> None:
     assert np.array_equal(valid, before)
 
 
-def test_occlusion_relaxed_fill_uses_real_candidates_with_provenance() -> None:
+def test_zbuffer_rejected_candidates_are_evidence_not_publication() -> None:
     import numpy as np
 
     ortho = _ortho()
     h, w = 40, 40
-    rgb = np.zeros((h, w, 3), np.float32)
-    ids = np.full((h, w), -1, np.int16)
-    weights = np.zeros((h, w), np.float32)
     valid = np.zeros((h, w), bool)
     valid[:, :36] = True                 # a 4-column strict-visibility hole
     expected = np.ones((h, w), bool)
-    occ_rgb = np.full((h, w, 3), 120.0, np.float32)
     occ_w = np.zeros((h, w), np.float32)
-    occ_w[:, 36] = 0.4                   # real candidates for one column (2.5%)
-    occ_id = np.full((h, w), 7, np.int16)
-    occ_filled = np.zeros((h, w), bool)
-    evidence = ortho.apply_occlusion_relaxed_fill(
-        rgb, ids, weights, valid, occ_rgb, occ_w, occ_id, occ_filled,
-        expected, height=h, width=w, tile_rows=16,
+    occ_w[:, 36] = 0.4                   # hidden-ray candidates for one column
+    before = valid.copy()
+    evidence = ortho.audit_occlusion_candidates(
+        valid,
+        occ_w,
+        expected,
+        height=h,
+        width=w,
+        tile_rows=16,
     )
-    assert evidence["status"] == "filled"
-    assert evidence["filled_px"] == 40
-    assert valid[:, 36].all() and occ_filled[:, 36].all()
-    assert (ids[:, 36] == 7).all()
-    assert not valid[:, 37:].any()      # no candidate -> honest nodata stays
-    assert not occ_filled[:, :36].any() # strict pixels never re-tagged
+    assert evidence["status"] == "withheld_hidden_rays"
+    assert evidence["candidate_px"] == 40
+    assert evidence["filled_px"] == 0
+    assert np.array_equal(valid, before)
 
 
-def test_occlusion_relaxed_fill_declines_capture_deficits() -> None:
+def test_hidden_ray_audit_reports_large_deficit_without_filling() -> None:
     import numpy as np
 
     ortho = _ortho()
     h, w = 20, 20
-    valid = np.zeros((h, w), bool)   # nothing rendered: 100% candidates
+    valid = np.zeros((h, w), bool)
     expected = np.ones((h, w), bool)
     occ_w = np.full((h, w), 0.3, np.float32)
-    occ_filled = np.zeros((h, w), bool)
-    evidence = ortho.apply_occlusion_relaxed_fill(
-        np.zeros((h, w, 3), np.float32),
-        np.full((h, w), -1, np.int16), np.zeros((h, w), np.float32), valid,
-        np.zeros((h, w, 3), np.float32), occ_w, np.full((h, w), 3, np.int16),
-        occ_filled, expected, height=h, width=w, tile_rows=8,
+    evidence = ortho.audit_occlusion_candidates(
+        valid,
+        occ_w,
+        expected,
+        height=h,
+        width=w,
+        tile_rows=8,
     )
-    assert evidence["status"] == "declined_fraction_bound"
-    assert not valid.any() and not occ_filled.any()
+    assert evidence["status"] == "withheld_hidden_rays"
+    assert evidence["candidate_px"] == h * w
+    assert evidence["candidate_fraction_of_expected"] == pytest.approx(1.0)
+    assert evidence["filled_px"] == 0
+
+
+def test_occlusion_candidate_audit_is_independent_of_processing_row_boundaries() -> None:
+    import numpy as np
+
+    ortho = _ortho()
+    height, width = 23, 19
+    expected = np.ones((height, width), dtype=bool)
+    candidate = np.zeros((height, width), dtype=np.float32)
+    candidate[5:10, 7:10] = 0.4  # crosses both 7-row and 8-row partitions
+    candidate[16:18, 2:5] = 0.5
+
+    def audit(tile_rows: int):
+        valid = np.ones((height, width), dtype=bool)
+        valid[candidate > 0] = False
+        evidence = ortho.audit_occlusion_candidates(
+            valid,
+            candidate,
+            expected,
+            height=height,
+            width=width,
+            tile_rows=tile_rows,
+        )
+        return valid, evidence
+
+    first_valid, first_evidence = audit(7)
+    second_valid, second_evidence = audit(8)
+    assert np.array_equal(first_valid, second_valid)
+    assert first_evidence == second_evidence
+
+
+def test_hidden_ray_rgb_cannot_enter_the_publication_renderer() -> None:
+    ortho = _ortho()
+    source = Path(ortho.__file__).read_text()
+
+    assert "occ_rgb" not in source
+    assert "apply_occlusion_relaxed_fill" not in source
+    assert '"occlusion_relaxed_fill"] = {' in source
+    assert '"status": "disabled"' in source
+    assert "occlusion_candidate_best_id.tif" in source
 
 
 def _vm_rss_mib() -> int:
@@ -472,6 +512,304 @@ def test_nan_median_filter_matches_naive_reference() -> None:
         assert fast[row, col] == pytest.approx(float(np.nanmedian(window)), rel=1e-5)
 
 
+def test_all_occluded_processing_window_retains_recovery_candidates() -> None:
+    import numpy as np
+
+    ortho = _ortho()
+    projected = np.ones((6, 8), dtype=bool)
+    source_x = np.tile(np.arange(8, dtype=np.float32), (6, 1))
+    source_y = np.tile(np.arange(6, dtype=np.float32)[:, None], (1, 8))
+    camera_depth = np.full((6, 8), 20.0, dtype=np.float32)
+    z_buffer = np.full(6 * 8, 10.0, dtype=np.float32)
+
+    strict, occluded = ortho.classify_projected_visibility(
+        projected,
+        source_x,
+        source_y,
+        camera_depth,
+        z_buffer,
+        visibility_bin=1,
+        grid_width=8,
+        grid_height=6,
+        tolerance_m=1.0,
+    )
+
+    assert not strict.any()
+    assert np.array_equal(occluded, projected)
+
+
+def test_confidence_summary_cannot_exceed_its_declared_scale() -> None:
+    import numpy as np
+
+    ortho = _ortho()
+    histogram = np.zeros(101, dtype=np.int64)
+    histogram[20] = 2
+    histogram[80] = 2
+
+    summary = ortho.summarize_confidence_histogram(
+        histogram,
+        value_sum=200,
+        value_count=4,
+        low_confidence_count=2,
+        measured_surface_count=2,
+        pdal_neighborhood_count=1,
+        bounded_fill_count=1,
+    )
+
+    assert summary["mean"] == 50.0
+    assert summary["valid_pixel_count"] == 4
+    assert summary["measured_dsm_fraction"] == 0.5
+    assert summary["pdal_neighborhood_fallback_fraction"] == 0.25
+    assert summary["bounded_fill_fraction"] == 0.25
+    assert 0 <= summary["low_confidence_fraction"] <= 1
+    with pytest.raises(ValueError, match="valid-pixel count disagree"):
+        ortho.summarize_confidence_histogram(
+            histogram,
+            value_sum=200,
+            value_count=1,
+            low_confidence_count=1,
+            measured_surface_count=1,
+            bounded_fill_count=0,
+        )
+
+
+def test_winner_provenance_projects_in_local_frame_and_publishes_global_grid(
+    tmp_path: Path,
+) -> None:
+    import numpy as np
+
+    ortho = _ortho()
+    local_grid = (0.0, 1.0, 0.0, 2.0, 0.0, -1.0)
+    global_grid = (500000.0, 1.0, 0.0, 9300000.0, 0.0, -1.0)
+
+    working_x, working_y, surface_x, surface_y = ortho._winner_projection_axes(
+        width=2,
+        row0=0,
+        row1=2,
+        working_ortho_geotransform=local_grid,
+        surface_geotransform=local_grid,
+    )
+
+    assert np.array_equal(working_x, np.array([0.5, 1.5]))
+    assert np.array_equal(working_y, np.array([1.5, 0.5]))
+    # GDAL transforms describe pixel edges. The first two world-coordinate
+    # centres therefore sample array indices 0 and 1, not 0.5 and 1.5.
+    assert np.array_equal(surface_x, np.array([0.0, 1.0]))
+    assert np.array_equal(surface_y, np.array([0.0, 1.0]))
+    # The global transform belongs only on the output dataset; it must not
+    # enter pose projection or source coordinates.
+    assert working_x[0] != global_grid[0] + 0.5
+    assert ortho._sparse_error_millipixels(None) is None
+    assert ortho._sparse_error_millipixels(float("nan")) is None
+    assert ortho._sparse_error_millipixels(1.1074) == 1107
+
+
+def test_winner_warp_jacobian_detects_local_fold_without_crossing_seams() -> None:
+    import numpy as np
+
+    ortho = _ortho()
+    encoded_u = np.tile(np.array([0, 8, 0], dtype=np.uint16), (3, 1))
+    encoded_v = np.tile(
+        np.array([0, 8, 16], dtype=np.uint16)[:, None], (1, 3)
+    )
+    winner = np.ones((3, 3), dtype=np.int16)
+    valid = np.ones((3, 3), dtype=bool)
+
+    determinant, stretch, measurable = ortho._winner_warp_jacobian(
+        encoded_u,
+        encoded_v,
+        winner,
+        valid,
+        write_rows=2,
+    )
+
+    assert determinant[0, 0] == pytest.approx(1.0)
+    assert determinant[0, 1] == pytest.approx(-1.0)
+    assert stretch[0, 1] == pytest.approx(1.0)
+    assert measurable.sum() == 4
+
+    winner[:, 2] = 2
+    determinant, _, measurable = ortho._winner_warp_jacobian(
+        encoded_u,
+        encoded_v,
+        winner,
+        valid,
+        write_rows=2,
+    )
+    assert not measurable[:, 1].any()
+    assert np.all(determinant[:, 1] == -9999.0)
+
+
+def test_projection_surface_curvature_does_not_bridge_nodata() -> None:
+    import numpy as np
+
+    ortho = _ortho()
+    surface = np.zeros((5, 5), dtype=np.float32)
+    surface[2, 2] = 2.0
+    curvature = ortho._projection_surface_curvature(surface, 1.0)
+    assert curvature[2, 2] == pytest.approx(-8.0)
+    surface[2, 1] = np.nan
+    curvature = ortho._projection_surface_curvature(surface, 1.0)
+    assert np.isnan(curvature[2, 2])
+
+
+def test_distorted_relief_footprint_inverts_radial_camera_boundary() -> None:
+    import numpy as np
+
+    ortho = _ortho()
+    camera = {
+        "w": 101,
+        "h": 101,
+        "fx": 50.0,
+        "fy": 50.0,
+        "cx": 50.0,
+        "cy": 50.0,
+        "k1": -0.20,
+        "k2": 0.04,
+    }
+    image = {
+        "R": np.eye(3, dtype=np.float64),
+        "center": np.zeros(3, dtype=np.float64),
+    }
+
+    near = ortho.distorted_footprint_on_plane(image, camera, 10.0)
+    far = ortho.distorted_footprint_on_plane(image, camera, 20.0)
+
+    assert near is not None and far is not None
+    assert np.allclose(far, near * 2.0)
+    for point, expected_pixel in zip(
+        near,
+        ((0.0, 0.0), (101.0, 0.0), (101.0, 101.0), (0.0, 101.0)),
+    ):
+        normalized_x, normalized_y = point / 10.0
+        radius2 = normalized_x**2 + normalized_y**2
+        factor = 1.0 + camera["k1"] * radius2 + camera["k2"] * radius2**2
+        projected = (
+            camera["fx"] * normalized_x * factor + camera["cx"],
+            camera["fy"] * normalized_y * factor + camera["cy"],
+        )
+        assert projected == pytest.approx(expected_pixel, abs=1e-6)
+
+
+def test_relief_bounds_sample_the_complete_distorted_image_boundary() -> None:
+    import numpy as np
+
+    ortho = _ortho()
+    camera = {
+        "w": 101,
+        "h": 81,
+        "fx": 55.0,
+        "fy": 55.0,
+        "cx": 49.0,
+        "cy": 39.0,
+        "k1": -0.24,
+        "k2": 0.06,
+    }
+    image = {
+        "R": np.eye(3, dtype=np.float64),
+        "center": np.zeros(3, dtype=np.float64),
+    }
+
+    boundary = ortho.distorted_image_boundary_on_plane(
+        image,
+        camera,
+        12.0,
+        samples_per_edge=9,
+    )
+
+    assert boundary is not None
+    assert boundary.shape == (36, 2)
+    normalized = boundary / 12.0
+    radius2 = np.square(normalized).sum(axis=1)
+    factor = 1.0 + camera["k1"] * radius2 + camera["k2"] * radius2**2
+    projected_u = camera["fx"] * normalized[:, 0] * factor + camera["cx"]
+    projected_v = camera["fy"] * normalized[:, 1] * factor + camera["cy"]
+    on_source_boundary = (
+        np.isclose(projected_u, 0.0, atol=1e-6)
+        | np.isclose(projected_u, camera["w"], atol=1e-6)
+        | np.isclose(projected_v, 0.0, atol=1e-6)
+        | np.isclose(projected_v, camera["h"], atol=1e-6)
+    )
+    assert on_source_boundary.all()
+
+
+def test_rgba_export_keeps_valid_black_distinct_from_nodata() -> None:
+    import numpy as np
+
+    ortho = _ortho()
+    rgb = np.array(
+        [[[0, 0, 0], [250, 20, 10]], [[99, 88, 77], [300, -4, 32]]],
+        dtype=np.float32,
+    )
+    valid = np.array([[True, False], [False, True]])
+
+    encoded, alpha = ortho.encode_rgba_output_tile(rgb, valid)
+
+    assert encoded[0, 0].tolist() == [0, 0, 0]
+    assert alpha[0, 0] == 255
+    assert encoded[0, 1].tolist() == [0, 0, 0]
+    assert alpha[0, 1] == 0
+    assert encoded[1, 0].tolist() == [0, 0, 0]
+    assert alpha[1, 0] == 0
+    assert encoded[1, 1].tolist() == [255, 0, 32]
+    assert alpha[1, 1] == 255
+
+
+def test_published_pixels_must_match_their_cited_radiometric_observations() -> None:
+    import numpy as np
+
+    ortho = _ortho()
+    sampled = np.array([[10.0, 20.0, 30.0], [220.0, 120.0, 5.0]], dtype=np.float32)
+    gain = np.array([1.2, 0.8, 1.0], dtype=np.float32)
+    offset = np.array([2.0, -3.0, 0.0], dtype=np.float32)
+    published = np.clip(sampled * gain + offset, 0, 255).astype(np.uint8)
+
+    difference = ortho._published_observation_difference(
+        published,
+        sampled,
+        gain=gain,
+        offset=offset,
+    )
+    assert not difference.any()
+
+    wrong_source_citation = published.copy()
+    wrong_source_citation[0, 0] += 8
+    difference = ortho._published_observation_difference(
+        wrong_source_citation,
+        sampled,
+        gain=gain,
+        offset=offset,
+    )
+    assert difference[0, 0] == 8
+
+
+def test_seam_contrast_includes_vertical_and_processing_window_boundaries() -> None:
+    import numpy as np
+
+    ortho = _ortho()
+    rows, columns = np.indices((8, 8), dtype=np.float32)
+    gray = rows + columns
+    gray[4:] += 50.0
+    rgb = np.repeat(gray[:, :, None], 3, axis=2)
+    winner = np.ones((8, 8), dtype=np.int16)
+    winner[4:] = 2
+    valid = np.ones((8, 8), dtype=bool)
+
+    result = ortho.seam_contrast_metrics(
+        rgb,
+        winner,
+        valid,
+        tile_rows=4,
+    )
+
+    # The only source seam is vertical and lies exactly between two processing
+    # windows. Dropping the cross-window comparison would report no seam.
+    assert result["seam_boundary_comparison_count"] == 8
+    assert result["seam_boundary_gradient"] == pytest.approx(51.0)
+    assert result["interior_gradient"] == pytest.approx(1.0)
+    assert result["seam_visibility_ratio"] == pytest.approx(51.0)
+
+
 def test_mosaic_coherence_gates_are_wired() -> None:
     ortho = _ortho()
     source = Path(ortho.__file__).read_text()
@@ -484,43 +822,28 @@ def test_mosaic_coherence_gates_are_wired() -> None:
     assert '"fold_fraction"' in source
 
 
-def test_withhold_low_density_blocks_drops_weak_blocks_only():
-    from dronestrata.orthorectify import withhold_low_density_blocks
+def test_publication_renderer_has_no_whole_block_suppression() -> None:
+    ortho = _ortho()
+    source = Path(ortho.__file__).read_text()
+
+    assert "withhold_low_density_blocks" not in source
+    assert 'default="observed"' in source
+    assert '"coarse_block_suppression": "disabled"' in source
+
+
+def test_observed_qa_domain_cannot_exclude_missing_projection_surface() -> None:
     import numpy as np
 
+    ortho = _ortho()
+    projected = np.zeros((5, 7), dtype=np.uint8)
+    projected[:, :3] = 1
+    flat_overlap = np.zeros_like(projected)
+    flat_overlap[1:4, 1:6] = 2
 
-    height = width = 128
-    valid = np.zeros((height, width), dtype=bool)
-    overlap = np.zeros((height, width), dtype=np.uint8)
-    # Block grid is 32 px at this synthetic resolution (3.2 m / 0.1 m = 32).
-    # Block (0,0): dense — 100% rendered inside the two-view domain.
-    overlap[0:32, 0:32] = 2
-    valid[0:32, 0:32] = True
-    # Block (0,1): weak — only 40% rendered inside the two-view domain.
-    overlap[0:32, 32:64] = 2
-    valid[0:32, 32:45] = True
-    # Block (0,2): outside the two-view domain entirely — must be untouched.
-    valid[0:32, 64:96] = True
-    withheld = withhold_low_density_blocks(
-        valid, overlap, height=height, width=width, resolution_m=0.1
-    )
-    assert valid[0:32, 0:32].all(), "dense block must survive"
-    assert not valid[0:32, 32:64].any(), "weak block must be withheld"
-    assert valid[0:32, 64:96].all(), "blocks outside the overlap domain are not judged"
-    assert withheld == 32 * 13
+    expected = ortho.observed_qa_expected_domain(projected, flat_overlap)
 
-
-def test_withhold_low_density_blocks_keeps_borderline_density():
-    from dronestrata.orthorectify import withhold_low_density_blocks
-    import numpy as np
-
-
-    height = width = 64
-    valid = np.zeros((height, width), dtype=bool)
-    overlap = np.full((height, width), 2, dtype=np.uint8)
-    valid[:, :56] = True  # second 32-px block sits exactly at 24/32 = 0.75
-    withheld = withhold_low_density_blocks(
-        valid, overlap, height=height, width=width, resolution_m=0.1
-    )
-    assert withheld == 0
-    assert valid.sum() == 64 * 56
+    assert expected[:, :3].all()
+    # These cells have independent two-camera support but no DSM projection;
+    # they must remain in the QA denominator as unsupported interior.
+    assert expected[1:4, 3:6].all()
+    assert not expected[:, 6].any()

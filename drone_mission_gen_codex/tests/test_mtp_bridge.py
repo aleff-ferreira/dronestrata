@@ -64,7 +64,14 @@ def test_export_script_uses_verified_copy_and_fallback_insert():
     script = mtp_bridge._export_script()
 
     assert "WaitForMtpChildSize" in script
+    assert "WaitForMtpMissionStructure" in script
     assert "NewFallbackMissionInsert" in script
+    assert "CopyNewMissionSetEntry" in script
+    assert 'install_mode -eq "add_mission_set"' in script
+    assert "resumed_existing_folder" in script
+    assert "root_already_present" in script
+    assert "Exact sizes and SHA-256 hashes are checked after a fresh phone re-import." in script
+    assert "target mission identity already exists on phone" not in script
     assert "fallback_insert" in script
     assert "InvokeVerb" not in script
 
@@ -102,3 +109,59 @@ def test_phone_verification_accepts_fallback_insert_target(monkeypatch, tmp_path
         "shot_snap_present": True,
     }
     assert result["details"]["mode"] == "fallback_insert"
+
+
+def test_phone_verification_checks_every_added_mission_set_entry(monkeypatch, tmp_path):
+    phone_root = tmp_path / "phone_waypoint"
+    added = []
+    for index in range(1, 3):
+        mission_id = f"00000000-0000-4000-8000-00000000000{index}"
+        payload = f"segment-{index}".encode()
+        expected_hash = hashlib.sha256(payload).hexdigest()
+        folder = phone_root / mission_id
+        (folder / "image").mkdir(parents=True)
+        (folder / f"{mission_id}.kmz").write_bytes(payload)
+        (folder / "image" / "ShotSnap.json").write_text(
+            json.dumps(
+                {
+                    "POI_POINT": {},
+                    "WAY_POINT": {f"WP_PLANNED_{photo + 1:04d}.jpg": photo for photo in range(10)},
+                }
+            ),
+            encoding="utf-8",
+        )
+        (phone_root / f"{mission_id}.kmz").write_bytes(payload)
+        added.append(
+            {
+                "segment": index,
+                "mission_id": mission_id,
+                "kmz_name": f"{mission_id}.kmz",
+                "generated": {"sha256": expected_hash, "take_photo_count": 10},
+            }
+        )
+    bridge = WindowsMtpWaypointBridge(tmp_path)
+    monkeypatch.setattr(
+        bridge,
+        "import_waypoint",
+        lambda mtp_path, purpose: {
+            "ok": True,
+            "mirror_wsl_path": str(phone_root),
+            "mtp_path": mtp_path,
+            "purpose": purpose,
+        },
+    )
+
+    result = bridge.verify_phone_copy(
+        r"Este Computador\Phone\Internal storage\Android\data\dji.go.v5\files\waypoint",
+        {"install_mode": "add_mission_set", "added_missions": added},
+        {"install_mode": "add_mission_set"},
+    )
+
+    assert result["ok"] is True
+    assert result["details"]["mode"] == "mission_set_add"
+    assert result["details"]["segment_count"] == 2
+    assert all(result["checks"].values())
+    assert all(
+        segment["shot_snap_photo_count"] == 10
+        for segment in result["details"]["segments"]
+    )

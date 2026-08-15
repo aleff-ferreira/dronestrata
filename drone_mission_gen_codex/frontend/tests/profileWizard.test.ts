@@ -19,7 +19,7 @@ const VERIFIED_PROFILE = {
   max_speed_mps: 10,
   min_altitude_m: 20,
   max_regulatory_altitude_m: 120,
-  max_mission_distance_m: 5000,
+  max_mission_distance_m: 18000,
   nominal_flight_time_min: 24,
   min_battery_reserve_percent: 30,
   action_support: { takePhoto: false },

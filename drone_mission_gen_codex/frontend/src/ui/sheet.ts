@@ -1,4 +1,5 @@
 import { polygonAreaM2 } from "../core/geo";
+import { isEvidenceOptimizedMissionSource } from "../core/mission";
 import type { MissionPlan, MissionState, SheetPin, ValidationReport } from "../core/models";
 import {
   CAPTURE_PRESETS,
@@ -41,6 +42,10 @@ export interface SheetHost {
   setInstallRoot(path: string): void;
   setInstallPlaceholder(selector: string): void;
   simulate(): void;
+  optimizeAcquisition?(): void;
+  acquisitionSummary?(): Record<string, any> | null;
+  downloadAcquisitionManifest?(): void;
+  discardAcquisitionPlan?(): void;
   applyAltitude(): void;
   saveState(): void;
 }
@@ -329,12 +334,19 @@ export class Sheet {
 
   private captureSection(): string {
     const s = this.host.state.settings;
-    const stats = this.host.mission().stats;
+    const mission = this.host.mission();
+    const stats = mission.stats;
+    const evidenceOptimized = isEvidenceOptimizedMissionSource(mission.source);
     const camera = this.host.state.profile?.camera ?? this.host.state.camera;
-    const quality = captureQuality(this.host.state, camera);
+    const quality = captureQuality(this.host.state, camera, mission.source);
     const interval = recommendedPhotoIntervalSec(camera, this.host.state);
     const waypointVerified = waypointPhotoActionsVerified(this.host.state);
-    const strategy = photoActionStrategyForMission(this.host.mission(), this.host.state, camera);
+    const strategy = photoActionStrategyForMission(mission, this.host.state, camera);
+    const acquisition = this.host.acquisitionSummary?.() ?? null;
+    // The manifest photograph count is the applied plan's authoritative count.
+    const photoCount = evidenceOptimized && acquisition
+      ? Number(acquisition.photograph_count)
+      : stats?.estimated_image_count ?? 0;
     const segmentNote = strategy.key === "segmented_wpml_stop_and_shoot"
       ? `${strategy.segmentCount ?? 1} mission files, max ${strategy.segmentWaypointLimit ?? strategy.maxWaypoints} photo waypoints each`
       : null;
@@ -368,9 +380,20 @@ export class Sheet {
           `).join("")}
         </div>
         ${s.capture_mode === "orthomosaic" ? `
+          <div class="controlCard acquisitionOptimizerCard" data-card="acquisition-optimizer">
+            <div class="ctrlLabel">Evidence-driven acquisition</div>
+            <div class="ctrlValue">${acquisition ? `${Number(acquisition.level_count)} level${Number(acquisition.level_count) === 1 ? "" : "s"} · ${Number(acquisition.photograph_count)} photos` : "Optimize camera network"}</div>
+            <div class="ctrlHint">Searches altitude, overlap, headings, offsets, guard bands, and oblique ties under the 250 m hard ceiling. Requested product quality is never relaxed to make a sparse plan pass.</div>
+            <div class="vActions">
+              <button class="vBtn primary" id="optimizeAcquisitionBtn" ${this.host.state.polygon.length >= 3 ? "" : "disabled"}>${acquisition ? "Re-optimize" : "Optimize acquisition"}</button>
+              ${acquisition ? `<button class="vBtn" id="downloadAcquisitionManifestBtn">Download manifest</button>` : ""}
+              ${acquisition ? `<button class="vBtn" id="discardAcquisitionPlanBtn" title="Return to the locally generated route; the export then carries no acquisition manifest or evidence claim">Discard plan</button>` : ""}
+            </div>
+            ${acquisition ? `<div class="tinyHint strongHint">Target: ${escape(String(acquisition.target_product_tier).replaceAll("_", " "))}. Selected ${Number(acquisition.level_count)} level(s), ${Number(acquisition.oblique_tie_count)} oblique ties, ${Math.round(Number(acquisition.flight_distance_m))} m route. These are planning proxies; reconstruction QA still decides the delivered tier.</div>` : ""}
+          </div>
           <div class="capturePlanGrid">
             <div class="captureMetric"><span>Capture method</span><strong>${escape(methodLabel)}</strong></div>
-            <div class="captureMetric"><span>Photos</span><strong>${stats?.estimated_image_count ?? 0}</strong></div>
+            <div class="captureMetric"><span>Photos</span><strong>${photoCount}</strong></div>
             <div class="captureMetric"><span>Capture points</span><strong>${strategy.capturePointCount}</strong></div>
             ${segmentNote ? `<div class="captureMetric highlight"><span>DJI Fly package</span><strong>${escape(segmentNote)}</strong></div>` : ""}
             <div class="captureMetric"><span>GSD</span><strong>${fmt(stats?.gsd_cm_px, 2)} cm/px</strong></div>
@@ -378,12 +401,16 @@ export class Sheet {
             <div class="captureMetric"><span>Photo spacing</span><strong>${fmt(stats?.capture_spacing_m, 1, " m")}</strong></div>
             <div class="captureMetric"><span>Memory estimate</span><strong>${fmt(stats?.memory_estimate_mb, 0, " MB")}</strong></div>
           </div>
+          ${evidenceOptimized ? `
+          <div class="tinyHint strongHint">DJI Fly interval timer does not apply: the evidence-optimized plan uses stop-and-shoot waypoint capture actions.</div>
+          ` : `
           <div class="controlCard compactControl" data-card="photo-interval">
             <div class="ctrlLabel">DJI Fly interval timer</div>
             <div class="ctrlValue">${s.photo_interval_sec.toFixed(1)}<span class="unit">s</span></div>
             <div class="ctrlHint">Use this value in DJI Fly when interval shooting is selected.</div>
             <input type="range" min="1" max="10" step="0.5" value="${s.photo_interval_sec}" data-control="photo_interval_sec" />
           </div>
+          `}
           <div class="ctrlLabel">Take photos automatically</div>
           <div class="captureChoice">
             <button class="miniChip ${s.capture_method === "waypoint" ? "active" : ""}" data-issue-action="use-waypoint-capture" data-card-id="capture-section">Automatic WPML shutter actions</button>
@@ -681,16 +708,21 @@ export class Sheet {
   private installIntoDjiFlySection(): string {
     const tool = this.host.state.installTool;
     const segmented = this.host.mission().settings.photo_action_strategy === "segmented_wpml_stop_and_shoot";
+    const camera = this.host.state.profile?.camera ?? this.host.state.camera;
+    const segmentCount = photoActionStrategyForMission(this.host.mission(), this.host.state, camera).segmentCount ?? 1;
     const scan = tool.scanReport;
     const dry = tool.dryRunReport;
     const installed = tool.lastInstallReport;
     const roots = Array.isArray(scan?.roots) ? scan.roots : dry?.root ? [dry.root] : [];
     const activeRoot = roots.find((root: any) => root.path === tool.waypointRoot) ?? roots[0] ?? null;
     const missions = Array.isArray(activeRoot?.missions) ? activeRoot.missions : [];
-    const selected = tool.selectedPlaceholder || activeRoot?.selected_placeholder?.folder_name || "";
+    const selected = tool.selectedPlaceholder || (
+      segmented ? activeRoot?.selected_companion_template?.folder_name : activeRoot?.selected_placeholder?.folder_name
+    ) || "";
     const expiresAt = typeof dry?.expires_at === "string" ? Date.parse(dry.expires_at) : Number.NaN;
     const previewReady = Boolean(dry?.ok && dry?.plan_id && Number.isFinite(expiresAt) && expiresAt > Date.now());
     const rollbackSupported = dry?.rollback_supported === true;
+    const canPrepareImport = this.host.mission().waypoints.length >= 2;
     const report = installed ?? dry ?? scan;
     const states = report?.states ?? {
       device_not_found: !activeRoot,
@@ -704,8 +736,8 @@ export class Sheet {
     const stateRows = [
       ["device_not_found", "Device not found", states.device_not_found ? "needs attention" : "ok"],
       ["waypoint_folder_found", "Waypoint folder found", states.waypoint_folder_found ? "ok" : "missing"],
-      ["placeholder_selected", "Placeholder selected", states.placeholder_selected ? "ok" : "missing"],
-      ["backup_created", "Backup created", states.backup_created ? "ok" : "pending"],
+      ["placeholder_selected", segmented ? "Mission folder structure ready" : "Placeholder selected", states.placeholder_selected ? "ok" : "missing"],
+      ["backup_created", segmented ? "Rollback receipt created" : "Backup created", states.backup_created ? "ok" : "pending"],
       ["mission_installed", "Mission installed", states.mission_installed ? "ok" : "pending"],
       ["verification_passed", "Verification passed", states.verification_passed ? "ok" : "pending"],
       ["manual_check_required", "Manual check required", states.manual_check_required ? "required" : "ok"]
@@ -716,8 +748,10 @@ export class Sheet {
       <div class="installTool" id="djiFlyInstallTool">
         <div class="installToolHead">
           <div>
-            <h4>Install generated mission into DJI Fly</h4>
-            <p>Transactional folder install: preview exact changes, back up when the connection supports it, preserve companion files, and verify the result.</p>
+            <h4>${segmented ? "Add the complete mission set to DJI Fly" : "Install generated mission into DJI Fly"}</h4>
+            <p>${segmented
+              ? "DroneStrata discovers the Android waypoint folder, reuses clean observed companion records when available (or creates the minimal mission structure), and verifies every fresh numbered KMZ."
+              : "Transactional folder install: preview exact changes, back up when the connection supports it, preserve companion files, and verify the result."}</p>
           </div>
           <span class="installBadge">${verification?.ok ? "Verified" : previewReady ? "Preview ready" : dry?.ok ? "Preview expired" : activeRoot ? "Folder found" : "Not connected"}</span>
         </div>
@@ -728,8 +762,8 @@ export class Sheet {
         <div class="installActions">
           <button class="chipBtn" id="browseInstallRootBtn">Browse server path</button>
           <button class="chipBtn" id="scanInstallBtn">Detect storage</button>
-          <button class="chipBtn" id="dryRunInstallBtn" ${this.host.exportReady() && !segmented ? "" : "disabled"}>Dry run</button>
-          <button class="primaryCta compact success" id="applyInstallBtn" ${this.host.exportReady() && states.placeholder_selected && previewReady && !segmented ? "" : "disabled"}>Apply verified plan</button>
+          <button class="chipBtn" id="dryRunInstallBtn" ${canPrepareImport ? "" : "disabled"}>Prepare automatic import</button>
+          <button class="primaryCta compact success" id="applyInstallBtn" ${this.host.exportReady() && states.placeholder_selected && previewReady ? "" : "disabled"}>${segmented ? `Add ${segmentCount} verified missions` : "Apply verified plan"}</button>
         </div>
         ${previewReady && !rollbackSupported ? `<p class="tinyHint strongHint warnText">This connection can verify the phone write but cannot create a restorable backup. Reconnect through a mounted filesystem to require rollback.</p>` : ""}
         <details class="installDetails remoteAccessHelp">
@@ -738,10 +772,10 @@ export class Sheet {
           <p>If Windows shows the phone only as <code>This PC\\Operator's phone\\Internal storage</code> or another Portable Device/MTP location, paste that path directly. DroneStrata will use the Windows MTP bridge when available: copy the phone waypoint folder into a staging path, run dry-run/apply there, copy changed mission files back to the phone, and verify the phone copy.</p>
           <p>Browser folder upload is useful for profile analysis, but it is a copied upload on the server; it is not the live phone folder for one-click install.</p>
         </details>
-        ${segmented ? `<p class="tinyHint strongHint">One-click placeholder replacement is disabled for segmented automatic capture. Export the mission set ZIP and load each numbered KMZ into DJI Fly separately.</p>` : ""}
+        ${segmented ? `<p class="tinyHint strongHint">The aggregate plan may exceed 200 photos; each generated DJI mission remains within the verified per-file waypoint limit. Boundary overlap preserves route continuity between numbered parts.</p>` : ""}
         ${missions.length ? `
           <label class="pathInputLabel">
-            <span>Placeholder mission</span>
+            <span>${segmented ? "Companion-file template (left untouched)" : "Placeholder mission"}</span>
             <select id="installPlaceholderSelect">
               ${missions.map((mission: any) => `
                 <option value="${escape(mission.folder_name)}" ${selected === mission.folder_name ? "selected" : ""}>
@@ -781,7 +815,18 @@ export class Sheet {
   }
 
   private loadMissionTutorial(): string {
-    const checklist = [
+    const segmented = this.host.mission().settings.photo_action_strategy === "segmented_wpml_stop_and_shoot";
+    const camera = this.host.state.profile?.camera ?? this.host.state.camera;
+    const segmentCount = photoActionStrategyForMission(this.host.mission(), this.host.state, camera).segmentCount ?? 1;
+    const checklist = segmented ? [
+      "Connect and unlock the Android device in file-transfer mode.",
+      "Use Prepare automatic import; DroneStrata discovers the DJI Fly waypoint folder.",
+      `Review the ${segmentCount} fresh mission IDs and apply the verified plan.`,
+      "Reopen DJI Fly and confirm every numbered mission part appears.",
+      "Fly the parts in numeric order and keep the overlap photos.",
+      "Check camera storage, free space, altitude, speed, gimbal, RTH, battery, and route.",
+      "Keep manual abort available for the first operational run."
+    ] : [
       "Create and save a small temporary waypoint mission in DJI Fly.",
       "Find Android/data/dji.go.v5/files/waypoint or use a zip/copy workflow if scoped storage hides it.",
       "Back up the original placeholder KMZ before replacing anything.",
@@ -801,15 +846,20 @@ export class Sheet {
           <button class="miniChip" data-tutorial-tab="phone">phone/tablet DJI Fly</button>
         </div>
         <div class="tutorialPanel" data-tutorial-panel="usb">
-          <div class="diagramBox">Illustration placeholder: controller connected by USB, waypoint folder open, placeholder KMZ backed up.</div>
+          <div class="diagramBox">${segmented ? "Android device connected by USB; DroneStrata discovers the waypoint folder and adds fresh numbered mission entries." : "Illustration placeholder: controller connected by USB, waypoint folder open, placeholder KMZ backed up."}</div>
           ${this.host.state.settings.capture_method === "interval" ? `<p class="tinyHint"><strong>Photo capture note:</strong> this KMZ does not press the shutter. Set DJI Fly interval shooting to ${this.host.state.settings.photo_interval_sec.toFixed(1)} s, confirm storage/free space, start interval shooting, then start the waypoint mission.</p>` : ""}
-          <ol>
+          ${segmented ? `<ol>
+            <li>Connect and unlock the Android device in file-transfer mode.</li>
+            <li>Click <strong>Prepare automatic import</strong>; no folder path is needed when the device is discoverable.</li>
+            <li>Review the fresh mission IDs, then click <strong>Add ${segmentCount} verified missions</strong>.</li>
+            <li>Reopen DJI Fly and inspect every numbered part before flight.</li>
+          </ol>` : `<ol>
             <li>Connect DJI RC 2 or the copied controller storage to this computer.</li>
             <li>Navigate to <code>Android/data/dji.go.v5/files/waypoint</code>.</li>
             <li>Find the newest random-ID mission folder and back up its KMZ.</li>
             <li>Rename the generated KMZ to the placeholder KMZ filename, then replace only that KMZ.</li>
             <li>Reopen DJI Fly and load the saved waypoint mission so the preview updates.</li>
-          </ol>
+          </ol>`}
         </div>
         <div class="tutorialPanel" data-tutorial-panel="microsd" hidden>
           <div class="diagramBox">Illustration placeholder: file manager copying a zipped waypoint directory and KMZ backup.</div>
@@ -831,7 +881,7 @@ export class Sheet {
         <div class="installChecklist">
           ${checklist.map((item, index) => `<label><input type="checkbox" data-load-check="${index}" /> <span>${escape(item)}</span></label>`).join("")}
         </div>
-        <p class="tinyHint">Recovery: if the waypoint folder is not visible, zip it on the controller/phone or copy it by USB. If DJI Fly still shows the old preview, open the saved mission again after replacing the KMZ.</p>
+        <p class="tinyHint">Recovery: if the waypoint folder is not visible, keep the device unlocked in file-transfer mode, or mount/copy the folder through USB. ${segmented ? "A filesystem import has a content-bound rollback receipt; Windows MTP is verified after copy but cannot promise atomic rollback." : "If DJI Fly still shows the old preview, open the saved mission again after replacing the KMZ."}</p>
       </details>
     `;
   }
@@ -952,6 +1002,9 @@ export class Sheet {
 
     document.getElementById("importPlaceholderBtn")?.addEventListener("click", () => this.host.importPlaceholder());
     document.getElementById("simulateBtnSheet")?.addEventListener("click", () => this.host.simulate());
+    document.getElementById("optimizeAcquisitionBtn")?.addEventListener("click", () => this.host.optimizeAcquisition?.());
+    document.getElementById("downloadAcquisitionManifestBtn")?.addEventListener("click", () => this.host.downloadAcquisitionManifest?.());
+    document.getElementById("discardAcquisitionPlanBtn")?.addEventListener("click", () => this.host.discardAcquisitionPlan?.());
     document.getElementById("exportBtnSheet")?.addEventListener("click", () => this.host.exportKmz());
     document.getElementById("capabilityProbeBtn")?.addEventListener("click", () => this.host.exportCapabilityProbe());
     document.getElementById("browseInstallRootBtn")?.addEventListener("click", () => this.host.browseInstallRoot());

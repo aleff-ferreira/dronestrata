@@ -45,5 +45,5 @@ def test_flyable_export_rejects_blocking_mission_errors() -> None:
     payload = demo_flight_payload()
     payload["waypoints"] = []
 
-    with pytest.raises(ValueError, match="blocking validation errors"):
+    with pytest.raises(ValueError, match="structural validation errors that cannot be overridden"):
         service.build_bundle_bytes(payload, package="kmz")

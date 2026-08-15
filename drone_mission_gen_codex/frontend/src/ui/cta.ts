@@ -19,6 +19,7 @@ export interface CtaContext {
   state: MissionState;
   hasGeometry: boolean;
   exportReady: boolean;
+  exportOverridable: boolean;
   finishGeometry: () => void;
   cancelDrawing: () => void;
   popLastVertex: () => void;
@@ -120,6 +121,20 @@ export function ctaForState(ctx: CtaContext): CtaSpec {
       kind: "success",
       action: ctx.exportKmz,
       secondary: [{ label: "Simulate", action: ctx.simulate }]
+    };
+  }
+
+  if (ctx.exportOverridable) {
+    return {
+      label: "Export with recorded override",
+      icon: "↧",
+      kind: "danger",
+      action: ctx.exportKmz,
+      secondary: [
+        { label: "Review checks", action: ctx.showValidation },
+        { label: "Simulate", action: ctx.simulate },
+        { label: "Edit area", action: ctx.enterEdit }
+      ]
     };
   }
 

@@ -23,6 +23,12 @@ from urllib.parse import parse_qs, urlparse
 
 from . import __version__
 from .capture_success import analyze_capture_folder
+from .acquisition import (
+    optimize_acquisition,
+    plan_adaptive_acquisition,
+    simulate_acquisition_ablation,
+    validate_acquisition_manifest,
+)
 from .dependency_doctor import (
     activate_tools_env,
     cancel_dependency_install,
@@ -33,7 +39,8 @@ from .dependency_doctor import (
     uninstall_dependency,
 )
 from .file_access import FileAccessService, parse_multipart_upload
-from .flight_package import FlightPackageService
+from .flight_package import FlightPackageService, OperatorOverrideRequired
+from mission_planner.distance_policy import effective_mission_distance_limit_m
 from .local_security import ServerSecurity
 from .operator_journey import ProjectLifecycle, readiness_cards, transition
 from .paths import LEGACY_MISSION_ROOT, LEGACY_PLANNER_WEB, OP_LOG_DIR, RUNTIME_ROOT, SUITE_WEB, WORKSPACE_ROOT
@@ -91,6 +98,31 @@ class OperatorDecisionRequired(ValueError):
         self.code = code
         self.evidence = evidence
 
+def _acquisition_request_from_profile(payload: Mapping[str, Any], profile: Any) -> dict[str, Any]:
+    """Merge an acquisition request with the loaded profile's authority.
+
+    Profile ceilings are force-assigned: a client-supplied value can never
+    raise the recorded profile altitude or mission-distance limit.
+    """
+
+    request = dict(payload)
+    if request.get("camera") is None and profile.camera is not None:
+        request["camera"] = profile.camera.to_json()
+    request["profile_max_altitude_m"] = profile.max_regulatory_altitude_m
+    request.setdefault("operational_min_altitude_m", profile.min_altitude_m)
+    request.setdefault("operational_max_altitude_m", profile.max_regulatory_altitude_m)
+    request.setdefault("nominal_flight_time_min", profile.nominal_flight_time_min)
+    request.setdefault("battery_reserve_fraction", profile.min_battery_reserve_percent / 100.0)
+    request.setdefault("max_waypoints_per_mission", profile.max_waypoints)
+    profile_distance_limit_m = effective_mission_distance_limit_m(profile)
+    request.setdefault("max_mission_distance_m", profile_distance_limit_m)
+    request["profile_max_mission_distance_m"] = profile_distance_limit_m
+    request["mission_distance_policy"] = dict(
+        profile.safety_support.get("mission_distance_policy") or {}
+    )
+    return request
+
+
 PRIMARY_ROUTES = {
     "GET": [
         "/api/session",
@@ -134,6 +166,10 @@ PRIMARY_ROUTES = {
         "/api/photos/subset",
         "/api/capture/analyze",
         "/api/capture/retake-export",
+        "/api/acquisition/optimize",
+        "/api/acquisition/simulate",
+        "/api/acquisition/adaptive",
+        "/api/acquisition/validate",
         "/api/map/command-plan",
         "/api/map/start",
         "/api/map/stop",
@@ -496,7 +532,13 @@ class DroneStrataHandler(BaseHTTPRequestHandler):
                 self._json(HTTPStatus.OK, FLIGHT.discover_waypoint_locations(payload.get("query")))
                 return
             if parsed.path == "/api/waypoint/analyze":
-                report = FLIGHT.waypoint_analyze(payload.get("files", []), save_verified_profile=bool(payload.get("save_profile")))
+                if payload.get("waypoint_root"):
+                    report = FLIGHT.waypoint_analyze_path(
+                        str(payload["waypoint_root"]),
+                        save_verified_profile=bool(payload.get("save_profile")),
+                    )
+                else:
+                    report = FLIGHT.waypoint_analyze(payload.get("files", []), save_verified_profile=bool(payload.get("save_profile")))
                 self._json(HTTPStatus.OK, report)
                 return
             if parsed.path == "/api/placeholder/import":
@@ -629,6 +671,46 @@ class DroneStrataHandler(BaseHTTPRequestHandler):
                     },
                 )
                 return
+            if parsed.path in {"/api/acquisition/optimize", "/api/acquisition/simulate"}:
+                request = _acquisition_request_from_profile(payload, FLIGHT.load_profile())
+                if "hardware_snapshot" not in request:
+                    request["hardware_snapshot"] = environment_summary().get("hardware") or {"status": "unavailable"}
+                if "component_readiness" not in request:
+                    dependency_report = dependency_status()
+                    selected_components = {
+                        str(item.get("name")): {
+                            "status": item.get("status"),
+                            "version": item.get("version"),
+                            "capability_probe": item.get("capability_probe"),
+                            "learned_recovery_probe": item.get("learned_recovery_probe"),
+                        }
+                        for item in dependency_report.get("checks") or []
+                        if isinstance(item, Mapping) and item.get("name") in {"colmap", "mm3d", "odm", "gdal", "pdal"}
+                    }
+                    request["component_readiness"] = {
+                        "recommended_engine": (dependency_report.get("engine_readiness") or {}).get("recommended_engine"),
+                        "components": selected_components,
+                    }
+                if parsed.path == "/api/acquisition/simulate":
+                    result = simulate_acquisition_ablation(request)
+                else:
+                    result = optimize_acquisition(request)
+                self._json(HTTPStatus.OK if result.get("ok") else HTTPStatus.UNPROCESSABLE_ENTITY, result)
+                return
+            if parsed.path == "/api/acquisition/adaptive":
+                result = plan_adaptive_acquisition(payload)
+                self._json(
+                    HTTPStatus.OK if result.get("ok") else HTTPStatus.UNPROCESSABLE_ENTITY,
+                    result,
+                )
+                return
+            if parsed.path == "/api/acquisition/validate":
+                manifest = payload.get("manifest", payload)
+                if not isinstance(manifest, Mapping):
+                    raise ValueError("An acquisition manifest object is required.")
+                result = validate_acquisition_manifest(manifest)
+                self._json(HTTPStatus.OK if result.get("ok") else HTTPStatus.UNPROCESSABLE_ENTITY, result)
+                return
             if parsed.path in {"/api/map/command-plan", "/api/micmac/plan"}:
                 photos_dir = str(payload.get("photos_dir") or payload.get("images_dir") or "")
                 inspection = inspect_photo_set(photos_dir)
@@ -709,7 +791,7 @@ class DroneStrataHandler(BaseHTTPRequestHandler):
                 self.log_message("request failed after response started: %s", exc)
                 return
             client_errors = (ValueError, KeyError, TypeError, json.JSONDecodeError)
-            if isinstance(exc, OperatorDecisionRequired):
+            if isinstance(exc, (OperatorDecisionRequired, OperatorOverrideRequired)):
                 self._json(
                     HTTPStatus.UNPROCESSABLE_ENTITY,
                     {
@@ -949,6 +1031,30 @@ class DroneStrataHandler(BaseHTTPRequestHandler):
         config_payload = dict(payload.get("config", payload))
         if payload.get("output_root") and "output_root" not in config_payload:
             config_payload["output_root"] = payload["output_root"]
+        if "acquisition_manifest" not in config_payload:
+            acquisition_manifest = (
+                payload.get("acquisition_manifest")
+                if "acquisition_manifest" in payload else None
+            )
+            if acquisition_manifest is None:
+                mission_reference = PROJECTS.snapshot().get("mission") or {}
+                if mission_reference.get("payload_id") and hasattr(FLIGHT, "get_planner_payload"):
+                    try:
+                        stored_mission = FLIGHT.get_planner_payload(
+                            mission_reference["payload_id"],
+                            sha256=mission_reference.get("sha256"),
+                        )
+                        stored_payload = stored_mission.get("payload") if stored_mission.get("ok") else None
+                        if isinstance(stored_payload, Mapping):
+                            acquisition_manifest = stored_payload.get("acquisition_manifest")
+                    except (OSError, ValueError):
+                        acquisition_manifest = None
+            if acquisition_manifest is not None:
+                config_payload["acquisition_manifest"] = (
+                    dict(acquisition_manifest)
+                    if isinstance(acquisition_manifest, Mapping)
+                    else acquisition_manifest
+                )
         config = config_from_payload(config_payload, inspection)
         reference_preflight = _map_georeference_preflight(config, inspection)
         if not reference_preflight["ok"]:
@@ -1119,8 +1225,31 @@ class DroneStrataHandler(BaseHTTPRequestHandler):
                 raise ValueError(str(stored.get("error") or "Stored mission identity did not match."))
         elif isinstance(request.get("mission"), dict):
             acknowledgements = self._operator_acknowledgements(request)
+            concrete_payload = {
+                "mission": request["mission"],
+                "user_acknowledgements": acknowledgements,
+            }
+            if "acquisition_manifest" in request:
+                concrete_payload["acquisition_manifest"] = request["acquisition_manifest"]
+            if isinstance(request.get("obstacle_avoidance"), Mapping):
+                concrete_payload["obstacle_avoidance"] = dict(request["obstacle_avoidance"])
             stored = self._store_mission_payload(
-                {"mission": request["mission"], "user_acknowledgements": acknowledgements},
+                concrete_payload,
+                acknowledgements,
+            )
+        elif isinstance(request.get("mission_set"), dict) and isinstance(request.get("mission_segments"), list):
+            acknowledgements = self._operator_acknowledgements(request)
+            stored = self._store_mission_payload(
+                {
+                    "mission_set": request["mission_set"],
+                    "mission_segments": request["mission_segments"],
+                    "user_acknowledgements": acknowledgements,
+                    "obstacle_avoidance": request.get("obstacle_avoidance") or {},
+                    **(
+                        {"acquisition_manifest": request["acquisition_manifest"]}
+                        if "acquisition_manifest" in request else {}
+                    ),
+                },
                 acknowledgements,
             )
         else:
@@ -1133,8 +1262,15 @@ class DroneStrataHandler(BaseHTTPRequestHandler):
         if not stored or not stored.get("ok") or not isinstance(stored.get("payload"), dict):
             raise ValueError("Choose or export the exact planner mission before loading DJI Fly.")
         mission_payload = dict(stored["payload"])
-        source = str((mission_payload.get("mission") or mission_payload).get("source") or "").lower()
-        if require_acknowledged_demo and "demo" in source:
+        if isinstance(mission_payload.get("mission_segments"), list):
+            sources = [
+                str(segment.get("source") or "").lower()
+                for segment in mission_payload["mission_segments"]
+                if isinstance(segment, dict)
+            ]
+        else:
+            sources = [str((mission_payload.get("mission") or mission_payload).get("source") or "").lower()]
+        if require_acknowledged_demo and any("demo" in source for source in sources):
             acknowledgement_value = self._operator_acknowledgements(request)
             acknowledgements = list(acknowledgement_value.values()) if isinstance(acknowledgement_value, dict) else acknowledgement_value
             mission_sha256 = str(stored.get("sha256") or expected_hash or "")
@@ -1400,6 +1536,7 @@ class DroneStrataHandler(BaseHTTPRequestHandler):
                 spatial_max_num_neighbors=config.gps_max_degree if use_graph_bounds else None,
                 min_registration_ratio=config.min_registration_ratio,
                 min_aoi_extent_ratio=config.min_aoi_extent_ratio,
+                ortho_resolution_m=resolve_colmap_ortho_resolution_m(config, inspection),
             )
             try:
                 checkpoint_identity = colmap_engine.post_dense_checkpoint_identity(previous_run_dir)

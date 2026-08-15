@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import json
+import io
 import os
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -87,6 +89,41 @@ def make_service(tmp_path: Path, profile: CompatibilityProfile | None = None) ->
     )
 
 
+def segmented_payload(photo_count: int = 201) -> dict:
+    settings = MissionSettings(
+        name="consumer_drone_large_map",
+        altitude_m=40,
+        speed_mps=4,
+        rth_height_m=60,
+        capture_mode="orthomosaic",
+        capture_method="waypoint",
+        trigger_mode="waypoint",
+        manual_interval_required=False,
+    )
+    points = [Point(0.0, index * 0.00001, 40) for index in range(photo_count)]
+    overlap = 2
+    chunks = [points[:190], points[188:]]
+    missions = []
+    for index, chunk in enumerate(chunks, start=1):
+        segment_settings = MissionSettings(**{**settings.to_json(), "name": f"{settings.name}_part_{index:02d}"})
+        mission = manual_waypoint_path(chunk, segment_settings)
+        for waypoint in mission.waypoints:
+            waypoint.photo = True
+        missions.append(mission)
+    return {
+        "mission_set": {
+            "type": "segmented_wpml_stop_and_shoot",
+            "original_mission_name": settings.name,
+            "segment_count": len(missions),
+            "segment_waypoint_limit": 190,
+            "segment_overlap": overlap,
+            "total_capture_waypoints": photo_count,
+            "total_executed_photo_actions": sum(len(mission.waypoints) for mission in missions),
+        },
+        "mission_segments": [mission.to_json() for mission in missions],
+    }
+
+
 def test_install_apply_and_rollback_restore_placeholder(tmp_path: Path) -> None:
     root = tmp_path / "waypoint"
     (root / "capability").mkdir(parents=True)
@@ -124,6 +161,145 @@ def test_install_apply_and_rollback_restore_placeholder(tmp_path: Path) -> None:
     assert second_apply["backup_dir"] != applied["backup_dir"]
 
 
+def test_large_photo_job_is_stored_and_added_as_multiple_dji_missions(tmp_path: Path) -> None:
+    root = tmp_path / "waypoint"
+    (root / "capability").mkdir(parents=True)
+    profile = fake_profile()
+    template = make_placeholder(root, profile)
+    template_hash = sha256_data((template / f"{template.name}.kmz").read_bytes())
+    service = make_service(tmp_path, profile)
+    payload = segmented_payload(201)
+
+    bundle, bundle_name, content_type = service.build_bundle_bytes(payload)
+    stored = service.store_planner_payload(payload)
+    reference = {"payload_id": stored["payload_id"], "sha256": stored["sha256"]}
+    preview = service.plan_install_transaction(root, reference, selector=template.name)
+    applied = service.apply_install_transaction(
+        root,
+        reference,
+        selector=template.name,
+        plan_id=preview["plan_id"],
+    )
+
+    assert stored["validation_ok"] is True
+    assert bundle_name.endswith(".segmented_mission_set.zip")
+    assert content_type == "application/zip"
+    with zipfile.ZipFile(io.BytesIO(bundle)) as archive:
+        assert sum(name.startswith("missions/") and name.endswith(".kmz") for name in archive.namelist()) == 2
+    assert stored["mission_summary"]["waypoint_count"] == 201
+    assert stored["mission_summary"]["segment_count"] == 2
+    assert preview["ok"] is True
+    assert preview["install_mode"] == "add_mission_set"
+    assert len(preview["planned_mission_ids"]) == 2
+    assert applied["ok"] is True
+    assert len(applied["added_missions"]) == 2
+    assert sha256_data((template / f"{template.name}.kmz").read_bytes()) == template_hash
+    assert all(len(segment["waypoints"]) <= 190 for segment in payload["mission_segments"])
+
+    rollback = service.rollback_install(root, applied["backup_dir"])
+
+    assert rollback["ok"] is True
+    assert rollback["rollback_verified"] is True
+    assert all(not (root / item["mission_id"]).exists() for item in applied["added_missions"])
+
+
+def test_large_photo_job_can_initialize_an_empty_waypoint_folder(tmp_path: Path) -> None:
+    root = tmp_path / "waypoint"
+    (root / "capability").mkdir(parents=True)
+    profile = fake_profile()
+    service = make_service(tmp_path, profile)
+    payload = segmented_payload(201)
+
+    preview = service.plan_install_transaction(root, payload)
+    applied = service.apply_install_transaction(
+        root,
+        payload,
+        plan_id=preview["plan_id"],
+    )
+
+    assert preview["ok"] is True
+    assert preview["template"] is None
+    assert applied["ok"] is True
+    assert len(applied["added_missions"]) == 2
+    assert all((root / item["mission_id"] / item["kmz_name"]).is_file() for item in applied["added_missions"])
+
+
+def test_mtp_addition_reconciles_timeout_and_resumes_missing_entries(tmp_path: Path) -> None:
+    service = make_service(tmp_path)
+
+    class FakeMtpBridge:
+        def __init__(self) -> None:
+            self.export_calls = 0
+            self.verify_calls = 0
+
+        def export_changed_files(self, mtp_path, mirror, result):
+            self.export_calls += 1
+            if self.export_calls == 1:
+                raise TimeoutError("Windows MTP size metadata stayed at zero")
+            return {
+                "ok": True,
+                "mode": "windows_mtp_bridge",
+                "install_mode": "add_mission_set",
+                "added_missions": [
+                    {
+                        "segment": 1,
+                        "resumed_existing_folder": True,
+                        "root_already_present": False,
+                        "ok": True,
+                    }
+                ],
+            }
+
+        def verify_phone_copy(self, mtp_path, result, exported):
+            self.verify_calls += 1
+            if self.verify_calls == 1:
+                return {
+                    "ok": False,
+                    "details": {"mode": "mission_set_add", "missing": ["segment_001.root_kmz"]},
+                }
+            return {
+                "ok": True,
+                "details": {"mode": "mission_set_add", "segment_count": 1},
+                "checks": {"segment_001": True},
+            }
+
+    class FakeLog:
+        def external_write(self, *args, **kwargs):
+            return None
+
+    bridge = FakeMtpBridge()
+    service.mtp_bridge = bridge
+    service.log = FakeLog()
+    result = service._export_apply_to_phone(
+        r"This PC\Phone\Internal storage\Android\data\dji.go.v5\files\waypoint",
+        "/staged/waypoint",
+        {
+            "ok": True,
+            "mode": "apply",
+            "install_mode": "add_mission_set",
+            "backup_dir": "/staged/receipt",
+            "added_missions": [{"segment": 1, "mission_id": "NEW", "kmz_name": "NEW.kmz"}],
+            "states": {
+                "mission_installed": True,
+                "verification_passed": True,
+                "backup_created": True,
+            },
+            "mtp_bridge": {"ok": True, "mode": "windows_mtp_bridge"},
+        },
+    )
+
+    assert result["ok"] is True
+    assert bridge.export_calls == 2
+    assert bridge.verify_calls == 2
+    assert result["mtp_bridge"]["phone_updated"] is True
+    assert result["mtp_bridge"]["export"]["ok"] is False
+    assert result["mtp_bridge"]["export_retry"]["ok"] is True
+    assert result["states"]["mission_installed"] is True
+    assert result["states"]["verification_passed"] is True
+    assert result["rollback_supported"] is False
+    assert any("reconciled" in warning for warning in result["warnings"])
+
+
 def test_install_dry_run_rejects_blocking_mission_errors_before_device_scan(tmp_path: Path) -> None:
     service = make_service(tmp_path)
     payload = demo_flight_payload()
@@ -156,6 +332,38 @@ def test_active_profile_is_copied_to_private_mutable_state_without_changing_seed
     assert seed.read_bytes() == seed_bytes
     assert load_profile(active).profile_name == "controller-derived"
     assert active.stat().st_mode & 0o077 == 0
+
+
+def test_active_mini5_profile_migrates_legacy_distance_once_and_preserves_later_lower_limit(tmp_path: Path) -> None:
+    active = tmp_path / "private" / "profiles" / "active.json"
+    active.parent.mkdir(parents=True)
+    legacy = fake_profile()
+    legacy.aircraft_name = "DJI Mini 5 Pro"
+    legacy.max_mission_distance_m = 5_000.0
+    legacy.safety_support = {"obstacle_avoidance_encoded_in_kmz": False}
+    save_profile(legacy, active)
+
+    service = FlightPackageService(
+        profile_path=active,
+        profile_seed_path=tmp_path / "unused-seed.json",
+        payload_store_dir=tmp_path / "payloads",
+        install_plan_dir=tmp_path / "plans",
+    )
+    migrated = service.load_profile(with_default_camera=False)
+    assert migrated.max_mission_distance_m == 18_000.0
+    assert migrated.safety_support["mission_distance_policy"]["equipment_ceiling_m"] == 18_000.0
+    assert migrated.safety_support["obstacle_avoidance_encoded_in_kmz"] is False
+    assert active.stat().st_mode & 0o077 == 0
+
+    migrated.max_mission_distance_m = 5_000.0
+    service._save_profile_atomic(migrated)
+    FlightPackageService(
+        profile_path=active,
+        profile_seed_path=tmp_path / "unused-seed.json",
+        payload_store_dir=tmp_path / "payloads-2",
+        install_plan_dir=tmp_path / "plans-2",
+    )
+    assert load_profile(active).max_mission_distance_m == 5_000.0
 
 
 def test_apply_rejects_mission_profile_and_placeholder_drift(tmp_path: Path) -> None:

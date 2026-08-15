@@ -1190,6 +1190,7 @@ def build_product_contract(
     overrides: Mapping[str, Any] | Iterable[Mapping[str, Any]] | None = None,
     run_id: str | None = None,
     tier_facts: Mapping[str, Any] | None = None,
+    acquisition_evidence: Mapping[str, Any] | None = None,
     require_utm: bool = True,
     require_dsm_nodata: bool = False,
     min_dsm_coverage: float = 0.995,
@@ -1340,6 +1341,12 @@ def build_product_contract(
         from .evidence.tiers import derive_product_tier
 
         contract["tier"] = derive_product_tier(**dict(tier_facts))
+    if acquisition_evidence is not None:
+        # Optional v1 extension: old consumers can ignore it, while new
+        # consumers receive a content-bound description of which acquisition
+        # levels actually supplied geometry and texture.  It cannot change
+        # acceptance; the unchanged QA failures above remain authoritative.
+        contract["acquisition_evidence"] = _json_copy(dict(acquisition_evidence))
     contract["state"] = _derive_state(contract)
     contract["valid"] = contract["state"] != "invalid"
     contract["publishable"] = contract["state"] == "accepted"
@@ -1592,6 +1599,83 @@ def gate_against_golden(
     return _json_copy(_merge_gate_failures(result, [], overrides, replace_codes=_GOLDEN_FAILURE_CODES))
 
 
+def _acquisition_dropout_issues(dropout: Any) -> list[dict[str, Any]]:
+    """Validate the recorded capture-registration dropout disclosure.
+
+    Dropout is tolerated by the evidence builder, so the product must carry the
+    exact shortfall: counts, the complete dropped filename list, and a fraction
+    that agrees with those counts.  An incoherent block is refused rather than
+    published, because it would understate how much of the bound acquisition
+    the product actually explains.
+    """
+
+    if not isinstance(dropout, Mapping):
+        return [_issue("contract.acquisition.registration_dropout", "Registration dropout disclosure must be an object")]
+    issues: list[dict[str, Any]] = []
+    counts: dict[str, int] = {}
+    for key in ("bound_image_count", "registered_image_count", "dropped_image_count"):
+        value = dropout.get(key)
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            issues.append(_issue(f"contract.acquisition.registration_dropout.{key}", f"Registration dropout has an invalid {key}"))
+        else:
+            counts[key] = value
+    fraction = dropout.get("dropped_fraction")
+    if (
+        not isinstance(fraction, (int, float))
+        or isinstance(fraction, bool)
+        or not math.isfinite(float(fraction))
+        or not 0.0 <= float(fraction) <= 1.0
+    ):
+        issues.append(
+            _issue("contract.acquisition.registration_dropout.dropped_fraction", "Registration dropout fraction is invalid")
+        )
+        fraction = None
+    filenames = dropout.get("dropped_filenames")
+    if not isinstance(filenames, list) or any(not isinstance(name, str) or not name for name in filenames):
+        issues.append(
+            _issue("contract.acquisition.registration_dropout.dropped_filenames", "Registration dropout filenames are invalid")
+        )
+        filenames = None
+    present = dropout.get("present")
+    if not isinstance(present, bool):
+        issues.append(_issue("contract.acquisition.registration_dropout.present", "Registration dropout has no explicit presence flag"))
+        present = None
+    if len(counts) == 3:
+        bound = counts["bound_image_count"]
+        dropped = counts["dropped_image_count"]
+        registered = counts["registered_image_count"]
+        expected_fraction = float(dropped) / float(bound) if bound else 0.0
+        if dropped > bound or registered + dropped != bound:
+            issues.append(
+                _issue(
+                    "contract.acquisition.registration_dropout.counts",
+                    "Registration dropout counts do not reconcile with the bound capture count",
+                )
+            )
+        elif fraction is not None and abs(float(fraction) - expected_fraction) > 1e-9:
+            issues.append(
+                _issue(
+                    "contract.acquisition.registration_dropout.dropped_fraction",
+                    "Registration dropout fraction disagrees with its recorded counts",
+                )
+            )
+        if filenames is not None and len(filenames) != dropped:
+            issues.append(
+                _issue(
+                    "contract.acquisition.registration_dropout.dropped_filenames",
+                    "Registration dropout must name every dropped capture",
+                )
+            )
+        if present is not None and present != (dropped > 0):
+            issues.append(
+                _issue(
+                    "contract.acquisition.registration_dropout.present",
+                    "Registration dropout presence flag conflicts with its counts",
+                )
+            )
+    return issues
+
+
 def validate_product_contract(contract: Mapping[str, Any]) -> list[dict[str, Any]]:
     """Validate an existing manifest without touching its referenced files."""
 
@@ -1620,6 +1704,47 @@ def validate_product_contract(contract: Mapping[str, Any]) -> list[dict[str, Any
         digest = artifact.get("content_sha256")
         if artifact.get("valid") and not _HEX_SHA256.fullmatch(str(digest or "")):
             issues.append(_issue(f"contract.artifact.{kind}.digest", f"Valid {kind} artifact has no content hash"))
+    acquisition = contract.get("acquisition_evidence")
+    if acquisition is not None:
+        if not isinstance(acquisition, Mapping) or acquisition.get("schema") != "dronestrata.product-acquisition-evidence/v1":
+            issues.append(_issue("contract.acquisition.schema", "Product acquisition evidence has an unsupported schema"))
+        else:
+            for key in ("manifest_sha256", "binding_sha256"):
+                if not _HEX_SHA256.fullmatch(str(acquisition.get(key) or "")):
+                    issues.append(_issue(f"contract.acquisition.{key}", f"Product acquisition evidence has no valid {key}"))
+            if acquisition.get("geometry_source") != "accepted_measured_camera_rays":
+                issues.append(_issue("contract.acquisition.geometry", "Product geometry source is not measured camera evidence"))
+            if acquisition.get("synthetic_observations_count_as_independent") is not False:
+                issues.append(_issue("contract.acquisition.synthetic", "Synthetic observations must not receive independent-view credit"))
+            for key in (
+                "fine_measured_geometry_fraction",
+                "coarse_fallback_geometry_fraction",
+                "unresolved_geometry_fraction",
+                "measured_texture_inversion_fraction",
+            ):
+                if key not in acquisition:
+                    continue
+                value = acquisition.get(key)
+                if (
+                    not isinstance(value, (int, float))
+                    or isinstance(value, bool)
+                    or not math.isfinite(float(value))
+                    or not 0.0 <= float(value) <= 1.0
+                ):
+                    issues.append(_issue(f"contract.acquisition.{key}", f"Product acquisition evidence has an invalid {key}"))
+            fractions = [
+                acquisition.get("fine_measured_geometry_fraction"),
+                acquisition.get("coarse_fallback_geometry_fraction"),
+                acquisition.get("unresolved_geometry_fraction"),
+            ]
+            if all(isinstance(value, (int, float)) and not isinstance(value, bool) for value in fractions):
+                if sum(float(value) for value in fractions) > 1.0 + 1e-6:
+                    issues.append(_issue("contract.acquisition.geometry_fractions", "Geometry-source fractions are inconsistent"))
+            raster_digest = acquisition.get("multiscale_raster_sha256")
+            if raster_digest is not None and not _HEX_SHA256.fullmatch(str(raster_digest)):
+                issues.append(_issue("contract.acquisition.raster", "Product acquisition evidence has no valid raster identity"))
+            if acquisition.get("registration_dropout") is not None:
+                issues.extend(_acquisition_dropout_issues(acquisition.get("registration_dropout")))
     bundle = contract.get("bundle")
     if bundle is not None:
         if not isinstance(bundle, Mapping) or bundle.get("schema") != PRODUCT_BUNDLE_SCHEMA:

@@ -7,6 +7,17 @@ from __future__ import annotations
 EVIDENCE_STORE_SCHEMA = "dronestrata.observation-evidence/v1"
 EVIDENCE_STORE_RASTER = "evidence_store.tif"
 EVIDENCE_STORE_SIDECAR = "evidence_store.json"
+MULTISCALE_EVIDENCE_SCHEMA = "dronestrata.multiscale-raster-evidence/v1"
+MULTISCALE_EVIDENCE_RASTER = "multiscale_evidence.tif"
+MULTISCALE_EVIDENCE_SIDECAR = "multiscale_evidence.json"
+
+# Builder/contract revision. The wire schema identifiers above stay at /v1 as
+# long as band layout and required keys remain readable by existing consumers;
+# this marker advances whenever the builder changes what the same /v1 document
+# is allowed to mean (added disclosure blocks, tolerated registration dropout,
+# stricter co-registration).  Consumers that must distinguish those meanings
+# compare this string; the loader records the revision it validated under.
+EVIDENCE_CONTRACT_REVISION = "2026-08-14.1"
 
 # Reason codes for cells lacking direct dense support (0 = no deficit).
 REASON_NONE = 0

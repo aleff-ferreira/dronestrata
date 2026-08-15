@@ -117,6 +117,34 @@ def test_post_dense_checkpoint_is_future_only_and_content_addressed(tmp_path: Pa
     assert saved_fused.stat().st_ino != (historical / "dense" / "fused.ply").stat().st_ino
 
 
+def test_hierarchy_checkpoint_requires_and_retains_acquisition_evidence(tmp_path: Path) -> None:
+    run = tmp_path / "hierarchy"
+    digest = "7" * 64
+    _write_checkpoint_inputs(run, digest)
+    hierarchy_config = _config(acquisition_manifest_sha256="a" * 64)
+
+    with pytest.raises(colmap_engine.CheckpointValidationError) as missing:
+        colmap_engine._create_post_dense_checkpoint(
+            run,
+            dataset_digest=digest,
+            upstream_config=hierarchy_config,
+        )
+    assert missing.value.code == "checkpoint_acquisition_evidence_incomplete"
+
+    for relative in colmap_engine._POST_DENSE_ACQUISITION_TARGETS:
+        path = run / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"hierarchy-evidence")
+    document = colmap_engine._create_post_dense_checkpoint(
+        run,
+        dataset_digest=digest,
+        upstream_config=hierarchy_config,
+    )
+
+    targets = {item["target"] for item in document["artifacts"]}
+    assert colmap_engine._POST_DENSE_ACQUISITION_TARGETS <= targets
+
+
 def test_checkpoint_content_identity_ignores_administrative_recommit_fields(tmp_path: Path) -> None:
     document = {
         "dataset_digest": "a" * 64,

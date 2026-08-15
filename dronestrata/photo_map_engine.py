@@ -146,6 +146,7 @@ class MapBuildConfig:
     min_aoi_extent_ratio: float = 0.8
     require_utm: bool = True
     colmap_matching_strategy: str = "auto"
+    acquisition_manifest: dict[str, object] | None = None
     qa_overrides: dict[str, object] = field(default_factory=dict)
     photo_selection_policy: str = "safe_auto"
     excluded_images: list[str] = field(default_factory=list)
@@ -1334,8 +1335,30 @@ def _colmap_command_plan(images: Sequence[str], config: MapBuildConfig) -> dict[
     }.get(quality, (1600, True))
     commands = [
         {"stage": "match_photos", "label": "Extract CUDA photo features", "cmd": ["colmap", "feature_extractor", "--image_path", "<staged-photos>", "--FeatureExtraction.use_gpu", "1"]},
-        {"stage": "match_photos", "label": f"Match photos ({matcher})", "cmd": ["colmap", "<runtime-selected-matcher>", "--FeatureMatching.use_gpu", "1", "--FeatureMatching.guided_matching", "1"]},
-        {"stage": "solve_cameras", "label": "Solve camera positions", "cmd": ["colmap", "mapper", "--database_path", "<run>/db.db", "--output_path", "<run>/sparse"]},
+        {
+            "stage": "match_photos",
+            "label": (
+                "Match the bounded same-level and parent-child graph"
+                if strategy == "hierarchy" else f"Match photos ({matcher})"
+            ),
+            "cmd": (
+                ["colmap", "matches_importer", "--match_list_path", "<run>/QA/acquisition_pairs.txt", "--match_type", "pairs"]
+                if strategy == "hierarchy" else
+                ["colmap", "<runtime-selected-matcher>", "--FeatureMatching.use_gpu", "1", "--FeatureMatching.guided_matching", "1"]
+            ),
+        },
+        {
+            "stage": "solve_cameras",
+            "label": (
+                "Map overview scaffold, register children, triangulate, and bundle all measured levels"
+                if strategy == "hierarchy" else "Solve camera positions"
+            ),
+            "cmd": (
+                ["colmap", "mapper", "scaffold", "then", "image_registrator", "then", "point_triangulator", "then", "bundle_adjuster"]
+                if strategy == "hierarchy" else
+                ["colmap", "mapper", "--database_path", "<run>/db.db", "--output_path", "<run>/sparse"]
+            ),
+        },
         {"stage": "solve_cameras", "label": "Recover a weak registration when needed", "cmd": ["colmap", "<bounded-expanded-matcher>", "then", "mapper", "<only-if-initial-QA-fails>"]},
         {"stage": "georeference", "label": "Validate photo GPS and solve the 3D UTM frame", "cmd": ["dronestrata", "georeference", "--robust-similarity-3d", "--fail-on-inconsistent-controls"]},
         {"stage": "georeference", "label": "Anchor the sparse model in a precision-safe UTM frame", "cmd": ["colmap", "model_transformer", "--transform_path", "<run>/QA/working_transform.txt"]},
@@ -1359,7 +1382,14 @@ def _colmap_command_plan(images: Sequence[str], config: MapBuildConfig) -> dict[
             "publication_frame": "global UTM",
             "required_utm": config.require_utm,
         },
-        "matching": {"strategy": strategy, "bounded_recovery": True},
+        "matching": {
+            "strategy": strategy,
+            "bounded_recovery": True,
+            "acquisition_manifest_sha256": (
+                ((config.acquisition_manifest or {}).get("integrity") or {}).get("sha256")
+                if isinstance((config.acquisition_manifest or {}).get("integrity"), Mapping) else None
+            ),
+        },
         "recovery_matching": "expanded matching + new mapper attempt when registration/AOI QA fails",
         "resume_from_existing": False,
         "estimated_seconds": _estimated_total_seconds(len(images), config),
@@ -3096,6 +3126,7 @@ class MapBuildManager:
                 sequential_overlap=config.seq_m if use_graph_bounds else None,
                 spatial_max_distance_m=config.gps_radius_m if use_graph_bounds else None,
                 spatial_max_num_neighbors=config.gps_max_degree if use_graph_bounds else None,
+                acquisition_manifest=config.acquisition_manifest,
                 resume_run_dir=resume_run_dir,
             ):
                 with self.lock:
@@ -3972,9 +4003,32 @@ def config_from_payload(payload: Mapping[str, Any], inspection: PhotoSetInspecti
     if engine not in {"micmac", "colmap", "odm"} and engine not in _PLUGIN_ENGINES:
         raise ValueError(f"Unknown map engine: {engine!r}.")
     data["engine"] = engine
+    acquisition_manifest = data.get("acquisition_manifest")
+    if acquisition_manifest is not None:
+        if not isinstance(acquisition_manifest, Mapping):
+            raise ValueError("Setting 'acquisition_manifest' must be a JSON object.")
+        from .acquisition import validate_acquisition_manifest
+
+        acquisition_validation = validate_acquisition_manifest(acquisition_manifest)
+        if not acquisition_validation["ok"]:
+            raise ValueError(
+                "Acquisition manifest validation failed: "
+                + "; ".join(acquisition_validation["errors"])
+            )
+        data["acquisition_manifest"] = dict(acquisition_manifest)
+        if str(data.get("colmap_matching_strategy") or "auto").lower() == "auto":
+            data["colmap_matching_strategy"] = "hierarchy"
     matching = str(data.get("colmap_matching_strategy") or "auto").lower()
-    if matching not in {"auto", "spatial", "sequential", "exhaustive"}:
+    if matching not in {"auto", "spatial", "sequential", "exhaustive", "hierarchy"}:
         raise ValueError(f"Unknown COLMAP matching strategy: {matching!r}.")
+    if matching == "hierarchy" and acquisition_manifest is None:
+        raise ValueError("COLMAP hierarchy matching requires a validated acquisition_manifest.")
+    if matching == "hierarchy" and engine != "colmap":
+        raise ValueError("The scaffold-first acquisition route is currently implemented only for COLMAP.")
+    if matching == "hierarchy":
+        if normalized_exclusions:
+            raise ValueError("Hierarchy reconstruction cannot exclude images after the acquisition manifest was bound.")
+        data["photo_selection_policy"] = "keep_all"
     data["colmap_matching_strategy"] = matching
     _normalize_chunking(data)
     allowed = MapBuildConfig.__dataclass_fields__.keys()

@@ -350,6 +350,47 @@ def test_adequate_requested_fusion_is_preserved_without_relaxation(
     assert evidence["comparison"] == {"recovery_required": False}
 
 
+def test_native_detail_primary_fusion_records_the_exact_geometric_profile(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model = tmp_path / "model"
+    dense = tmp_path / "dense"
+    dense.mkdir()
+    _write_model_count(model, 12)
+    calls = _install_fusion_outputs(
+        monkeypatch,
+        primary_points=0,
+        recovery_points=50_000,
+    )
+
+    _updates, selected = _drain(colmap_engine._dense(
+        "colmap",
+        tmp_path / "images",
+        model,
+        dense,
+        tmp_path,
+        geom_consistency=True,
+        expected_footprint_area_m2=20_000.0,
+        primary_profile_name="native_detail_geometric",
+    ))
+
+    fusion_commands = [command for _stage, command in calls if "stereo_fusion" in command]
+    assert len(fusion_commands) == 1
+    assert fusion_commands[0][fusion_commands[0].index("--input_type") + 1] == "geometric"
+    assert fusion_commands[0][-8:] == [
+        "--StereoFusion.min_num_pixels", "2",
+        "--StereoFusion.max_reproj_error", "3",
+        "--StereoFusion.max_depth_error", "0.03",
+        "--StereoFusion.max_normal_error", "20",
+    ]
+    assert selected == dense / "fused.ply"
+    evidence = json.loads((tmp_path / "QA" / "dense_fusion.json").read_text())
+    assert evidence["selected_strategy"] == "native_detail_geometric"
+    assert evidence["attempts"][0]["profile_name"] == "native_detail_geometric"
+    assert evidence["attempts"][0]["profile"]["min_num_pixels"] == 2
+
+
 def test_dense_fusion_fails_closed_when_recovery_remains_sparse(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

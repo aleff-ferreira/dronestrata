@@ -1,4 +1,5 @@
 import { bearingDeg, destination, haversineM } from "./geo";
+import { isEvidenceOptimizedMissionSource } from "./mission";
 import { footprintM } from "./photogrammetry";
 import type { CameraSpec, MissionPlan, MissionState, MissionType, Point } from "./models";
 
@@ -155,7 +156,18 @@ export function waypointPhotoSegmentCount(totalWaypoints: number, segmentLimit: 
   return 1 + Math.ceil((total - limit) / Math.max(1, limit - safeOverlap));
 }
 
-export function captureQuality(state: MissionState, camera: CameraSpec): CaptureQuality {
+export function captureQuality(state: MissionState, camera: CameraSpec, missionSource?: string): CaptureQuality {
+  // The overlap/spacing heuristics below encode the fixed-grid capture model.
+  // An evidence-optimized mission was verified against per-cell acquisition
+  // constraints by the backend optimizer, so those heuristics must not argue
+  // with it; report a neutral notice instead of "not orthomosaic-ready".
+  if (isEvidenceOptimizedMissionSource(missionSource)) {
+    return {
+      status: "good",
+      label: "Evidence-optimized capture plan",
+      reasons: ["Reduced overlap is evidence-checked by the acquisition optimizer; reconstruction QA still decides the delivered tier."]
+    };
+  }
   const reasons: string[] = [];
   const fp = imageFootprint(camera, state.settings.altitude_m);
   const spacing = activeCaptureSpacingM(camera, state);
@@ -196,7 +208,12 @@ export function photoActionStrategyForMission(mission: MissionPlan, state: Missi
       reason: "This mission is not configured to capture orthomosaic photos."
     };
   }
-  const capturePointCount = capturePointsForMission(mission, state, camera, Number.POSITIVE_INFINITY).length;
+  // An evidence-optimized mission already binds one stop-and-shoot waypoint to
+  // each planned observation; re-deriving capture points from overlap spacing
+  // would contradict the manifest photograph count.
+  const capturePointCount = isEvidenceOptimizedMissionSource(mission.source)
+    ? mission.waypoints.length
+    : capturePointsForMission(mission, state, camera, Number.POSITIVE_INFINITY).length;
   if (state.settings.capture_method === "interval") {
     return {
       key: "manual_interval",
@@ -210,7 +227,9 @@ export function photoActionStrategyForMission(mission: MissionPlan, state: Missi
   }
   if (capturePointCount > maxWaypoints) {
     const segmentWaypointLimit = safeWaypointPhotoSegmentLimit(maxWaypoints);
-    const segmentOverlap = SEGMENTED_CAPTURE_WAYPOINT_OVERLAP;
+    const segmentOverlap = isEvidenceOptimizedMissionSource(mission.source)
+      ? 0
+      : SEGMENTED_CAPTURE_WAYPOINT_OVERLAP;
     const segmentCount = waypointPhotoSegmentCount(capturePointCount, segmentWaypointLimit, segmentOverlap);
     return {
       key: "segmented_wpml_stop_and_shoot",
@@ -272,7 +291,14 @@ export function capturePointsForMission(mission: MissionPlan, state: MissionStat
     traveled += seg;
   }
   const last = route[route.length - 1];
-  if (last) points.push({ point: last, bearing_deg: points.at(-1)?.bearing_deg ?? 0, index: captureIndex });
+  if (last) {
+    const previous = points.at(-1);
+    if (!previous || haversineM(previous.point, last) >= 0.5) {
+      points.push({ point: last, bearing_deg: previous?.bearing_deg ?? 0, index: captureIndex });
+    } else {
+      previous.point = last;
+    }
+  }
   return points;
 }
 

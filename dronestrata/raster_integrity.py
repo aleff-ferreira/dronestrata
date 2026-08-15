@@ -17,7 +17,7 @@ import numpy as np
 
 
 RASTER_INTEGRITY_SCHEMA = "dronestrata.raster-integrity/v1"
-METRIC_DEFINITION_VERSION = "2026-07-20.1"
+METRIC_DEFINITION_VERSION = "2026-07-29.1"
 
 
 @dataclass(frozen=True)
@@ -118,6 +118,60 @@ def _component_areas(mask: np.ndarray) -> list[int]:
                     stack.append((next_row, next_col))
         areas.append(area)
     return sorted(areas, reverse=True)
+
+
+def _component_shapes(mask: np.ndarray) -> list[dict[str, int | float]]:
+    """Return four-connected component area, bounds, and rectangularity.
+
+    A nearly filled axis-aligned bounding box is a useful defect signature:
+    natural support loss can be irregular, but renderer tiles and publication
+    blocks produce conspicuously rectangular NoData.  This is diagnostic
+    evidence rather than a replacement for the absolute hole-area gate.
+    """
+
+    values = np.asarray(mask, dtype=bool)
+    height, width = values.shape
+    seen = np.zeros_like(values)
+    shapes: list[dict[str, int | float]] = []
+    for start_row, start_col in zip(*np.nonzero(values)):
+        if seen[start_row, start_col]:
+            continue
+        stack = [(int(start_row), int(start_col))]
+        seen[start_row, start_col] = True
+        area = 0
+        row_min = row_max = int(start_row)
+        col_min = col_max = int(start_col)
+        while stack:
+            row, col = stack.pop()
+            area += 1
+            row_min = min(row_min, row)
+            row_max = max(row_max, row)
+            col_min = min(col_min, col)
+            col_max = max(col_max, col)
+            for next_row, next_col in (
+                (row - 1, col),
+                (row + 1, col),
+                (row, col - 1),
+                (row, col + 1),
+            ):
+                if (
+                    0 <= next_row < height
+                    and 0 <= next_col < width
+                    and values[next_row, next_col]
+                    and not seen[next_row, next_col]
+                ):
+                    seen[next_row, next_col] = True
+                    stack.append((next_row, next_col))
+        bbox_height = row_max - row_min + 1
+        bbox_width = col_max - col_min + 1
+        bbox_area = bbox_height * bbox_width
+        shapes.append({
+            "area_cells": area,
+            "bbox_height_cells": bbox_height,
+            "bbox_width_cells": bbox_width,
+            "rectangularity": area / max(1, bbox_area),
+        })
+    return sorted(shapes, key=lambda item: int(item["area_cells"]), reverse=True)
 
 
 def _partition_components_by_footprint_boundary(
@@ -233,6 +287,7 @@ def fragmentation_metrics(
     thresholds: FragmentationThresholds | None = None,
     analysis_max_dimension: int = 1600,
     supporting_masks: Mapping[str, np.ndarray] | None = None,
+    domain_name: str = "projected_registered_source_footprint_union",
 ) -> dict[str, Any]:
     """Measure internal continuity without penalising irregular exterior borders.
 
@@ -293,9 +348,22 @@ def fragmentation_metrics(
     )
     internal_fully_missing = interior & enclosed_fully_missing
     hole_components = _component_areas(internal_fully_missing)
+    hole_shapes = _component_shapes(internal_fully_missing)
     analysis_cell_area_m2 = float(analysis["analysis_pixel_m"]) ** 2
     hole_areas_m2 = [area * analysis_cell_area_m2 for area in hole_components]
     boundary_hole_areas_m2 = [area * analysis_cell_area_m2 for area in boundary_hole_components]
+    rectangular_holes = [
+        shape
+        for shape in hole_shapes
+        if (
+            float(shape["rectangularity"]) >= 0.90
+            and int(shape["area_cells"]) * analysis_cell_area_m2 >= 1.0
+            and min(
+                int(shape["bbox_height_cells"]),
+                int(shape["bbox_width_cells"]),
+            ) >= 2
+        )
+    ]
 
     valid_cells = np.asarray(analysis["expected_core"], dtype=bool) & (density >= 0.5)
     valid_components = _component_areas(valid_cells)
@@ -321,11 +389,11 @@ def fragmentation_metrics(
         reason_codes.append("internal_nodata_fraction")
     if low_density_fraction > limits.maximum_low_density_fraction:
         reason_codes.append("low_valid_density")
-    # The absolute floor rejects operationally meaningful holes without making
-    # one tiny island in a large, otherwise complete survey a fatal defect.
+    # Area and fraction are independent maximums.  Requiring both let a
+    # 66-square-metre hole pass merely because the complete survey was large.
     if (
         largest_hole_area_m2 > limits.maximum_internal_hole_area_m2
-        and largest_hole_fraction > limits.maximum_internal_hole_fraction
+        or largest_hole_fraction > limits.maximum_internal_hole_fraction
     ):
         reason_codes.append("large_internal_nodata_island")
 
@@ -347,7 +415,7 @@ def fragmentation_metrics(
         "metric_definition_version": METRIC_DEFINITION_VERSION,
         "status": "fragmented" if reason_codes else "passed",
         "reason_codes": reason_codes,
-        "domain": "projected_registered_source_footprint_union",
+        "domain": str(domain_name),
         "pixel_size_m": float(pixel_size_m),
         "expected_footprint_pixel_count": expected_count,
         "valid_rgb_pixel_count_within_expected_footprint": valid_expected_count,
@@ -368,6 +436,10 @@ def fragmentation_metrics(
         "internal_hole_count_at_least_one_square_metre": sum(area >= 1.0 for area in hole_areas_m2),
         "largest_internal_hole_area_m2": largest_hole_area_m2,
         "largest_internal_hole_fraction": largest_hole_fraction,
+        "axis_aligned_rectangular_internal_hole_count": len(rectangular_holes),
+        "largest_internal_hole_rectangularity": (
+            float(hole_shapes[0]["rectangularity"]) if hole_shapes else 0.0
+        ),
         "boundary_connected_fully_missing_component_count": len(boundary_hole_components),
         "largest_boundary_connected_gap_area_m2": (
             boundary_hole_areas_m2[0] if boundary_hole_areas_m2 else 0.0
