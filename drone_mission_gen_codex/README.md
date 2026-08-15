@@ -113,16 +113,3 @@ Photogrammetry outputs include GSD, image footprint, line spacing, trigger or
 waypoint spacing, estimated image count, estimated flight time, and battery
 segmentation. DJI Fly may ignore some waypoint camera actions; use manual
 interval shooting unless validated.
-
-## Documentation
-
-- [Architecture](docs/architecture.md)
-- [Safety model](docs/safety_model.md)
-- [Supported and unsupported features](docs/supported_features.md)
-- [Sample workflow](docs/sample_workflow.md)
-- [Validation checklist](docs/validation_checklist.md)
-- [Field-test protocol](docs/field_test_protocol.md)
-- [WPML field status](docs/format_field_report.md)
-- [Acceptance criteria](docs/acceptance_criteria.md)
-- [Privacy](docs/privacy.md)
-- [UI screenshot](docs/ui_screenshots.md)

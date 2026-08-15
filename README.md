@@ -15,10 +15,6 @@ It selects a CUDA COLMAP path when a compatible GPU is available and a hardened
 MicMac path on CPU-only systems. No cloud account or photogrammetry tuning is
 required.
 
-![dronestrata flight-design workspace](drone_mission_gen_codex/docs/ui_screenshot.png)
-
-*Public demo workspace shown with mocked browser geolocation at Golden Gate Park.*
-
 ## Start in 60 seconds
 
 Python 3.11+ on 64-bit Linux or WSL2 is the supported zero-root installation
@@ -59,7 +55,7 @@ checkpoints, ground control, RTK/PPK positions, or equivalent independent
 reference evidence, and the delivered report states which evidence was actually
 available.
 
-![Forest-canopy orthomosaic produced by dronestrata](docs/figures/orthomosaic_canopy_preview.png)
+![Forest-canopy orthomosaic produced by dronestrata](dronestrata/web/media/orthomosaic-canopy.png)
 
 *Autonomous reconstruction of 105 DJI photos over dense tropical canopy: one
 continuous UTM-georeferenced mosaic plus DSM and QA bundle.*
@@ -176,9 +172,7 @@ to brand forks or derivatives (see [NOTICE](NOTICE)).
 
 ## Project policy
 
-- [Contributing](CONTRIBUTING.md)
 - [Security](SECURITY.md)
-- [Citation metadata](CITATION.cff)
 - [AGPL-3.0-or-later license](LICENSE) and [commercial licensing](COMMERCIAL.md)
 
 dronestrata orchestrates, but does not bundle, [MicMac](https://github.com/micmacIGN/micmac),
