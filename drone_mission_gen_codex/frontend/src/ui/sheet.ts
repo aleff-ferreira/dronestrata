@@ -1,4 +1,5 @@
 import { polygonAreaM2 } from "../core/geo";
+import { isEvidenceOptimizedMissionSource } from "../core/mission";
 import type { MissionPlan, MissionState, SheetPin, ValidationReport } from "../core/models";
 import {
   CAPTURE_PRESETS,
@@ -41,6 +42,10 @@ export interface SheetHost {
   setInstallRoot(path: string): void;
   setInstallPlaceholder(selector: string): void;
   simulate(): void;
+  optimizeAcquisition?(): void;
+  acquisitionSummary?(): Record<string, any> | null;
+  downloadAcquisitionManifest?(): void;
+  discardAcquisitionPlan?(): void;
   applyAltitude(): void;
   saveState(): void;
 }
@@ -329,12 +334,19 @@ export class Sheet {
 
   private captureSection(): string {
     const s = this.host.state.settings;
-    const stats = this.host.mission().stats;
+    const mission = this.host.mission();
+    const stats = mission.stats;
+    const evidenceOptimized = isEvidenceOptimizedMissionSource(mission.source);
     const camera = this.host.state.profile?.camera ?? this.host.state.camera;
-    const quality = captureQuality(this.host.state, camera);
+    const quality = captureQuality(this.host.state, camera, mission.source);
     const interval = recommendedPhotoIntervalSec(camera, this.host.state);
     const waypointVerified = waypointPhotoActionsVerified(this.host.state);
-    const strategy = photoActionStrategyForMission(this.host.mission(), this.host.state, camera);
+    const strategy = photoActionStrategyForMission(mission, this.host.state, camera);
+    const acquisition = this.host.acquisitionSummary?.() ?? null;
+    // The manifest photograph count is the applied plan's authoritative count.
+    const photoCount = evidenceOptimized && acquisition
+      ? Number(acquisition.photograph_count)
+      : stats?.estimated_image_count ?? 0;
     const segmentNote = strategy.key === "segmented_wpml_stop_and_shoot"
       ? `${strategy.segmentCount ?? 1} mission files, max ${strategy.segmentWaypointLimit ?? strategy.maxWaypoints} photo waypoints each`
       : null;
@@ -368,9 +380,20 @@ export class Sheet {
           `).join("")}
         </div>
         ${s.capture_mode === "orthomosaic" ? `
+          <div class="controlCard acquisitionOptimizerCard" data-card="acquisition-optimizer">
+            <div class="ctrlLabel">Evidence-driven acquisition</div>
+            <div class="ctrlValue">${acquisition ? `${Number(acquisition.level_count)} level${Number(acquisition.level_count) === 1 ? "" : "s"} · ${Number(acquisition.photograph_count)} photos` : "Optimize camera network"}</div>
+            <div class="ctrlHint">Searches altitude, overlap, headings, offsets, guard bands, and oblique ties under the 250 m hard ceiling. Requested product quality is never relaxed to make a sparse plan pass.</div>
+            <div class="vActions">
+              <button class="vBtn primary" id="optimizeAcquisitionBtn" ${this.host.state.polygon.length >= 3 ? "" : "disabled"}>${acquisition ? "Re-optimize" : "Optimize acquisition"}</button>
+              ${acquisition ? `<button class="vBtn" id="downloadAcquisitionManifestBtn">Download manifest</button>` : ""}
+              ${acquisition ? `<button class="vBtn" id="discardAcquisitionPlanBtn" title="Return to the locally generated route; the export then carries no acquisition manifest or evidence claim">Discard plan</button>` : ""}
+            </div>
+            ${acquisition ? `<div class="tinyHint strongHint">Target: ${escape(String(acquisition.target_product_tier).replaceAll("_", " "))}. Selected ${Number(acquisition.level_count)} level(s), ${Number(acquisition.oblique_tie_count)} oblique ties, ${Math.round(Number(acquisition.flight_distance_m))} m route. These are planning proxies; reconstruction QA still decides the delivered tier.</div>` : ""}
+          </div>
           <div class="capturePlanGrid">
             <div class="captureMetric"><span>Capture method</span><strong>${escape(methodLabel)}</strong></div>
-            <div class="captureMetric"><span>Photos</span><strong>${stats?.estimated_image_count ?? 0}</strong></div>
+            <div class="captureMetric"><span>Photos</span><strong>${photoCount}</strong></div>
             <div class="captureMetric"><span>Capture points</span><strong>${strategy.capturePointCount}</strong></div>
             ${segmentNote ? `<div class="captureMetric highlight"><span>DJI Fly package</span><strong>${escape(segmentNote)}</strong></div>` : ""}
             <div class="captureMetric"><span>GSD</span><strong>${fmt(stats?.gsd_cm_px, 2)} cm/px</strong></div>
@@ -378,12 +401,16 @@ export class Sheet {
             <div class="captureMetric"><span>Photo spacing</span><strong>${fmt(stats?.capture_spacing_m, 1, " m")}</strong></div>
             <div class="captureMetric"><span>Memory estimate</span><strong>${fmt(stats?.memory_estimate_mb, 0, " MB")}</strong></div>
           </div>
+          ${evidenceOptimized ? `
+          <div class="tinyHint strongHint">DJI Fly interval timer does not apply: the evidence-optimized plan uses stop-and-shoot waypoint capture actions.</div>
+          ` : `
           <div class="controlCard compactControl" data-card="photo-interval">
             <div class="ctrlLabel">DJI Fly interval timer</div>
             <div class="ctrlValue">${s.photo_interval_sec.toFixed(1)}<span class="unit">s</span></div>
             <div class="ctrlHint">Use this value in DJI Fly when interval shooting is selected.</div>
             <input type="range" min="1" max="10" step="0.5" value="${s.photo_interval_sec}" data-control="photo_interval_sec" />
           </div>
+          `}
           <div class="ctrlLabel">Take photos automatically</div>
           <div class="captureChoice">
             <button class="miniChip ${s.capture_method === "waypoint" ? "active" : ""}" data-issue-action="use-waypoint-capture" data-card-id="capture-section">Automatic WPML shutter actions</button>
@@ -975,6 +1002,9 @@ export class Sheet {
 
     document.getElementById("importPlaceholderBtn")?.addEventListener("click", () => this.host.importPlaceholder());
     document.getElementById("simulateBtnSheet")?.addEventListener("click", () => this.host.simulate());
+    document.getElementById("optimizeAcquisitionBtn")?.addEventListener("click", () => this.host.optimizeAcquisition?.());
+    document.getElementById("downloadAcquisitionManifestBtn")?.addEventListener("click", () => this.host.downloadAcquisitionManifest?.());
+    document.getElementById("discardAcquisitionPlanBtn")?.addEventListener("click", () => this.host.discardAcquisitionPlan?.());
     document.getElementById("exportBtnSheet")?.addEventListener("click", () => this.host.exportKmz());
     document.getElementById("capabilityProbeBtn")?.addEventListener("click", () => this.host.exportCapabilityProbe());
     document.getElementById("browseInstallRootBtn")?.addEventListener("click", () => this.host.browseInstallRoot());

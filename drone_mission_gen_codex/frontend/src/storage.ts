@@ -1,7 +1,13 @@
+import {
+  decodeAcquisitionPlan,
+  encodeAcquisitionPlan,
+  type PersistedAcquisitionPlan
+} from "./core/acquisitionPlan";
 import { createDefaultState } from "./core/defaults";
 import type { MissionState } from "./core/models";
 
 const KEY = "drone-mission-planner.project.v1";
+const ACQUISITION_PLAN_KEY = "drone-mission-planner.acquisition-plan.v1";
 
 export function loadSavedState(): MissionState {
   const fallback = createDefaultState();
@@ -43,6 +49,30 @@ export function loadSavedState(): MissionState {
 
 export function saveState(state: MissionState): void {
   localStorage.setItem(KEY, JSON.stringify(state));
+}
+
+export type AcquisitionPlanRestore =
+  | { status: "none" }
+  | { status: "invalid" }
+  | { status: "plan"; plan: PersistedAcquisitionPlan };
+
+export function loadSavedAcquisitionPlan(): AcquisitionPlanRestore {
+  try {
+    const raw = localStorage.getItem(ACQUISITION_PLAN_KEY);
+    if (raw === null) return { status: "none" };
+    const plan = decodeAcquisitionPlan(raw);
+    return plan ? { status: "plan", plan } : { status: "invalid" };
+  } catch {
+    return { status: "none" };
+  }
+}
+
+export function saveAcquisitionPlan(plan: PersistedAcquisitionPlan): void {
+  localStorage.setItem(ACQUISITION_PLAN_KEY, encodeAcquisitionPlan(plan));
+}
+
+export function clearAcquisitionPlan(): void {
+  localStorage.removeItem(ACQUISITION_PLAN_KEY);
 }
 
 export function downloadJson(filename: string, data: unknown): void {

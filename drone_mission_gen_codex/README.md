@@ -62,6 +62,13 @@ Review the profile, add camera parameters and controller limits with provenance,
 and set `verified=true` only after the sample report supports it. Keep waypoint
 camera actions disabled until validated on the Mini 5 Pro.
 
+The built-in Mini 5 Pro total-route ceiling is 18 km: a 10% planning margin from
+DJI's 20 km FCC maximum transmission specification. This manufacturer maximum
+assumes unobstructed, interference-free conditions and is not a link guarantee.
+Operators may configure a lower limit; battery/RTH, VLOS, terrain, interference,
+airspace, and regulatory constraints remain independent and authoritative. See
+the [safety model](docs/safety_model.md) for the recorded policy semantics.
+
 ## Commands
 
 ```bash

@@ -41,6 +41,12 @@ server, and opens `http://127.0.0.1:8877`.
 The interface keeps advanced controls available in context, so a first run does
 not depend on a separate setup manual.
 
+For acquisition design, the opt-in evidence optimizer searches camera footprint,
+GSD, relief, matchability, tier, altitude, overlap, heading, offset, guard-band,
+and oblique-view alternatives; it then binds the selected flight to a
+scaffold-first COLMAP reconstruction and per-level raster provenance. See the
+[multiscale acquisition guide](docs/multiscale-acquisition.md).
+
 ## What you get
 
 Every accepted run is a durable project with:

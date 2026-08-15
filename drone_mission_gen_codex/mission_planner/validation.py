@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 from dataclasses import replace
 
+from .distance_policy import effective_mission_distance_limit_m
 from .geometry import duplicate_points, haversine_m, max_turn_angle_deg, path_distance_m
 from .models import CompatibilityProfile, IssueCategory, MissionPlan, ValidationIssue, ValidationReport
 from .wpml import photo_actions_enabled
@@ -208,12 +209,13 @@ def validate_mission(
             issues.append(_issue("warning", "long-segment", f"Segment {idx}->{idx + 1} is {seg:.0f} m; verify signal, battery, and airspace.", "waypoints", idx))
 
     distance = path_distance_m(points)
-    if distance > profile.max_mission_distance_m:
+    mission_distance_limit_m = effective_mission_distance_limit_m(profile)
+    if distance > mission_distance_limit_m:
         issues.append(
             _issue(
                 "error",
                 "mission-distance-limit",
-                f"Mission path is {distance:.0f} m; profile limit is {profile.max_mission_distance_m:.0f} m.",
+                f"Mission path is {distance:.0f} m; effective profile limit is {mission_distance_limit_m:.0f} m.",
                 "waypoints",
             )
         )

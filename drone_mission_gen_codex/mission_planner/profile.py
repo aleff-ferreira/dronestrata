@@ -9,6 +9,10 @@ from typing import Any
 from xml.etree import ElementTree as ET
 
 from .analyzer import NS, inspect_kmz, inspect_kmz_bytes
+from .distance_policy import (
+    MINI5_PRO_MISSION_DISTANCE_CEILING_M,
+    reconcile_mini5_pro_distance_policy,
+)
 from .models import CameraSpec, CompatibilityProfile, DroneInfo, PayloadInfo
 
 
@@ -278,7 +282,11 @@ def derive_profile_from_bytes(
         max_speed_mps=base.max_speed_mps if base and base.max_speed_mps > 0 else 10.0,
         min_altitude_m=base.min_altitude_m if base and base.min_altitude_m > 0 else 20.0,
         max_regulatory_altitude_m=base.max_regulatory_altitude_m if base else 120.0,
-        max_mission_distance_m=base.max_mission_distance_m if base and base.max_mission_distance_m > 0 else 5000.0,
+        max_mission_distance_m=(
+            base.max_mission_distance_m
+            if base and base.max_mission_distance_m > 0
+            else MINI5_PRO_MISSION_DISTANCE_CEILING_M
+        ),
         nominal_flight_time_min=base.nominal_flight_time_min if base and base.nominal_flight_time_min > 0 else 24.0,
         min_battery_reserve_percent=base.min_battery_reserve_percent if base else 30.0,
         action_support=action_support,
@@ -291,6 +299,7 @@ def derive_profile_from_bytes(
         field_tested=base.field_tested if base else False,
         notes=notes,
     )
+    reconcile_mini5_pro_distance_policy(profile)
     steps.append({"key": "fingerprint", "ok": True, "label": "Fingerprint saved"})
     return profile, steps
 
@@ -342,7 +351,7 @@ def derive_candidate_profile(kmz_paths: list[str | Path], output_path: str | Pat
         max_speed_mps=10.0,
         min_altitude_m=20.0,
         max_regulatory_altitude_m=120.0,
-        max_mission_distance_m=5000.0,
+        max_mission_distance_m=MINI5_PRO_MISSION_DISTANCE_CEILING_M,
         nominal_flight_time_min=24.0,
         min_battery_reserve_percent=30.0,
         action_support={
@@ -369,5 +378,6 @@ def derive_candidate_profile(kmz_paths: list[str | Path], output_path: str | Pat
             "Default waypoint/speed/battery values are conservative placeholders until confirmed by the operator.",
         ],
     )
+    reconcile_mini5_pro_distance_policy(profile)
     save_profile(profile, output_path)
     return profile

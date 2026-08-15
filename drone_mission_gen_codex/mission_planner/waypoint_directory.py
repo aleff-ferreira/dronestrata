@@ -21,6 +21,10 @@ from .analyzer import (
     WPML_NAMESPACES,
     inspect_kmz_bytes,
 )
+from .distance_policy import (
+    MINI5_PRO_MISSION_DISTANCE_CEILING_M,
+    reconcile_mini5_pro_distance_policy,
+)
 from .models import CameraSpec, CompatibilityProfile, DroneInfo, PayloadInfo
 
 
@@ -605,7 +609,7 @@ def derive_profile_from_report(report: dict[str, Any]) -> CompatibilityProfile |
     if "multipleTiming" in trigger_values:
         notes.append("multipleTiming interval trigger evidence was observed in imported DJI Fly waypoint files.")
 
-    return CompatibilityProfile(
+    profile = CompatibilityProfile(
         profile_name=f"mini5pro-verified-from-waypoint-folder-{date.today().isoformat()}",
         aircraft_name="DJI Mini 5 Pro",
         dji_fly_version=None,
@@ -627,7 +631,7 @@ def derive_profile_from_report(report: dict[str, Any]) -> CompatibilityProfile |
         max_speed_mps=speed_max if speed_max is not None and speed_max > 0 else 10.0,
         min_altitude_m=20.0,
         max_regulatory_altitude_m=120.0,
-        max_mission_distance_m=5000.0,
+        max_mission_distance_m=MINI5_PRO_MISSION_DISTANCE_CEILING_M,
         nominal_flight_time_min=24.0,
         min_battery_reserve_percent=30.0,
         action_support={
@@ -658,6 +662,8 @@ def derive_profile_from_report(report: dict[str, Any]) -> CompatibilityProfile |
         field_tested=False,
         notes=notes,
     )
+    reconcile_mini5_pro_distance_policy(profile)
+    return profile
 
 
 def _compatibility(report: dict[str, Any]) -> dict[str, Any]:

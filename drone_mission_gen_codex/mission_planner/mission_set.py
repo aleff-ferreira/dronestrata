@@ -158,11 +158,29 @@ def validate_segmented_mission_set(
             )
         )
     overlap = _metadata_integer(metadata, "segment_overlap", 0, aggregate_issues)
-    if len(missions) > 1 and overlap < 1:
+    exact_observation_contract = metadata.get("exact_observation_contract", False)
+    if not isinstance(exact_observation_contract, bool):
+        aggregate_issues.append(
+            _issue(
+                "mission-set-exact-observation-contract-invalid",
+                "Mission-set exact_observation_contract must be a boolean.",
+                "mission_set.exact_observation_contract",
+            )
+        )
+        exact_observation_contract = False
+    if len(missions) > 1 and overlap < 1 and not exact_observation_contract:
         aggregate_issues.append(
             _issue(
                 "mission-set-overlap-required",
                 "A multi-file mission set must repeat at least one boundary waypoint so continuity can be verified.",
+                "mission_set.segment_overlap",
+            )
+        )
+    if exact_observation_contract and overlap != 0:
+        aggregate_issues.append(
+            _issue(
+                "mission-set-exact-observation-overlap",
+                "An exact observation contract requires zero segment overlap so no shutter action is repeated.",
                 "mission_set.segment_overlap",
             )
         )
@@ -302,6 +320,7 @@ def validate_segmented_mission_set(
         "segment_count": len(missions),
         "segment_waypoint_limit": declared_limit,
         "segment_overlap": overlap,
+        "exact_observation_contract": exact_observation_contract,
         "unique_waypoint_count": unique_waypoint_count,
         "unique_photo_count": unique_photo_count,
         "executed_photo_action_count": executed_photo_action_count,

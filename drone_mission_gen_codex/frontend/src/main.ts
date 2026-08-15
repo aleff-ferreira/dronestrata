@@ -10,6 +10,7 @@ import maplibregl, {
 
 import { createDefaultState, FOREST_PRESET } from "./core/defaults";
 import { CAPTURE_PRESETS, recommendedCaptureMethod, recommendedPhotoIntervalSec } from "./core/capture";
+import { effectiveMissionDistanceLimitM } from "./core/distancePolicy";
 import type {
   Basemap,
   CompatibilityProfile,
@@ -23,9 +24,25 @@ import type {
   WaypointDirectoryReport
 } from "./core/models";
 import { buildMission, missionToBackendSpec, segmentedMissionSetToBackendSpec } from "./core/mission";
+import {
+  acquisitionInputSignature,
+  formatCheckValue,
+  humanizeCheckName,
+  normalizeOptimizedMission,
+  withPilotReviewSettings
+} from "./core/acquisitionPlan";
 import { validateLocal } from "./core/validation";
 import { polygonAreaM2 } from "./core/geo";
-import { downloadJson, loadSavedState, readFile, readFileAsDataUrl, saveState } from "./storage";
+import {
+  clearAcquisitionPlan,
+  downloadJson,
+  loadSavedAcquisitionPlan,
+  loadSavedState,
+  readFile,
+  readFileAsDataUrl,
+  saveAcquisitionPlan,
+  saveState
+} from "./storage";
 import { styleFor } from "./mapStyle";
 import {
   draftLinesGeojson,
@@ -203,8 +220,39 @@ root.innerHTML = `
 // ============================================================ STATE
 
 let state: MissionState = loadSavedState();
-let mission: MissionPlan = buildMission(state, state.gridGenerated);
-let validation: ValidationReport = validateLocal(mission, state);
+let optimizedMission: MissionPlan | null = null;
+let acquisitionManifest: Record<string, any> | null = null;
+let acquisitionSourceSignature: string | null = null;
+const storedAcquisitionPlan = loadSavedAcquisitionPlan();
+if (storedAcquisitionPlan.status === "plan" && storedAcquisitionPlan.plan.signature === acquisitionInputSignature(state)) {
+  optimizedMission = storedAcquisitionPlan.plan.optimizedMission;
+  acquisitionManifest = storedAcquisitionPlan.plan.acquisitionManifest;
+  acquisitionSourceSignature = storedAcquisitionPlan.plan.signature;
+  showToast("Restored optimized acquisition plan.");
+} else if (storedAcquisitionPlan.status !== "none") {
+  clearAcquisitionPlan();
+  showToast(storedAcquisitionPlan.status === "plan"
+    ? "Saved optimized acquisition plan discarded: mission inputs changed since it was computed. Re-optimize to restore."
+    : "Saved optimized acquisition plan discarded: the stored record was unreadable.");
+}
+let mission: MissionPlan;
+let validation: ValidationReport;
+try {
+  mission = activeMission();
+  validation = validateLocal(mission, state);
+} catch (error) {
+  // A restored plan that the decoder accepted but validation cannot walk
+  // must not boot-loop the planner: discard it (fail closed) and fall back to
+  // the locally generated mission instead of crashing at module load.
+  if (!optimizedMission) throw error;
+  optimizedMission = null;
+  acquisitionManifest = null;
+  acquisitionSourceSignature = null;
+  clearAcquisitionPlan();
+  showToast("Saved optimized acquisition plan discarded: the stored record could not be validated.");
+  mission = activeMission();
+  validation = validateLocal(mission, state);
+}
 const undoStack: MissionState[] = [];
 const redoStack: MissionState[] = [];
 let simulator: MissionSimulator | null = null;
@@ -430,6 +478,30 @@ const sheet = new Sheet({
     recompute();
   },
   simulate: openSimulation,
+  optimizeAcquisition: () => openAcquisitionOptimizer(),
+  acquisitionSummary: () => acquisitionManifest ? {
+    level_count: acquisitionManifest.levels?.length ?? 0,
+    photograph_count: acquisitionManifest.estimate?.photograph_count ?? 0,
+    target_product_tier: acquisitionManifest.target_product_tier,
+    oblique_tie_count: acquisitionManifest.selected_design?.oblique_tie_count ?? 0,
+    flight_distance_m: acquisitionManifest.estimate?.flight_distance_m ?? 0
+  } : null,
+  downloadAcquisitionManifest: () => {
+    if (acquisitionManifest) downloadJson(`${state.settings.name}.acquisition-manifest.json`, acquisitionManifest);
+  },
+  discardAcquisitionPlan: () => {
+    // Operator escape named by the server's manifest refusals: fly the
+    // locally generated route without an acquisition claim. The flight
+    // parameters the plan applied stay as the operator sees them.
+    if (!optimizedMission && !acquisitionManifest) return;
+    pushUndo();
+    optimizedMission = null;
+    acquisitionManifest = null;
+    acquisitionSourceSignature = null;
+    clearAcquisitionPlan();
+    recompute();
+    showToast("Optimized acquisition plan discarded. The locally generated route is active; exports carry no acquisition manifest or evidence claim.");
+  },
   applyAltitude: applyAltitudeToGeometry,
   saveState: () => saveState(state)
 });
@@ -526,7 +598,7 @@ function redo(): void {
 }
 
 function recomputeLight(): void {
-  mission = buildMission(state, state.gridGenerated);
+  mission = activeMission();
   validation = validateLocal(mission, state);
   refreshMapData();
   refreshCta();
@@ -534,10 +606,27 @@ function recomputeLight(): void {
 }
 
 function recompute(): void {
-  mission = buildMission(state, state.gridGenerated);
+  mission = activeMission();
   validation = validateLocal(mission, state);
   saveState(state);
   refreshAll();
+}
+
+function activeMission(): MissionPlan {
+  if (optimizedMission && acquisitionSourceSignature === acquisitionInputSignature(state)) {
+    // Pilot-review settings (obstacle avoidance acknowledgement, RTH, wind
+    // risk, ...) are not bound by the signature, so they are read live
+    // instead of from the applied snapshot.
+    return withPilotReviewSettings(optimizedMission, state.settings);
+  }
+  if (optimizedMission || acquisitionManifest) {
+    optimizedMission = null;
+    acquisitionManifest = null;
+    acquisitionSourceSignature = null;
+    clearAcquisitionPlan();
+    showToast("Optimized acquisition plan cleared — inputs changed. Re-optimize to restore.");
+  }
+  return buildMission(state, state.gridGenerated);
 }
 
 function refreshAll(): void {
@@ -557,6 +646,186 @@ function applyAltitudeToGeometry(): void {
   state.manualPoints = state.manualPoints.map((p) => ({ ...p, alt_m: a }));
   if (state.poi) state.poi = { ...state.poi, alt_m: a };
   recompute();
+}
+
+function openAcquisitionOptimizer(): void {
+  if (state.polygon.length < 3) {
+    showToast("Draw an AOI polygon before optimizing acquisition geometry.");
+    return;
+  }
+  document.getElementById("acquisitionOptimizerOverlay")?.remove();
+  const currentGsd = mission.stats?.gsd_cm_px ?? 2.5;
+  const profileMax = state.profile?.max_regulatory_altitude_m ?? state.settings.max_regulatory_altitude_m;
+  const effectiveMax = Math.min(250, profileMax);
+  const overlay = document.createElement("div");
+  overlay.id = "acquisitionOptimizerOverlay";
+  overlay.className = "modalOverlay";
+  overlay.innerHTML = `
+    <div class="modalCard acquisitionOptimizerModal" role="dialog" aria-modal="true" aria-labelledby="acquisitionOptimizerTitle">
+      <div class="modalHeader">
+        <div>
+          <h2 id="acquisitionOptimizerTitle" class="modalTitle">Optimize evidence-driven acquisition</h2>
+          <p class="modalSubtitle">Searches camera networks from footprint, GSD, relief, matchability, ray diversity, boundary support, route cost, and target product claim. It does not assume 1+4+16 or fixed 60% overlap.</p>
+        </div>
+        <button class="modalClose" id="acquisitionOptimizerClose" aria-label="Close">x</button>
+      </div>
+      <div class="modalBody">
+        <div class="acquisitionFormGrid">
+          <label><span>Target product</span><select id="acquisitionTier">
+            <option value="survey">Survey</option>
+            <option value="reconnaissance">Reconnaissance</option>
+            <option value="qualified_fallback">Qualified fallback</option>
+          </select></label>
+          <label><span>Target GSD (cm/pixel)</span><input id="acquisitionGsd" type="number" min="0.1" max="100" step="0.1" value="${Number(currentGsd).toFixed(2)}" /></label>
+          <label><span>Operational maximum altitude (m)</span><input id="acquisitionMaxAltitude" type="number" min="5" max="${effectiveMax}" step="1" value="${effectiveMax}" /></label>
+          <label><span>Minimum altitude (m)</span><input id="acquisitionMinAltitude" type="number" min="1" max="${effectiveMax}" step="1" value="${state.profile?.min_altitude_m ?? 20}" /></label>
+          <label><span>Terrain relief (m)</span><input id="acquisitionTerrainRelief" type="number" min="0" max="500" step="1" value="0" /></label>
+          <label><span>Canopy/object relief (m)</span><input id="acquisitionCanopyRelief" type="number" min="0" max="250" step="1" value="20" /></label>
+          <label><span>Expected matchability</span><select id="acquisitionMatchability">
+            <option value="good">Good / distinctive</option>
+            <option value="medium" selected>Medium</option>
+            <option value="poor">Poor / repetitive canopy</option>
+          </select></label>
+          <label><span>Altitude reference</span><select id="acquisitionAltitudeReference">
+            <option value="above_takeoff">Above takeoff (relief-conservative)</option>
+          </select></label>
+          <label><span>Minimum clearance over highest relief (m)</span><input id="acquisitionClearance" type="number" min="2" max="200" step="1" value="15" /></label>
+          <label class="acquisitionCheckbox"><input id="acquisitionObliques" type="checkbox" checked /><span>Allow optimizer-selected oblique ties</span></label>
+        </div>
+        <div class="tinyHint strongHint">Generated flight altitudes are capped at ${effectiveMax.toFixed(0)} m here: the lower profile/operational limit wins, and 250 m is absolute. Relief inputs conservatively raise the above-takeoff clearance floor; they are not a terrain model. DSM-backed terrain following is not emitted by this exporter.</div>
+        <div id="acquisitionOptimizerResult" class="reportPlain compact"></div>
+        <div class="modalActions">
+          <button class="chipBtn" id="acquisitionOptimizerCancel">Cancel</button>
+          <button class="primaryCta compact" id="acquisitionOptimizerRun">Simulate and optimize</button>
+          <button class="primaryCta compact success" id="acquisitionOptimizerApply" hidden>Apply optimized route</button>
+        </div>
+      </div>
+    </div>
+  `;
+  document.body.appendChild(overlay);
+  const close = () => overlay.remove();
+  overlay.addEventListener("click", (event) => { if (event.target === overlay) close(); });
+  document.getElementById("acquisitionOptimizerClose")?.addEventListener("click", close);
+  document.getElementById("acquisitionOptimizerCancel")?.addEventListener("click", close);
+  let pending: { manifest: Record<string, any>; mission: any } | null = null;
+  const applyButton = () => document.getElementById("acquisitionOptimizerApply") as HTMLButtonElement | null;
+  document.getElementById("acquisitionOptimizerRun")?.addEventListener("click", async () => {
+    const button = document.getElementById("acquisitionOptimizerRun") as HTMLButtonElement;
+    const resultBox = document.getElementById("acquisitionOptimizerResult")!;
+    const value = (id: string) => Number((document.getElementById(id) as HTMLInputElement).value);
+    // A previous search's plan must not stay applicable while a new search
+    // runs or after it fails: only the plan shown in the result box is
+    // ever the one Apply installs.
+    pending = null;
+    const apply = applyButton();
+    if (apply) apply.hidden = true;
+    button.disabled = true;
+    button.textContent = "Searching camera networks…";
+    resultBox.innerHTML = "<p>Evaluating connected view graphs, per-cell rays, GSD support, boundary coverage, and flight cost.</p>";
+    try {
+      const response = await fetch("/api/acquisition/optimize", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: state.settings.name,
+          polygon: state.polygon,
+          camera: state.profile?.camera ?? state.camera,
+          target_product_tier: (document.getElementById("acquisitionTier") as HTMLSelectElement).value,
+          target_gsd_cm_px: value("acquisitionGsd"),
+          operational_min_altitude_m: value("acquisitionMinAltitude"),
+          operational_max_altitude_m: value("acquisitionMaxAltitude"),
+          terrain_relief_m: value("acquisitionTerrainRelief"),
+          canopy_relief_m: value("acquisitionCanopyRelief"),
+          minimum_clearance_m: value("acquisitionClearance"),
+          expected_matchability: (document.getElementById("acquisitionMatchability") as HTMLSelectElement).value,
+          altitude_reference: (document.getElementById("acquisitionAltitudeReference") as HTMLSelectElement).value,
+          allow_oblique_views: (document.getElementById("acquisitionObliques") as HTMLInputElement).checked,
+          speed_mps: state.settings.speed_mps,
+          capture_dwell_s: state.settings.hover_before_photo_sec,
+          capture_method: "waypoint",
+          preferred_heading_deg: state.settings.grid_angle_deg,
+          max_mission_distance_m: effectiveMissionDistanceLimitM(state.profile)
+        })
+      });
+      const result = await response.json().catch(() => ({} as any));
+      if (response.status === 401 || response.status === 403) {
+        // Authentication problem, not a geometric result: say so explicitly
+        // instead of reporting "No exportable plan".
+        resultBox.innerHTML = `<p><strong>Server authorization required.</strong> ${esc(String(result.error ?? "Pair this browser with the DroneStrata server."))} Open the paired DroneStrata URL in this browser, then run the optimization again. No camera-network search was performed.</p>`;
+        pending = null;
+        return;
+      }
+      if (!response.ok || !result.ok) {
+        const reasons = result.manifest?.reasons ?? [result.error ?? "No feasible camera network was found."];
+        const failed = result.manifest?.closest_attempts?.[0]?.checks?.filter((check: any) => !check.passed) ?? [];
+        resultBox.innerHTML = `<p><strong>No exportable plan.</strong> ${reasons.map((reason: string) => esc(reason)).join(" ")}</p>${failed.length ? `<ul>${failed.map((check: any) => `<li>${esc(humanizeCheckName(String(check.name)))}: ${formatCheckValue(check.observed)} observed; ${formatCheckValue(check.required)} required</li>`).join("")}</ul>` : ""}${result.manifest ? `<div class="modalActions"><button class="chipBtn" id="acquisitionInfeasibilityDownload">Download infeasibility record</button></div>` : ""}`;
+        if (result.manifest) {
+          document.getElementById("acquisitionInfeasibilityDownload")?.addEventListener("click", () => {
+            downloadJson(`${state.settings.name}.acquisition-infeasibility.json`, result.manifest);
+          });
+        }
+        pending = null;
+        return;
+      }
+      pending = result;
+      const manifest = result.manifest;
+      const coverage = manifest.acquisition_geometry_qa?.coverage ?? {};
+      const levels = Array.isArray(manifest.levels) ? manifest.levels : [];
+      const batterySegments = Number(manifest.estimate.battery_segments);
+      resultBox.innerHTML = `
+        <p><strong>${Number(manifest.estimate.photograph_count)} photos across ${levels.length} level${levels.length === 1 ? "" : "s"}.</strong> ${Number(manifest.estimate.flight_distance_m).toFixed(0)} m, ${Number(manifest.estimate.flight_time_min).toFixed(1)} min, ${batterySegments} battery segment${batterySegments === 1 ? "" : "s"}.</p>
+        <ul>${levels.map((level: any) => `<li>${esc(String(level.level_id))} ${esc(String(level.role ?? ""))}: ${Number(level.altitude_m).toFixed(0)} m, ${Math.round(100 * Number(level.forward_overlap))}%/${Math.round(100 * Number(level.side_overlap))}% forward/side overlap, heading ${Number(level.heading_deg).toFixed(0)}°, ${Number(level.planned_image_count)} photos</li>`).join("")}</ul>
+        <p>Fine measured geometry proxy ${(100 * Number(coverage.fine_geometry_authoritative_fraction ?? 0)).toFixed(1)}%; boundary two-view support ${(100 * Number(coverage.boundary_two_view_fraction ?? 0)).toFixed(1)}%; ${Number(manifest.parent_child_graph.global_view_graph.edge_count)} bounded match pairs.</p>
+        <p>${esc(String(manifest.decisions?.[0] ?? "Constraints passed."))}</p>
+      `;
+      const readyApply = applyButton();
+      if (readyApply) readyApply.hidden = false;
+    } catch (error) {
+      resultBox.textContent = `Optimization failed: ${(error as Error).message}`;
+      pending = null;
+    } finally {
+      button.disabled = false;
+      button.textContent = "Simulate and optimize";
+    }
+  });
+  document.getElementById("acquisitionOptimizerApply")?.addEventListener("click", () => {
+    if (!pending) return;
+    pushUndo();
+    acquisitionManifest = pending.manifest;
+    const settings = pending.mission?.settings ?? {};
+    state.settings.altitude_m = Number(settings.altitude_m ?? state.settings.altitude_m);
+    state.settings.frontal_overlap = Number(settings.frontal_overlap ?? state.settings.frontal_overlap);
+    state.settings.side_overlap = Number(settings.side_overlap ?? state.settings.side_overlap);
+    state.settings.grid_angle_deg = Number(settings.grid_angle_deg ?? state.settings.grid_angle_deg);
+    state.settings.photo_spacing_m = Number(pending.mission?.stats?.trigger_spacing_m ?? state.settings.photo_spacing_m);
+    state.settings.photo_action_strategy = String(settings.photo_action_strategy ?? state.settings.photo_action_strategy);
+    state.settings.capture_method = "waypoint";
+    state.settings.trigger_mode = "waypoint";
+    state.settings.manual_interval_required = false;
+    // The plan's RTH recommendation (its highest level, capped at the
+    // ceiling) becomes the operator-visible setting; RTH is pilot-review
+    // afterwards and no longer frozen in the applied snapshot.
+    if (typeof settings.rth_height_m === "number" && Number.isFinite(settings.rth_height_m) && settings.rth_height_m > 0) {
+      state.settings.rth_height_m = settings.rth_height_m;
+    }
+    state.gridGenerated = true;
+    const appliedMission = normalizeOptimizedMission(pending.mission, state, pending.manifest);
+    const appliedSignature = acquisitionInputSignature(state);
+    optimizedMission = appliedMission;
+    acquisitionSourceSignature = appliedSignature;
+    mission = withPilotReviewSettings(appliedMission, state.settings);
+    validation = validateLocal(mission, state);
+    saveState(state);
+    saveAcquisitionPlan({
+      optimizedMission: appliedMission,
+      acquisitionManifest: pending.manifest,
+      signature: appliedSignature
+    });
+    refreshAll();
+    fitMission();
+    close();
+    showToast(`Applied ${pending.manifest.estimate.photograph_count} evidence-optimized capture observations.`);
+  });
 }
 
 // ============================================================ CTA / HINT
@@ -1250,7 +1519,7 @@ async function exportKmz(): Promise<void> {
   }
   try {
     const segmentedPayload = segmentedMissionSetToBackendSpec(state, mission);
-    const packageOption = segmentedPayload ? "audit" : state.exportPackage;
+    const packageOption = segmentedPayload || acquisitionManifest ? "audit" : state.exportPackage;
     const query = packageOption === "kmz"
       ? ""
       : packageOption === "instructions"
@@ -1258,6 +1527,7 @@ async function exportKmz(): Promise<void> {
         : "?package=audit";
     const exportBody = (reason: string | null): string => JSON.stringify({
       ...(segmentedPayload ? segmentedPayload : { mission: missionToBackendSpec(state, mission) }),
+      ...(acquisitionManifest ? { acquisition_manifest: acquisitionManifest } : {}),
       user_acknowledgements: state.acknowledgements,
       obstacle_avoidance: {
         mode: state.settings.obstacle_avoidance_mode,
@@ -1297,14 +1567,22 @@ async function exportKmz(): Promise<void> {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
+    // Name and toast follow the package that was actually requested: a
+    // manifest-forced audit package must never masquerade as a bare KMZ.
     a.download = segmentedPayload
       ? `${state.settings.name}.segmented-missions.zip`
-      : state.exportPackage === "kmz"
+      : packageOption === "kmz"
         ? `${state.settings.name}.kmz`
         : `${state.settings.name}.export.zip`;
     a.click();
     URL.revokeObjectURL(url);
-    showToast(segmentedPayload ? "Segmented mission package downloaded." : state.exportPackage === "kmz" ? "KMZ downloaded." : "Export package downloaded.");
+    showToast(segmentedPayload
+      ? "Segmented mission package downloaded."
+      : packageOption === "kmz"
+        ? "KMZ downloaded."
+        : acquisitionManifest
+          ? "Audit package downloaded (includes acquisition manifest)."
+          : "Export package downloaded.");
     showPostExportTutorial();
   } catch (err) {
     showToast(`Export failed: ${(err as Error).message}`);
@@ -1602,6 +1880,7 @@ function installPayload(): object {
     waypoint_root: state.installTool.waypointRoot,
     placeholder_selector: state.installTool.selectedPlaceholder || undefined,
     ...(segmentedPayload ?? { mission: missionToBackendSpec(state, mission) }),
+    ...(acquisitionManifest ? { acquisition_manifest: acquisitionManifest } : {}),
     user_acknowledgements: state.acknowledgements,
     obstacle_avoidance: {
       mode: state.settings.obstacle_avoidance_mode,
@@ -1664,7 +1943,7 @@ async function scanDjiFlyInstall(): Promise<void> {
         waypointReport.placeholder ?? null
       );
     }
-    const refreshedMission = buildMission(state, state.gridGenerated);
+    const refreshedMission = activeMission();
     const segmented = refreshedMission.settings.photo_action_strategy === "segmented_wpml_stop_and_shoot";
     const selected = (
       segmented ? firstRoot?.selected_companion_template : firstRoot?.selected_placeholder

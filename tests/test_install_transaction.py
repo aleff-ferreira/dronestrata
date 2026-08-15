@@ -334,6 +334,38 @@ def test_active_profile_is_copied_to_private_mutable_state_without_changing_seed
     assert active.stat().st_mode & 0o077 == 0
 
 
+def test_active_mini5_profile_migrates_legacy_distance_once_and_preserves_later_lower_limit(tmp_path: Path) -> None:
+    active = tmp_path / "private" / "profiles" / "active.json"
+    active.parent.mkdir(parents=True)
+    legacy = fake_profile()
+    legacy.aircraft_name = "DJI Mini 5 Pro"
+    legacy.max_mission_distance_m = 5_000.0
+    legacy.safety_support = {"obstacle_avoidance_encoded_in_kmz": False}
+    save_profile(legacy, active)
+
+    service = FlightPackageService(
+        profile_path=active,
+        profile_seed_path=tmp_path / "unused-seed.json",
+        payload_store_dir=tmp_path / "payloads",
+        install_plan_dir=tmp_path / "plans",
+    )
+    migrated = service.load_profile(with_default_camera=False)
+    assert migrated.max_mission_distance_m == 18_000.0
+    assert migrated.safety_support["mission_distance_policy"]["equipment_ceiling_m"] == 18_000.0
+    assert migrated.safety_support["obstacle_avoidance_encoded_in_kmz"] is False
+    assert active.stat().st_mode & 0o077 == 0
+
+    migrated.max_mission_distance_m = 5_000.0
+    service._save_profile_atomic(migrated)
+    FlightPackageService(
+        profile_path=active,
+        profile_seed_path=tmp_path / "unused-seed.json",
+        payload_store_dir=tmp_path / "payloads-2",
+        install_plan_dir=tmp_path / "plans-2",
+    )
+    assert load_profile(active).max_mission_distance_m == 5_000.0
+
+
 def test_apply_rejects_mission_profile_and_placeholder_drift(tmp_path: Path) -> None:
     root = tmp_path / "waypoint"
     (root / "capability").mkdir(parents=True)

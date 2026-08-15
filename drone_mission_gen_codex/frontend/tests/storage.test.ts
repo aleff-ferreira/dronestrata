@@ -1,8 +1,16 @@
 // @vitest-environment jsdom
 import { beforeEach, describe, expect, it } from "vitest";
+import { acquisitionInputSignature, normalizeOptimizedMission } from "../src/core/acquisitionPlan";
 import { createDefaultState } from "../src/core/defaults";
+import { EVIDENCE_OPTIMIZED_MISSION_SOURCE } from "../src/core/mission";
 import type { MissionState } from "../src/core/models";
-import { loadSavedState, saveState } from "../src/storage";
+import {
+  clearAcquisitionPlan,
+  loadSavedAcquisitionPlan,
+  loadSavedState,
+  saveAcquisitionPlan,
+  saveState
+} from "../src/storage";
 
 
 describe("saved mission state", () => {
@@ -51,5 +59,68 @@ describe("saved mission state", () => {
 
     expect(restored.basemap).toBe("offline");
     expect(restored.preferredBasemap).toBe("offline");
+  });
+});
+
+describe("saved acquisition plan", () => {
+  beforeEach(() => localStorage.clear());
+
+  function appliedPlan() {
+    const state = createDefaultState();
+    state.polygon = [
+      { lat: 0, lon: 0 },
+      { lat: 0, lon: 0.001 },
+      { lat: 0.001, lon: 0.001 }
+    ];
+    const optimizedMission = normalizeOptimizedMission({
+      // The server always plans explicit waypoint capture (one bound
+      // observation per capture waypoint); the decoder refuses anything else.
+      settings: { altitude_m: 48, speed_mps: 4, capture_method: "waypoint", trigger_mode: "waypoint" },
+      waypoints: [{
+        point: { lat: 0, lon: 0, alt_m: 48 },
+        altitude_m: 48,
+        speed_mps: 4,
+        gimbal_pitch_deg: -90,
+        heading_mode: "followWayline",
+        photo: true,
+        risky: false
+      }],
+      stats: {
+        gsd_cm_px: 1.6,
+        footprint_width_m: 60,
+        footprint_height_m: 45,
+        line_spacing_m: 27,
+        trigger_spacing_m: 18,
+        estimated_image_count: 1,
+        estimated_flight_time_min: 1.5,
+        estimated_distance_m: 120,
+        battery_segments: 1
+      },
+      source: EVIDENCE_OPTIMIZED_MISSION_SOURCE
+    }, state, null);
+    return {
+      optimizedMission,
+      acquisitionManifest: { estimate: { photograph_count: 1 } },
+      signature: acquisitionInputSignature(state)
+    };
+  }
+
+  it("reports none when nothing was ever applied", () => {
+    expect(loadSavedAcquisitionPlan()).toEqual({ status: "none" });
+  });
+
+  it("round-trips an applied plan under its own storage key", () => {
+    const plan = appliedPlan();
+    saveAcquisitionPlan(plan);
+
+    expect(loadSavedAcquisitionPlan()).toEqual({ status: "plan", plan });
+
+    clearAcquisitionPlan();
+    expect(loadSavedAcquisitionPlan()).toEqual({ status: "none" });
+  });
+
+  it("reports a corrupted record as invalid so the app can discard it with an explanation", () => {
+    localStorage.setItem("drone-mission-planner.acquisition-plan.v1", "{corrupt");
+    expect(loadSavedAcquisitionPlan()).toEqual({ status: "invalid" });
   });
 });

@@ -10,6 +10,16 @@ import {
   SEGMENTED_CAPTURE_WAYPOINT_OVERLAP
 } from "./capture";
 
+// Mission source stamped by the backend acquisition optimizer. A mission with
+// exactly this source carries an evidence-checked capture contract (one
+// shutter action bound to each planned observation), so heuristics that
+// re-derive capture geometry from overlap settings must not contradict it.
+export const EVIDENCE_OPTIMIZED_MISSION_SOURCE = "dronestrata_evidence_optimized";
+
+export function isEvidenceOptimizedMissionSource(source: string | null | undefined): boolean {
+  return source === EVIDENCE_OPTIMIZED_MISSION_SOURCE;
+}
+
 function makeWaypoints(points: Point[], state: MissionState, photo: boolean): Waypoint[] {
   const waypointPhotoActions = photo
     && state.settings.trigger_mode === "waypoint"
@@ -144,6 +154,7 @@ export interface SegmentedMissionSet {
   segmentOverlap: number;
   totalCaptureWaypoints: number;
   totalExecutedPhotoActions: number;
+  exactObservationContract: boolean;
   missions: MissionPlan[];
 }
 
@@ -164,7 +175,15 @@ export function buildSegmentedWaypointPhotoMissions(state: MissionState, builtMi
   if (builtMission.settings.photo_action_strategy !== "segmented_wpml_stop_and_shoot") return null;
   const maxWaypoints = state.profile?.max_waypoints ?? 200;
   const segmentWaypointLimit = safeWaypointPhotoSegmentLimit(maxWaypoints);
-  const segmentOverlap = Math.min(SEGMENTED_CAPTURE_WAYPOINT_OVERLAP, Math.max(0, segmentWaypointLimit - 1));
+  // An evidence-optimized route binds exactly one captured file to each
+  // planned observation. Ordinary segment overlap intentionally repeats a
+  // boundary shutter action; that would create an unbound extra observation.
+  // Keep legacy segmentation unchanged, but make optimized segmentation an
+  // exact, non-overlapping partition of the immutable capture sequence.
+  const exactObservationContract = isEvidenceOptimizedMissionSource(builtMission.source);
+  const segmentOverlap = exactObservationContract
+    ? 0
+    : Math.min(SEGMENTED_CAPTURE_WAYPOINT_OVERLAP, Math.max(0, segmentWaypointLimit - 1));
   const waypoints = builtMission.waypoints;
   if (!waypoints.length) return null;
   const missions: MissionPlan[] = [];
@@ -222,6 +241,7 @@ export function buildSegmentedWaypointPhotoMissions(state: MissionState, builtMi
       (count, mission) => count + mission.waypoints.filter((waypoint) => waypoint.photo).length,
       0
     ),
+    exactObservationContract,
     missions
   };
 }
@@ -238,6 +258,7 @@ export function segmentedMissionSetToBackendSpec(state: MissionState, builtMissi
       segment_overlap: set.segmentOverlap,
       total_capture_waypoints: set.totalCaptureWaypoints,
       total_executed_photo_actions: set.totalExecutedPhotoActions,
+      exact_observation_contract: set.exactObservationContract,
       operator_note: "Fly the generated DJI Fly missions in order. All photos belong to one orthomosaic dataset; battery swaps between segments are expected."
     },
     mission_segments: set.missions.map((segment) => missionToBackendSpec(state, segment))

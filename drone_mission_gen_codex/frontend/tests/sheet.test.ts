@@ -121,6 +121,8 @@ describe("Sheet capture workflow", () => {
     sheet.render();
     expect(document.getElementById("sheetBody")!.textContent).toContain("Take photos for orthomosaic");
     expect(document.getElementById("sheetBody")!.textContent).toContain("Orthophotos require systematic overlapping photos");
+    expect(document.getElementById("sheetBody")!.textContent).toContain("Evidence-driven acquisition");
+    expect(document.getElementById("sheetBody")!.textContent).toContain("Optimize acquisition");
   });
 
   it("renders obstacle avoidance, acknowledgement export, and DJI Fly loading tutorial", () => {
@@ -170,6 +172,73 @@ describe("Sheet capture workflow", () => {
     expect(text).toContain("Operator's phone");
     expect(text).toContain("Portable Device/MTP");
     expect(text).toContain("/mnt/c");
+  });
+
+  it("offers discard and manifest download only while an optimized plan is applied", () => {
+    document.body.innerHTML = `
+      <section id="sheet" data-mode="half">
+        <div id="sheetHandle"></div>
+        <span id="readinessPill"></span>
+        <span id="readinessText"></span>
+        <span id="missionTitle"></span>
+        <div id="sheetBody"></div>
+      </section>
+    `;
+    const state = createDefaultState();
+    state.sheetMode = "half";
+    state.polygon = [
+      { lat: 0, lon: 0 },
+      { lat: 0, lon: 0.001 },
+      { lat: 0.001, lon: 0.001 }
+    ];
+    const discardAcquisitionPlan = vi.fn();
+    const downloadAcquisitionManifest = vi.fn();
+    const host = {
+      state,
+      mission: () => buildMission(state),
+      validation: () => validateLocal(buildMission(state), state),
+      exportReady: () => true,
+      hasGeometry: () => true,
+      hasGrid: () => false,
+      setSetting: vi.fn(),
+      resolveAction: vi.fn(),
+      importPlaceholder: vi.fn(),
+      exportKmz: vi.fn(),
+      exportCapabilityProbe: vi.fn(),
+      browseInstallRoot: vi.fn(),
+      scanDjiFlyInstall: vi.fn(),
+      dryRunDjiFlyInstall: vi.fn(),
+      applyDjiFlyInstall: vi.fn(),
+      setInstallRoot: vi.fn(),
+      setInstallPlaceholder: vi.fn(),
+      simulate: vi.fn(),
+      optimizeAcquisition: vi.fn(),
+      acquisitionSummary: (): Record<string, any> | null => null,
+      downloadAcquisitionManifest,
+      discardAcquisitionPlan,
+      applyAltitude: vi.fn(),
+      saveState: vi.fn()
+    };
+    const sheet = new Sheet(host);
+    sheet.render();
+    expect(document.getElementById("discardAcquisitionPlanBtn")).toBeNull();
+    expect(document.getElementById("downloadAcquisitionManifestBtn")).toBeNull();
+
+    host.acquisitionSummary = () => ({
+      level_count: 2,
+      photograph_count: 14,
+      target_product_tier: "survey",
+      oblique_tie_count: 0,
+      flight_distance_m: 511
+    });
+    sheet.render();
+    const text = document.getElementById("sheetBody")!.textContent ?? "";
+    expect(text).toContain("2 levels · 14 photos");
+    expect(text).toContain("Re-optimize");
+    (document.getElementById("discardAcquisitionPlanBtn") as HTMLButtonElement).click();
+    (document.getElementById("downloadAcquisitionManifestBtn") as HTMLButtonElement).click();
+    expect(discardAcquisitionPlan).toHaveBeenCalledTimes(1);
+    expect(downloadAcquisitionManifest).toHaveBeenCalledTimes(1);
   });
 
   it("enables apply only for an unexpired server plan and states MTP limits", () => {

@@ -1,4 +1,6 @@
 import { haversineM, pathDistanceM, polygonAreaM2, polygonSelfIntersects } from "./geo";
+import { effectiveMissionDistanceLimitM } from "./distancePolicy";
+import { isEvidenceOptimizedMissionSource } from "./mission";
 import type { IssueCategory, MissionPlan, MissionState, ValidationIssue, ValidationReport } from "./models";
 import {
   activeCaptureSpacingM,
@@ -41,6 +43,7 @@ export function validateLocal(mission: MissionPlan, state: MissionState): Valida
   const issues: ValidationIssue[] = [];
   const profile = state.profile;
   const settings = mission.settings;
+  const evidenceOptimized = isEvidenceOptimizedMissionSource(mission.source);
   const limitsConfirmed = Boolean(profile?.verified);
   const maxWaypoints = limitsConfirmed ? profile?.max_waypoints ?? 200 : 200;
   const minSpeed = limitsConfirmed ? profile?.min_speed_mps ?? 1 : 1;
@@ -74,11 +77,18 @@ export function validateLocal(mission: MissionPlan, state: MissionState): Valida
   }
   if (state.settings.capture_mode === "orthomosaic") {
     const camera = state.profile?.camera ?? state.camera;
-    const quality = captureQuality(state, camera);
+    const quality = captureQuality(state, camera, mission.source);
     const fp = imageFootprint(camera, settings.altitude_m);
     const spacing = activeCaptureSpacingM(camera, state);
     if (settings.frontal_overlap < 0.75 || settings.side_overlap < 0.70) {
-      issues.push(issue("warning", "orthomosaic-overlap-too-low", "Overlap is too low for a reliable orthomosaic.", undefined, "pilot_review", "Apply the orthomosaic-safe overlap preset or increase front/side overlap.", "Low overlap can create gaps or weak stitching even if the KMZ file is valid."));
+      if (evidenceOptimized) {
+        // The optimizer verified this overlap against per-cell acquisition
+        // constraints; recommending the overlap preset here would silently
+        // destroy the manifest binding, so report a neutral notice instead.
+        issues.push(issue("info", "evidence-optimized-overlap", "Reduced overlap is evidence-checked by the acquisition optimizer; reconstruction QA still decides the delivered tier.", undefined, "ready"));
+      } else {
+        issues.push(issue("warning", "orthomosaic-overlap-too-low", "Overlap is too low for a reliable orthomosaic.", undefined, "pilot_review", "Apply the orthomosaic-safe overlap preset or increase front/side overlap.", "Low overlap can create gaps or weak stitching even if the KMZ file is valid."));
+      }
     }
     if (settings.speed_mps > 6) {
       issues.push(issue("warning", "photo-speed-too-high", "Flight speed is high for sharp mapping photos.", undefined, "pilot_review", "Use the photo-safe speed preset or reduce speed in wind.", "Fast flight can cause blur and inconsistent intervals."));
@@ -137,10 +147,15 @@ export function validateLocal(mission: MissionPlan, state: MissionState): Valida
   if (mission.waypoints.length > maxWaypoints && !segmentedWaypointPhotos) {
     issues.push(issue("error", "too-many-waypoints", `Mission has ${mission.waypoints.length} waypoints; profile limit is ${maxWaypoints}.`, undefined, "blocking", "Reduce overlap, raise altitude, or split the mission.", "DJI Fly can reject over-limit routes."));
   }
-  const maxDistance = limitsConfirmed ? profile?.max_mission_distance_m ?? 5000 : 5000;
+  // Deliberate policy: the former fixed 5 km pre-verification conservatism was
+  // replaced by the equipment ceiling with provenance (Mini 5 Pro transmission
+  // ceiling minus margin, or a reviewed lower configured limit). A null
+  // profile therefore gets the equipment ceiling, not 5 km; the backend
+  // validator remains authoritative at export time.
+  const maxDistance = effectiveMissionDistanceLimitM(profile);
   const missionDistance = pathDistanceM(mission.waypoints.map((wp) => wp.point));
   if (missionDistance > maxDistance) {
-    issues.push(issue("error", "mission-distance-limit", `Mission path is ${Math.round(missionDistance)} m; profile limit is ${Math.round(maxDistance)} m.`, undefined, "blocking", "Split the mission, shrink the area, or raise altitude to shorten the route.", "Routes beyond the verified distance limit can exceed battery and signal margins."));
+    issues.push(issue("error", "mission-distance-limit", `Mission path is ${Math.round(missionDistance)} m; effective equipment/profile limit is ${Math.round(maxDistance)} m.`, undefined, "blocking", "Split the mission, shrink the area, raise altitude to shorten the route, or configure a reviewed lower operational limit.", "Routes beyond the equipment ceiling or configured lower limit can exceed battery, return, and signal margins."));
   }
 
   mission.waypoints.forEach((wp, index) => {
@@ -161,7 +176,9 @@ export function validateLocal(mission: MissionPlan, state: MissionState): Valida
   if (settings.wind_risk === "high") issues.push(issue("warning", "high-wind-risk", "High wind risk selected; reduce area, speed, or postpone.", undefined, "pilot_review", "Lower the wind-risk setting only after checking the forecast, or reduce the mission.", "Wind reduces battery margin and image sharpness."));
   if ((mission.stats?.battery_margin_percent ?? 100) < 25) issues.push(issue("warning", "poor-battery-margin", "Estimated battery margin is below 25%.", undefined, "pilot_review", "Reduce area, raise altitude, slow in wind, or plan a battery swap.", "Low reserve leaves less room for return, gusts, and delays."));
   if ((mission.stats?.battery_segments ?? 1) > 1) issues.push(issue("warning", "mission-split-required", "Mission likely requires multiple batteries/sub-missions.", undefined, "pilot_review", "Split the route and plan a safe landing/swap point.", "DJI Fly may not resume automatically after a battery swap."));
-  if (settings.frontal_overlap < 0.7 || settings.side_overlap < 0.65) issues.push(issue("warning", "low-overlap", "Overlap is low for photogrammetry, forest canopy, or agroforestry mapping.", undefined, "pilot_review", "Use the orthomosaic-safe overlap preset.", "The mission can fly, but outputs may fail to stitch."));
+  // Evidence-optimized overlap already carries its own neutral notice above;
+  // the preset recommendation would silently destroy the manifest binding.
+  if (!evidenceOptimized && (settings.frontal_overlap < 0.7 || settings.side_overlap < 0.65)) issues.push(issue("warning", "low-overlap", "Overlap is low for photogrammetry, forest canopy, or agroforestry mapping.", undefined, "pilot_review", "Use the orthomosaic-safe overlap preset.", "The mission can fly, but outputs may fail to stitch."));
   if (!state.preflight.airspace) issues.push(issue("warning", "airspace-not-checked", "Geofence, controlled airspace, and weather have not been checked.", undefined, "pilot_review", "Check airspace, DJI geofence status, NOTAMs, weather, and visibility.", "The file may be valid even when the flight is not legal or safe."));
   if (!state.preflight.terrain) issues.push(issue("warning", "terrain-uncertainty", "DEM is absent; terrain clearance must be manually verified.", undefined, "pilot_review", "Check terrain and obstacle clearance manually before flight.", "Relative altitude does not follow terrain."));
   if (!state.preflight.battery) issues.push(issue("warning", "battery-plan-unconfirmed", "Battery plan is not confirmed.", undefined, "pilot_review", "Confirm battery state, reserve, and any swap plan.", "Unexpected wind or delays can consume reserve quickly."));

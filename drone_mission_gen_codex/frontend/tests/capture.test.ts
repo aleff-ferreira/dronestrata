@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { createDefaultState, DEFAULT_CAMERA } from "../src/core/defaults";
-import { buildMission, buildSegmentedWaypointPhotoMissions, missionToBackendSpec, segmentedMissionSetToBackendSpec } from "../src/core/mission";
+import {
+  buildMission,
+  buildSegmentedWaypointPhotoMissions,
+  EVIDENCE_OPTIMIZED_MISSION_SOURCE,
+  missionToBackendSpec,
+  segmentedMissionSetToBackendSpec
+} from "../src/core/mission";
 import {
   capturePointsForMission,
   captureQuality,
@@ -160,6 +166,25 @@ describe("photo capture planning", () => {
     expect(payload.mission_segments[2].stats.estimated_image_count).toBe(29);
   });
 
+  it("partitions evidence-optimized capture sequences without duplicate shutter actions", () => {
+    const state = createDefaultState();
+    state.settings.capture_method = "waypoint";
+    state.settings.trigger_mode = "waypoint";
+    state.profile = verifiedTakePhotoProfile(200);
+    const mission = longPhotoMission(201);
+    mission.source = EVIDENCE_OPTIMIZED_MISSION_SOURCE;
+
+    const set = buildSegmentedWaypointPhotoMissions(state, mission);
+
+    expect(set?.segmentOverlap).toBe(0);
+    expect(set?.exactObservationContract).toBe(true);
+    expect(set?.missions.map((segment) => segment.waypoints.length)).toEqual([190, 11]);
+    expect(set?.totalCaptureWaypoints).toBe(201);
+    expect(set?.totalExecutedPhotoActions).toBe(201);
+    const payload = segmentedMissionSetToBackendSpec(state, mission) as any;
+    expect(payload.mission_set.exact_observation_contract).toBe(true);
+  });
+
   it("allows automatic shutter export with a non-blocking warning when takePhoto was not observed", () => {
     const state = createDefaultState();
     state.polygon = square;
@@ -251,5 +276,77 @@ describe("photo capture planning", () => {
     expect(spec.generator).toBeUndefined();
     expect(spec.waypoints.length).toBe(mission.waypoints.length);
     expect(spec.stats.estimated_image_count).toBeGreaterThan(0);
+  });
+});
+
+describe("evidence-optimized missions and the legacy capture heuristics", () => {
+  function evidenceOptimizedState() {
+    const state = createDefaultState();
+    state.settings.capture_method = "waypoint";
+    state.settings.trigger_mode = "waypoint";
+    state.settings.frontal_overlap = 0.6;
+    state.settings.side_overlap = 0.55;
+    state.profile = verifiedTakePhotoProfile(200);
+    return state;
+  }
+
+  it("does not flag the applied optimizer plan as not orthomosaic-ready", () => {
+    const state = evidenceOptimizedState();
+    const flagged = captureQuality(state, DEFAULT_CAMERA);
+    expect(flagged.status).toBe("bad");
+
+    const quality = captureQuality(state, DEFAULT_CAMERA, EVIDENCE_OPTIMIZED_MISSION_SOURCE);
+    expect(quality.status).toBe("good");
+    expect(quality.label).not.toMatch(/not orthomosaic-ready/);
+    expect(quality.reasons).toEqual([
+      "Reduced overlap is evidence-checked by the acquisition optimizer; reconstruction QA still decides the delivered tier."
+    ]);
+  });
+
+  it("replaces the overlap-preset warnings with a neutral notice for the optimized mission", () => {
+    const state = evidenceOptimizedState();
+    const mission = longPhotoMission(50);
+    mission.settings.frontal_overlap = 0.6;
+    mission.settings.side_overlap = 0.55;
+    mission.source = EVIDENCE_OPTIMIZED_MISSION_SOURCE;
+
+    const report = validateLocal(mission, state);
+    expect(report.issues.some((issue) => issue.code === "orthomosaic-overlap-too-low")).toBe(false);
+    expect(report.issues.some((issue) => issue.code === "low-overlap")).toBe(false);
+    const notice = report.issues.find((issue) => issue.code === "evidence-optimized-overlap");
+    expect(notice?.severity).toBe("info");
+    expect(notice?.category).toBe("ready");
+
+    mission.source = "test_waypoint_photo_segmented";
+    const legacyReport = validateLocal(mission, state);
+    expect(legacyReport.issues.some((issue) => issue.code === "orthomosaic-overlap-too-low")).toBe(true);
+    expect(legacyReport.issues.some((issue) => issue.code === "low-overlap")).toBe(true);
+    expect(legacyReport.issues.some((issue) => issue.code === "evidence-optimized-overlap")).toBe(false);
+  });
+
+  it("counts optimized capture points from the bound waypoints, not from overlap spacing", () => {
+    const state = evidenceOptimizedState();
+    const mission = longPhotoMission(150);
+    mission.source = EVIDENCE_OPTIMIZED_MISSION_SOURCE;
+    mission.stats = {
+      gsd_cm_px: 1.6,
+      footprint_width_m: 60,
+      footprint_height_m: 45,
+      line_spacing_m: 27,
+      trigger_spacing_m: 18,
+      capture_spacing_m: 18,
+      capture_interval_sec: 4.5,
+      memory_estimate_mb: 1800,
+      overlap_quality: "good",
+      estimated_image_count: 150,
+      estimated_flight_time_min: 20,
+      estimated_distance_m: 9000,
+      battery_segments: 1,
+      battery_margin_percent: 30
+    };
+
+    const strategy = photoActionStrategyForMission(mission, state, DEFAULT_CAMERA);
+    expect(strategy.capturePointCount).toBe(150);
+    expect(strategy.key).toBe("wpml_stop_and_shoot");
   });
 });

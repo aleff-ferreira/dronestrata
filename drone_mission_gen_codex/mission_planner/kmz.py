@@ -12,6 +12,8 @@ from pathlib import Path
 from xml.etree import ElementTree as ET
 
 from .analyzer import KML_NS, WPML_NAMESPACES, sha256_file
+from .distance_policy import effective_mission_distance_limit_m
+from .geometry import path_distance_m
 from .models import CompatibilityProfile, MissionPlan, ValidationReport
 from .validation import validate_mission
 from .wpml import parse_wayline_points, photo_actions_enabled, template_kml, waylines_wpml
@@ -66,6 +68,15 @@ def build_export_manifest(
         "profile_name": profile.profile_name,
         "profile_verified": profile.verified,
         "profile_sample_hashes": profile.verified_sample_hashes,
+        "mission_distance": {
+            "planned_path_distance_m": round(
+                path_distance_m([waypoint.point for waypoint in mission.waypoints]),
+                3,
+            ),
+            "configured_profile_limit_m": profile.max_mission_distance_m,
+            "effective_limit_m": effective_mission_distance_limit_m(profile),
+            "policy": profile.safety_support.get("mission_distance_policy"),
+        },
         "kmz_sha256": kmz_sha256,
         "validation_ok": report.ok,
         "blocking_errors": [
@@ -218,6 +229,7 @@ def build_segmented_export_bundle(
         "profile_name": profile.profile_name,
         "aircraft_name": profile.aircraft_name,
         "profile_verified": profile.verified,
+        "mission_distance_policy": profile.safety_support.get("mission_distance_policy"),
         "mission_set": mission_set or {},
         "segment_count": len(missions),
         "segments": segment_entries,
