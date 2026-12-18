@@ -6,6 +6,7 @@ import struct
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from dronestrata import colmap_engine
 
@@ -110,6 +111,31 @@ def test_strong_sparse_covisibility_preserves_colmap_source_selection(tmp_path: 
     assert evidence["source_selection"]["mode"] == "colmap_automatic_covisibility"
     assert config_path.read_text(encoding="utf-8") == config
     assert not (dense / "stereo" / "patch-match.automatic.cfg").exists()
+
+
+@pytest.mark.parametrize("upward, isolated", [(True, False), (False, True), (True, True)])
+def test_dense_stop_reports_which_geometric_test_failed(tmp_path: Path, upward: bool, isolated: bool) -> None:
+    model, model_txt = _write_sparse_fixture(tmp_path, point_count=500, track_length=2)
+    poses = model_txt / "images.txt"
+    lines = poses.read_text().splitlines()
+    for i, line in enumerate(lines):
+        if upward and line.endswith("IMG_0009.JPG"):
+            lines[i] = "9 1 0 0 0 -20 -20 -100 1 IMG_0009.JPG"
+        if isolated and line.endswith("IMG_0008.JPG"):
+            lines[i] = "8 0 1 0 0 -10000 20 100 1 IMG_0008.JPG"
+    poses.write_text("\n".join(lines) + "\n")
+    with pytest.raises(colmap_engine.PipelineStageFailure) as raised:
+        colmap_engine._prepare_dense_mvs_preflight(
+            model=model, model_txt=model_txt, dense=tmp_path / "dense",
+            crop_bounds_xyz=((-80, 80), (-80, 80), (-10, 10)), run_dir=tmp_path,
+        )
+    failure = raised.value.failure
+    assert failure["overrideable"] is False
+    assert failure["evidence"]["unusable_footprints"] == (["IMG_0009.JPG"] if upward else [])
+    assert failure["evidence"]["images_below_two_source_names"] == (["IMG_0008.JPG"] if isolated else [])
+    assert ("Could not project" in failure["message"]) == upward
+    assert ("fewer than two" in failure["message"]) == isolated
+    assert any(action["code"] == "recapture_overlap" for action in failure["actions"]) == isolated
 
 
 def test_geometry_source_fallback_does_not_count_nearby_nonoverlapping_views() -> None:

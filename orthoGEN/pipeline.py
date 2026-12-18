@@ -863,6 +863,13 @@ class MicMacPipeline:
             if not georef_ok:
                 self.manifest.setdefault("warnings", []).append("georeferencing_failed_ortho_not_georeferenced")
 
+        assessed = (run_dir / ".accuracy/binding.json").is_file()
+        if assessed and georef_mode == "gcp":
+            from dronestrata.delivery_accuracy import micmac_camera
+            if not georef_ok:
+                raise RuntimeError("The frozen control-only fit failed to establish a survey frame")
+            micmac_camera(run_dir, ori_to_use, georef_ok, pattern_all, resolve_mm3d_path() or "mm3d", self.base_env)
+
         tawny_source = "Ortho-MEC-Malt"
         use_gpu = gpu_mode in ("on", "auto")
         allow_gpu_fallback = gpu_mode == "auto"
@@ -970,6 +977,9 @@ class MicMacPipeline:
             Path(ortho_path),
         )
         self.manifest["coverage_mask"] = coverage_evidence
+        if assessed:
+            from dronestrata.delivery_accuracy import remember_tawny_grid
+            remember_tawny_grid(run_dir, tawny_source, Path(ortho_path), coverage_evidence)
         gdalwarp = self._gdal_tool("gdalwarp")
         if gdalwarp:
             normalized_dsm = Path(dsm_path).with_name(f".{Path(dsm_path).stem}.nodata-{uuid.uuid4().hex}.tif")
@@ -984,6 +994,9 @@ class MicMacPipeline:
                 self._log(f"DSM nodata normalization unavailable: {exc}")
 
         qa_python = self._qa_python()
+        if assessed and georef_mode == "gcp":
+            from dronestrata.delivery_accuracy import stamp_micmac
+            stamp_micmac(run_dir, Path(ortho_path), Path(dsm_path))
         qa_output = run_dir / "QA" / "ortho_stats.json"
         if qa_python:
             from dronestrata import raster_qa
@@ -1045,6 +1058,11 @@ class MicMacPipeline:
             except Exception as exc:
                 self.manifest["output_georeference"] = {"status": "unreferenced", "reason": str(exc)}
                 self._log(f"UTM output assignment failed: {exc}; the product contract will keep this candidate unreferenced.")
+
+        if assessed and georef_mode != "gcp":
+            from dronestrata.delivery_accuracy import micmac_camera
+            micmac_camera(run_dir, ori_to_use, georef_ok, pattern_all, resolve_mm3d_path() or "mm3d", self.base_env,
+                          gps_fit=self.manifest.get("output_georeference"))
 
         from dronestrata.product_contract import (
             build_product_contract,
@@ -1160,6 +1178,9 @@ class MicMacPipeline:
             )
         except ProductValidationCancelled as exc:
             raise StopRequested() from exc
+        if assessed:
+            from dronestrata.delivery_accuracy import attach
+            attach(run_dir, contract, staged["Orthomosaic"], staged["DSM"])
         if contract["state"] == "accepted":
             from dronestrata.colmap_engine import resolve_baseline
 
@@ -1311,6 +1332,7 @@ class MicMacPipeline:
         qa_overrides: Optional[Dict[str, object]] = None,
         require_utm: bool = True,
         resume_run_dir: Optional[str] = None,
+        accuracy_plan_id: Optional[str] = None,
     ) -> Generator[Dict, None, None]:
         self.stop_event.clear()
         self.logs = []
@@ -1538,6 +1560,14 @@ class MicMacPipeline:
             run_dir = Path(ensure_dir(Path(output_root).as_posix())) / f"run_{timestamp()}_{uuid.uuid4().hex[:8]}"
             ensure_dir(run_dir.as_posix())
             self.current_run_dir = run_dir.as_posix()
+            if accuracy_plan_id:
+                from dronestrata.delivery_accuracy import prepare_run
+                prepare_run(run_dir, accuracy_plan_id, images_dir_path, "micmac", georef_mode,
+                            legacy_gcp=bool(gcp_def or gcp_meas))
+                if georef_mode == "gcp":
+                    gcp_def = ".accuracy/controls.xml"
+                    gcp_meas = ".accuracy/control_marks.xml"
+                    gcp_sigma_img = 1.0  # MicMac multiplies the individual ground sigmas by this argument.
             images_workdir = run_dir  # mm3d expects images in the working directory
 
             def tapioca_optional_args() -> List[str]:

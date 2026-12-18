@@ -1695,6 +1695,7 @@ def assign_utm_from_controls(
             "outlier_count": len(fit_controls) - len(inliers),
             "scale": math.hypot(a, b),
             "rotation_deg": math.degrees(math.atan2(b, a)),
+            "local_to_grid": list(transform),
             "method": "robust 2D similarity fit from reconstructed camera centres to EXIF GPS",
         }
     except (OSError, ValueError, KeyError, json.JSONDecodeError, subprocess.SubprocessError) as exc:
@@ -5673,6 +5674,9 @@ def _validate_and_publish(
         require_dsm_nodata=True,
         stop_event=stop_event,
     )
+    if (run_dir / ".accuracy/binding.json").is_file():
+        from .delivery_accuracy import attach
+        attach(run_dir, contract, ortho, dsm)
     if contract["state"] == "accepted":
         contract = gate_against_baseline(contract, baseline, overrides=overrides)
     if contract["state"] == "accepted":
@@ -10284,6 +10288,7 @@ def run_colmap(
     spatial_max_num_neighbors: int | None = None,
     acquisition_manifest: Mapping[str, Any] | None = None,
     resume_run_dir: str | Path | None = None,
+    accuracy_plan_id: str | None = None,
 ) -> Iterator[dict]:
     """Full GPU reconstruction to a georeferenced orthophoto. Yields progress updates."""
     upstream_config = post_dense_checkpoint_config(
@@ -10365,6 +10370,9 @@ def run_colmap(
         }
         return
     run_dir.mkdir(parents=True, exist_ok=True)
+    if accuracy_plan_id or (resume_run_dir and (Path(resume_run_dir) / ".accuracy/binding.json").is_file()):
+        from .delivery_accuracy import prepare_run
+        prepare_run(run_dir, accuracy_plan_id, photos, "colmap", "exif", parent=resume_run_dir)
     event = stop_event or threading.Event()
     run_key = str(run_dir)
     with _ACTIVE_LOCK:
@@ -12657,6 +12665,7 @@ def _geometry_source_selection(
         "median_source_count": float(np.median(overlap_counts)) if overlap_counts else 0.0,
         "maximum_source_count": max(overlap_counts) if overlap_counts else 0,
         "images_below_two_sources": sum(count < 2 for count in overlap_counts),
+        "images_below_two_source_names": [name for name, sources in selections.items() if len(sources) < 2],
         "images_below_four_sources": sum(count < 4 for count in overlap_counts),
         "maximum_sources_per_image": maximum_sources,
     }
@@ -12714,21 +12723,32 @@ def _prepare_dense_mvs_preflight(
         surface_z_m=surface_z,
     )
     if source_evidence["unusable_footprint_count"] or source_evidence["images_below_two_sources"]:
+        findings = []
+        actions = []
+        if source_evidence["unusable_footprint_count"]:
+            findings.append(
+                f"Could not project a usable footprint onto the estimated surface plane for "
+                f"{source_evidence['unusable_footprint_count']} of {len(images)} registered photos."
+            )
+            actions.append({"code": "review_camera_poses", "label": "Inspect the listed camera poses and georeference residuals"})
+        if source_evidence["images_below_two_sources"]:
+            findings.append(
+                f"{source_evidence['images_below_two_sources']} photos with a usable footprint "
+                "have fewer than two eligible stereo partners."
+            )
+            actions.append({"code": "recapture_overlap", "label": "Review coverage and add overlap where needed"})
         raise PipelineStageFailure({
             "schema": "dronestrata.pipeline-failure/v1",
             "status": "rejected",
             "category": "quality_preflight",
             "code": "dense_mvs_source_geometry_insufficient",
             "stage": "build_surface",
-            "summary": "Dense reconstruction lacks enough geometrically overlapping source views.",
-            "message": (
-                f"{source_evidence['images_below_two_sources']} registered photos have fewer than two "
-                "usable stereo source views after footprint and viewing-direction checks."
-            ),
+            "summary": "Dense reconstruction could not verify the source-view geometry.",
+            "message": " ".join(findings),
             "retryable": False,
             "overrideable": False,
             "evidence": source_evidence,
-            "actions": [{"code": "recapture_overlap", "label": "Add cross-strip and edge overlap"}],
+            "actions": actions,
         })
 
     config_path = dense / "stereo" / "patch-match.cfg"

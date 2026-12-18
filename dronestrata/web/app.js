@@ -568,6 +568,9 @@ function hydrateProject(project) {
   state.suggestion = (project && project.suggestion) || (projectChanged ? null : state.suggestion);
   const configuration = (project && project.configuration) || {};
   state.overrides = { ...(configuration.overrides || {}) };
+  const key = state.overrides.accuracy_plan_id;
+  $("accuracyPlanStatus").textContent = key ? `Frozen plan ${key.slice(0, 12)}` : "";
+  $("accuracyClear").hidden = !key;
   state.acknowledgements = Array.isArray(configuration.acknowledgements) ? configuration.acknowledgements.slice() : [];
 }
 
@@ -768,7 +771,7 @@ function georeferencePreflightReason() {
   if (effective.require_utm === false) return "";
   const mode = String(effective.georef_mode || "none").toLowerCase();
   if (mode === "gcp") {
-    return effective.gcp_def && effective.gcp_meas ? "" : "Choose both ground-control files before building a UTM product.";
+    return effective.accuracy_plan_id || (effective.gcp_def && effective.gcp_meas) ? "" : "Choose both ground-control files before building a UTM product.";
   }
   if (mode !== "exif") return "Choose complete photo GPS or ground control before building a UTM product.";
   if (summary.complete_3d_gps_count === undefined || summary.complete_3d_gps_count === null) return "";
@@ -2217,6 +2220,20 @@ function isResourceFailure(failure) {
 function pipelineFailureFor(status, run, product) {
   const explicit = status.failure || run.failure;
   if (explicit && typeof explicit === "object") {
+    const geometry = explicit.evidence || {};
+    if (explicit.code === "dense_mvs_source_geometry_insufficient" && geometry.unusable_footprint_count > 0
+        && /^\d+ registered photos have fewer than two usable stereo source views/.test(explicit.message || "")) {
+      const count = geometry.unusable_footprint_count;
+      const weak = geometry.images_below_two_sources;
+      const total = geometry.registered_image_count;
+      const photoCount = Number.isInteger(total) && total >= count ? `${count} of ${total}` : `${count}`;
+      const message = `Footprint projection failed for ${photoCount} registered photos.`;
+      const actions = [{ code: "review_camera_poses", label: "Inspect the listed camera poses and georeference residuals" }];
+      return { ...explicit, schema: "dronestrata.pipeline-failure/v1",
+        summary: "Dense reconstruction could not verify the source-view geometry.",
+        message: weak > 0 ? `${message} ${explicit.message}` : message,
+        actions: weak > 0 ? actions.concat(explicit.actions || []) : actions };
+    }
     return { ...explicit, schema: "dronestrata.pipeline-failure/v1" };
   }
   const terminalStatus = String(status.status || run.status || "").toLowerCase();
@@ -2441,6 +2458,14 @@ function prioritizedFailureEvidenceEntries(failure, evidence) {
     keys.forEach((key) => consumed.add(key));
   };
 
+  if (failure.code === "dense_mvs_source_geometry_insufficient") {
+    const action = (failure.actions || []).find((item) => item && item.label);
+    if (action) add("Next step", action.label);
+    for (const [label, key] of [["Unprojectable photos", "unusable_footprints"],
+                                 ["Photos with too few stereo partners", "images_below_two_source_names"]]) {
+      if (Array.isArray(source[key]) && source[key].length) add(label, source[key].join(", "), [key]);
+    }
+  }
   if (coverageEvidence) {
     consumed.add("coverage_preflight");
     consumed.add("dsm_coverage_preflight");
@@ -2787,7 +2812,8 @@ function renderProduct(status, productStatus) {
   banner.querySelector("use").setAttribute("href", `#i-${normalized === "accepted" || normalized === "accepted_with_override" ? "check" : normalized === "interrupted" || normalized === "stopped" || normalized === "memory_safety_stopped" ? "history" : "alert"}`);
   $("productKicker").textContent = kicker;
   $("resultsTitle").textContent = title;
-  $("productMessage").textContent = message;
+  $("productMessage").textContent = (!product.accuracy_plan_id && ["accepted","accepted_with_override"].includes(normalized))
+    ? `${message} Independent delivered-map accuracy is untested.` : message;
   const badgeStatus = productStatus !== "not_published" ? productStatus : normalized;
   setBadge($("productStateBadge"), humanize(badgeStatus), productTone(badgeStatus));
   renderPipelineFailure(status, run, product);
@@ -2796,6 +2822,7 @@ function renderProduct(status, productStatus) {
   renderArtifacts(run, status, product);
   renderEvidenceMap(product, run, status);
   const productRunId = run.run_id || status.job_id || "";
+  showAccuracyReview(productRunId, product);
   const resumable = ["action_required", "rejected", "unreferenced", "invalid", "failed", "interrupted", "stopped", "memory_safety_stopped"].includes(normalized)
     && retryAllowedFor(status, run, product);
   const checkpointResume = resumable && resumeAvailableFor(status, run);
@@ -3372,6 +3399,7 @@ async function exportPackage(event) {
     const result = await api("/api/package/export", {
       run_id: run.run_id,
       operator_notes: $("operatorNotes").value.trim(),
+      require_measured_accuracy: $("requireMeasured").checked,
       include_rejected_debug: $("includeRejectedDebug").checked
     }, { responseType: "blob", filename: "dronestrata-delivery.zip" });
     downloadBlob(result);
@@ -3888,6 +3916,86 @@ function shortPath(path) {
   return parts.slice(-2).join("/") || String(path);
 }
 
+let accuracyReceipt = null;
+let accuracyRun = "";
+
+async function accuracyFile(id) {
+  const file = $(id).files[0];
+  if (!file) throw new Error("Choose a JSON file first.");
+  if (file.size > 5.9 * 1024 * 1024) throw new Error("Use the local assessment command for files above the browser upload limit.");
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(",")[1]);
+    reader.onerror = () => reject(new Error("File could not be read."));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function configureAccuracy(detach) {
+  const overrides = {...state.overrides};
+  try {
+    if (detach) delete overrides.accuracy_plan_id;
+    else {
+      const file = $("accuracyPlanFile").files[0];
+      if (!file) throw new Error("Choose the assessment plan JSON.");
+      const plan = JSON.parse(await file.text());
+      const result = await api("/api/map/accuracy-plan", {survey_base64: await accuracyFile("accuracySurvey"), plan});
+      overrides.accuracy_plan_id = result.plan_id;
+    }
+    const response = await api("/api/projects/current", {action:"configure", suggested:state.suggestion || {},
+      overrides, acknowledgements:state.acknowledgements});
+    hydrateProject(response.project);
+    if (state.inspection) await refreshPlanEvidence();
+  } catch (error) {
+    $("accuracyPlanStatus").textContent = error.message;
+  }
+}
+
+function paintAccuracy(data) {
+  accuracyReceipt = data;
+  $("accuracyState").textContent = humanize(data.state);
+  $("accuracyComponents").textContent = Object.entries(data.components || {}).map(
+    ([name, value]) => `${name === "dsm" ? "DSM" : humanize(name)} · ${humanize(value)}`).join(" | ");
+  $("accuracyTemplate").disabled = !data.check_ids;
+  $("accuracyScore").disabled = !data.check_ids;
+}
+
+function showAccuracyReview(runId, product) {
+  const visible = Boolean(runId && product && product.accuracy_plan_id);
+  $("accuracyReview").hidden = !visible;
+  if (!visible) { accuracyRun = ""; accuracyReceipt = null; return; }
+  if (accuracyRun === runId) return;
+  accuracyRun = runId;
+  paintAccuracy({state:"Loading assessment"});
+  api("/api/map/accuracy-review", {run_id:runId}).then(data => {
+    if (accuracyRun === runId) paintAccuracy(data);
+  }).catch(error => { if (accuracyRun === runId) $("accuracyState").textContent = error.message; });
+}
+
+function downloadAccuracyTemplate() {
+  const data = accuracyReceipt;
+  if (!data || !data.check_ids) return;
+  const template = {schema:"dronestrata.ortho-pixel-marks/v1", pixel_origin:"gdal-corner",
+    raster_sha256:data.raster_sha256.ortho, survey_sha256:data.survey_sha256,
+    observer:"", blind_to_survey:false, repeat_observer:"", repeat_blind:false,
+    check_roster:data.check_ids, repeat_roster:data.repeat_ids, seam_roster:data.seam_ids, seam_windows:data.seam_windows,
+    marks:[], repeat_marks:[], seams:[]};
+  downloadBlob({blob:new Blob([JSON.stringify(template, null, 2)], {type:"application/json"}), filename:"raster-marks.json"});
+}
+
+async function scoreAccuracy() {
+  const runId = accuracyRun;
+  try {
+    $("accuracyScore").disabled = true;
+    const data = await api("/api/map/accuracy-review", {run_id:runId, marks_base64:await accuracyFile("accuracyMarks")});
+    if (accuracyRun === runId) paintAccuracy(data);
+  } catch (error) {
+    if (accuracyRun === runId) $("accuracyState").textContent = error.message;
+  } finally {
+    if (accuracyRun === runId) $("accuracyScore").disabled = false;
+  }
+}
+
 function openExpertControls(prefill = {}) {
   const suggestion = state.suggestion || {};
   const visibleOverrides = { ...state.overrides, ...(prefill && typeof prefill === "object" ? prefill : {}) };
@@ -3957,7 +4065,7 @@ function readOverrideValue(key, control) {
 
 async function applyExpertControls(event) {
   event.preventDefault();
-  const overrides = {};
+  const overrides = state.overrides.accuracy_plan_id ? {accuracy_plan_id: state.overrides.accuracy_plan_id} : {};
   $$('[data-enable-override]').forEach((toggle) => {
     if (!toggle.checked) return;
     const key = toggle.dataset.enableOverride;
@@ -3971,7 +4079,7 @@ async function applyExpertControls(event) {
     document.querySelector('[data-enable-override="engine"]').focus();
     return;
   }
-  if (effective.georef_mode === "gcp" && (!effective.gcp_def || !effective.gcp_meas)) {
+  if (effective.georef_mode === "gcp" && !effective.accuracy_plan_id && (!effective.gcp_def || !effective.gcp_meas)) {
     toast("Ground-control files required", "Enable both GCP file controls and provide the coordinate and image-measurement XML paths.", "warning");
     document.querySelector('[data-enable-override="gcp_def"]').focus();
     return;
@@ -4356,6 +4464,10 @@ function bindEvents() {
   $$('[data-override-control]').forEach((control) => control.addEventListener("change", updateExpertRisk));
   $("qaOverrideForm").addEventListener("submit", submitQaOverride);
   $("baselineButton").addEventListener("click", lockBaseline);
+  $("accuracyAdmit").addEventListener("click", () => configureAccuracy(false));
+  $("accuracyClear").addEventListener("click", () => configureAccuracy(true));
+  $("accuracyTemplate").addEventListener("click", downloadAccuracyTemplate);
+  $("accuracyScore").addEventListener("click", scoreAccuracy);
   $("exportPackageButton").addEventListener("click", openExportDialog);
   $("exportForm").addEventListener("submit", exportPackage);
   $("newProjectButton").addEventListener("click", openProjectDialog);

@@ -2872,3 +2872,8 @@ textarea::placeholder {
 .mapDetailChooser .detailHint { display: block; font-weight: 400; font-size: 0.82rem; opacity: 0.75; margin-top: 2px; max-width: 60ch; }
 .detailOption { display: flex; align-items: center; gap: 8px; cursor: pointer; }
 .detailOption em { display: block; font-style: normal; font-size: 0.82rem; opacity: 0.8; }
+
+.accuracyControls { margin-block: 1rem; padding: 1rem; border: 1px solid var(--line, #c4ceca); border-radius: .6rem; }
+.accuracyControls summary { cursor: pointer; font-weight: 600; }
+.accuracyControls .fieldLabel { margin-block: .65rem; }
+.accuracyControls p { overflow-wrap: anywhere; }

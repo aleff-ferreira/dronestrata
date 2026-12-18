@@ -231,6 +231,15 @@
                 <span><strong>Balanced</strong><em id="detailBalancedNote">3&times; coarser, fastest</em></span></label>
             </fieldset>
 
+            <details class="accuracyControls">
+              <summary>Independent map checks</summary>
+              <label class="fieldLabel">Survey points JSON<input type="file" id="accuracySurvey" accept=".json" /></label>
+              <label class="fieldLabel">Assessment plan JSON<input type="file" id="accuracyPlanFile" accept=".json" /></label>
+              <button id="accuracyAdmit" class="secondaryButton" type="button">Freeze survey and plan</button>
+              <button id="accuracyClear" class="secondaryButton" type="button" hidden>Detach plan</button>
+              <p id="accuracyPlanStatus" role="status"></p>
+            </details>
+
             <div class="primaryActionRow">
               <div class="actionContext">
                 <strong id="buildEstimate">Ready for preflight</strong>
@@ -295,6 +304,15 @@
               <div><span id="productKicker">Candidate</span><h2 id="resultsTitle">Inspect Results</h2><p id="productMessage" role="status" aria-live="polite"></p></div>
               <span id="productStateBadge" class="stateBadge neutral">Waiting</span>
             </div>
+
+            <section id="accuracyReview" class="accuracyControls" aria-labelledby="accuracyTitle" hidden>
+              <h3 id="accuracyTitle">Independent map checks</h3>
+              <p id="accuracyState" role="status"></p>
+              <p id="accuracyComponents"></p>
+              <button id="accuracyTemplate" type="button" class="secondaryButton">Download blind marking template</button>
+              <label class="fieldLabel">Completed raster marks JSON<input type="file" id="accuracyMarks" accept=".json" /></label>
+              <button id="accuracyScore" type="button" class="secondaryButton">Measure delivered map</button>
+            </section>
 
             <section id="pipelineFailure" class="failureResolution" aria-labelledby="failureTitle" hidden>
               <div class="failureResolutionIcon"><svg><use href="#i-alert" /></svg></div>
@@ -534,6 +552,7 @@
         <header class="dialogHeader"><div><span class="kicker">Delivery</span><h2 id="exportTitle">Export Package</h2></div><button class="iconButton closeDialog" type="button" aria-label="Cancel"><svg><use href="#i-close" /></svg></button></header>
         <p class="dialogIntro">Orthomosaic, DSM, QA evidence, run manifest, and checksums are bundled together.</p>
         <label class="fieldLabel">Operator notes<textarea id="operatorNotes" rows="4" placeholder="Optional handoff notes"></textarea></label>
+        <label class="toggleRow"><input id="requireMeasured" type="checkbox" /><span>Require a passing independent map assessment</span></label>
         <label id="includeRejectedWrap" class="toggleRow" hidden><input id="includeRejectedDebug" type="checkbox" /><span><strong>Export rejected debug evidence</strong><small>No candidate is labeled as an accepted map.</small></span></label>
         <footer class="dialogFooter"><button type="button" class="secondaryButton closeDialog">Cancel</button><button id="exportSubmit" type="submit" class="primaryButton"><svg><use href="#i-download" /></svg>Export package</button></footer>
       </form>
