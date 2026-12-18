@@ -8,7 +8,7 @@ import struct
 import time
 from urllib.parse import urlsplit
 
-from .store import ARTIFACTS, PART, Problem, Store, digest, require
+from .store import ARTIFACTS, PART, VIEWS, Problem, Store, digest, require, scene_enabled
 
 
 def pack(meta, body=b""):
@@ -23,16 +23,21 @@ def unpack(frame):
     return json.loads(frame[4:4+size]), frame[4+size:]
 
 
+def modes():
+    """The kinds of project this workstation accepts, so the page offers only what will be honoured."""
+    return ["map", "inspect"] + (["scene"] if scene_enabled() else [])
+
+
 def dispatch(store, req, body):
     method, path = req["method"], req["path"]
     token = req.get("token", "")
     if path in ("register", "login") and method == "POST":
         data = payload(body)
         name, new_token = store.account(data, req["peer"], register=path == "register")
-        return {"session": new_token}, {"name": name}
+        return {"session": new_token}, {"name": name, "modes": modes()}
     owner = store.member(token)
     if path == "session" and method == "GET":
-        return {}, {"name": owner["name"]}
+        return {}, {"name": owner["name"], "modes": modes()}
     if path == "logout" and method == "POST":
         with store.db(True) as db:
             db.execute("DELETE FROM sessions WHERE token=?", (digest(token),))
@@ -42,12 +47,12 @@ def dispatch(store, req, body):
             return {}, store.create(owner["id"], payload(body))
         if method == "GET":
             return {}, store.listing(owner["id"])
-    match = re.fullmatch(r"jobs/([a-f0-9]{32})(?:/(submit|photos|photos/(\d{1,3})/(\d{1,9})|files/(report|ortho|dsm)))?", path)
+    match = re.fullmatch(r"jobs/([a-f0-9]{32})(?:/(submit|photos|photos/(\d{1,3})/(\d{1,9})|"
+                         r"files/(report|ortho|dsm|ply|tour|receipt)|views/([a-z0-9]{1,12})/(\d{1,6})))?", path)
     require(match, 404, "missing")
-    job, op, slot, offset, kind = match.groups()
+    job, op, slot, offset, kind, view, generation = match.groups()
     if not op and method == "DELETE":
-        store.remove(owner["id"], job)
-        return {}, {}
+        return {}, store.remove(owner["id"], job)
     if op == "submit" and method == "POST":
         return {}, store.submit(owner["id"], job)
     if op == "photos" and method == "GET":
@@ -64,11 +69,16 @@ def dispatch(store, req, body):
         return {}, {"files": files}
     if slot is not None and method == "PUT":
         return {}, store.chunk(owner["id"], job, int(slot), int(offset), body)
-    if kind and method == "GET":
-        path = store.artifact(owner["id"], job, kind)
-        total = path.stat().st_size
+    if (kind or view) and method == "GET":
+        if view:
+            require(view in VIEWS, 404, "missing")
+            path = store.view(owner["id"], job, view, int(generation))
+            meta = {"size": path.stat().st_size, "filename": view, "mime": VIEWS[view], "inline": True}
+        else:
+            path = store.artifact(owner["id"], job, kind)
+            meta = {"size": path.stat().st_size, "filename": ARTIFACTS[kind][0], "mime": ARTIFACTS[kind][1]}
+        total = meta["size"]
         start = req.get("start")
-        meta = {"size": total, "filename": ARTIFACTS[kind][0], "mime": ARTIFACTS[kind][1]}
         if start is None:
             return meta, b""
         require(type(start) is int and 0 <= start < total, 416, "range")

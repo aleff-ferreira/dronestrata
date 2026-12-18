@@ -44,6 +44,7 @@ from typing import Any, Callable, Iterator, Mapping, Sequence
 import numpy as np
 from PIL import Image
 
+from .geo_output import gdal_edit_command
 from .paths import DISTRIBUTION_ROOT, MANAGED_TOOLS_ROOT, OP_LOG_DIR
 from .product_contract import ProductValidationCancelled
 from .process_guard import (
@@ -1481,7 +1482,7 @@ def _assign_exact_utm_crs(
         ll = project(gt[0] + height * gt[2], gt[3] + height * gt[5])
         guarded_run(
             [
-                f"{gdal_bin}/gdal_edit.py", "-a_srs", f"EPSG:{epsg}", "-a_ulurll",
+                *gdal_edit_command(gdal_bin), "-a_srs", f"EPSG:{epsg}", "-a_ulurll",
                 str(ul[0]), str(ul[1]), str(ur[0]), str(ur[1]), str(ll[0]), str(ll[1]), str(raster),
             ],
             capture_output=True,
@@ -1607,7 +1608,7 @@ def _stamp_utm_affine(
     ll = pixel_to_map(0, height)
     guarded_run(
         [
-            f"{gdal_bin}/gdal_edit.py", "-a_srs", f"EPSG:{epsg}", "-a_ulurll",
+            *gdal_edit_command(gdal_bin), "-a_srs", f"EPSG:{epsg}", "-a_ulurll",
             str(ul[0]), str(ul[1]), str(ur[0]), str(ur[1]), str(ll[0]), str(ll[1]), str(raster),
         ],
         capture_output=True,

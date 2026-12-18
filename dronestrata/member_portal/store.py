@@ -3,6 +3,7 @@
 import hashlib
 import hmac
 import json
+import os
 import re
 import secrets
 import shutil
@@ -21,8 +22,25 @@ DAY = 86400
 RETENTION = 7 * DAY
 ACTIVE = "('uploading','queued','running')"
 ARTIFACTS = {"report": ("inspection.json", "application/json"),
-             "ortho": ("Orthomosaic.tif", "image/tiff"), "dsm": ("DSM.tif", "image/tiff")}
+             "ortho": ("Orthomosaic.tif", "image/tiff"), "dsm": ("DSM.tif", "image/tiff"),
+             "ply": ("scene.ply", "application/octet-stream"), "tour": ("tour.mp4", "video/mp4"),
+             "receipt": ("receipt.json", "application/json")}
 TERMINAL = ("done", "review", "failed")
+STOP = ".stop"       # marker in a job's folder: its owner asked to stop and delete it
+# What a member's own page may display while a job runs and afterwards. Each kind is one
+# fixed file name under the job's private views folder; nothing else is ever served from it.
+VIEWS = {"thumbs": "application/octet-stream", "cameras": "application/json", "points": "application/octet-stream",
+         "frame": "image/jpeg", "splats": "application/octet-stream", "scene": "application/json",
+         "pack": "application/octet-stream", "shading1": "application/octet-stream",
+         "shading2": "application/octet-stream", "poster": "image/jpeg", "movie": "video/mp4",
+         "ortho": "image/jpeg", "support": "image/png", "evidence": "application/json",
+         "coverage": "image/png", "ground": "application/json", "cover": "image/jpeg",
+         **{f"held{i}": "image/jpeg" for i in range(6)}}
+
+
+def scene_enabled():
+    """Scene jobs stay off until the workstation operator turns them on."""
+    return os.environ.get("DRONESTRATA_SCENE") == "1"
 
 
 class Problem(Exception):
@@ -68,6 +86,8 @@ class Store:
             db.execute("BEGIN IMMEDIATE")
             if "sha256" not in {r["name"] for r in db.execute("PRAGMA table_info(photos)")}:
                 db.execute("ALTER TABLE photos ADD COLUMN sha256 TEXT")
+            if "progress" not in {r["name"] for r in db.execute("PRAGMA table_info(jobs)")}:
+                db.execute("ALTER TABLE jobs ADD COLUMN progress TEXT NOT NULL DEFAULT '{}'")
 
     @contextmanager
     def db(self, write=False):
@@ -138,8 +158,8 @@ class Store:
 
     def create(self, owner, data):
         mode, files = data.get("mode"), data.get("files")
-        require(mode in ("inspect", "map"), 400, "mode")
-        require(isinstance(files, list) and (3 if mode == "map" else 1) <= len(files) <= MAX_FILES, 400, "count")
+        require(mode in ("inspect", "map") or (mode == "scene" and scene_enabled()), 400, "mode")
+        require(isinstance(files, list) and (1 if mode == "inspect" else 3) <= len(files) <= MAX_FILES, 400, "count")
         title = data.get("name", "")
         require(isinstance(title, str) and len(title) <= 80, 400, "title")
         names, manifest, total = set(), [], 0
@@ -209,16 +229,30 @@ class Store:
     def listing(self, owner):
         now = int(time.time())
         with self.db() as db:
-            rows = db.execute("SELECT id,name,mode,state,stage,created,updated,count,bytes,summary "
+            rows = db.execute("SELECT id,name,mode,state,stage,created,updated,count,bytes,summary,progress "
                               "FROM jobs WHERE member=? AND (state IN ('queued','running') OR "
                               "(state='uploading' AND updated>?) OR (state IN ('done','failed','review') AND updated>?)) "
                               "ORDER BY created DESC,id DESC", (owner,now-DAY,now-RETENTION)).fetchall()
-        return {"jobs": [{**dict(row), "summary": json.loads(row["summary"])} for row in rows]}
+        return {"jobs": [{**dict(row), "summary": json.loads(row["summary"]),
+                          "progress": json.loads(row["progress"])} for row in rows]}
 
     def remove(self, owner, job):
+        """Delete a member's project. A running one is stopped first, by the worker that owns its files."""
         with self.db(True) as db:
             row = self.owned(db, job, owner)
-            require(row["state"] != "running", 409, "running")
+            if row["state"] == "running":
+                (self.jobs / job / STOP).touch(mode=0o600)
+                return {"stopping": True}
+            db.execute("DELETE FROM jobs WHERE id=?", (job,))
+        shutil.rmtree(self.jobs / job, ignore_errors=True)
+        return {}
+
+    def stop_requested(self, job):
+        return (self.jobs / job / STOP).exists()
+
+    def discard(self, job):
+        """Worker side: remove a project whose owner asked to stop it."""
+        with self.db(True) as db:
             db.execute("DELETE FROM jobs WHERE id=?", (job,))
         shutil.rmtree(self.jobs / job, ignore_errors=True)
 
@@ -242,5 +276,63 @@ class Store:
         require(row["state"] in TERMINAL and kind in ARTIFACTS, 404, "missing")
         require(kind in json.loads(row["summary"]).get("files", []), 404, "missing")
         path = self.jobs / job / ARTIFACTS[kind][0]
+        require(path.is_file(), 404, "missing")
+        return path
+
+    def note(self, job, stage=None, done=None, total=None, views=None):
+        """Record how far a running job is. ``seq`` rises on every note and ``beat`` is its time."""
+        now = int(time.time())
+        with self.db(True) as db:
+            row = db.execute("SELECT progress FROM jobs WHERE id=? AND state='running'", (job,)).fetchone()
+            if not row:
+                return
+            progress = json.loads(row["progress"])
+            progress["seq"] = progress.get("seq", 0) + 1
+            progress["beat"] = now
+            if stage is not None:
+                progress.update(stage=stage, done=done, total=total)
+            if views:
+                progress["views"] = {**progress.get("views", {}), **views}
+            db.execute("UPDATE jobs SET progress=?,updated=? WHERE id=?", (json.dumps(progress), now, job))
+
+    def publish(self, job, kind, source):
+        """Make one private view of a job available: ``source`` is bytes or a finished file.
+
+        Each call writes a new numbered generation and keeps the previous one, so a
+        reader that is halfway through a file never sees it change.
+        """
+        require(kind in VIEWS, 500, "view")
+        folder = self.jobs / job / "views"
+        folder.mkdir(mode=0o700, exist_ok=True)
+        with self.db() as db:
+            row = db.execute("SELECT progress FROM jobs WHERE id=?", (job,)).fetchone()
+        generation = json.loads(row["progress"]).get("views", {}).get(kind, 0) + 1 if row else 1
+        temporary = folder / f".{kind}.{generation}.part"
+        if isinstance(source, bytes):
+            temporary.write_bytes(source)
+        else:
+            temporary.unlink(missing_ok=True)
+            try:
+                os.link(source, temporary)
+            except OSError:
+                shutil.copyfile(source, temporary)
+        temporary.replace(folder / f"{kind}.{generation}")
+        (folder / f"{kind}.{generation - 2}").unlink(missing_ok=True)
+        with self.db(True) as db:
+            row = db.execute("SELECT progress FROM jobs WHERE id=?", (job,)).fetchone()
+            if row:
+                progress = json.loads(row["progress"])
+                progress["views"] = {**progress.get("views", {}), kind: generation}
+                progress["seq"] = progress.get("seq", 0) + 1
+                db.execute("UPDATE jobs SET progress=? WHERE id=?", (json.dumps(progress), job))
+        return generation
+
+    def view(self, owner, job, kind, generation):
+        """The file behind one view generation, for its owner only."""
+        with self.db() as db:
+            row = self.owned(db, job, owner)
+        require(kind in VIEWS and type(generation) is int and generation > 0, 404, "missing")
+        require(json.loads(row["progress"]).get("views", {}).get(kind, 0) >= generation, 404, "missing")
+        path = self.jobs / job / "views" / f"{kind}.{generation}"
         require(path.is_file(), 404, "missing")
         return path

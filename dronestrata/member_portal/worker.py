@@ -26,14 +26,35 @@ def update(store, job, state, stage, summary=None):
                        (state, stage, json.dumps(summary), int(time.time()), job))
 
 
+def show(store, job, root, kind, build):
+    """Publish one member view. A picture that cannot be made never changes the job's outcome."""
+    target = root / f".view-{kind}"
+    try:
+        record = build(target)
+        if record is not None:
+            store.publish(job, kind, target)
+        return record
+    except Exception:
+        logging.exception("View %s of job %s was not made", kind, job)
+        return None
+    finally:
+        target.unlink(missing_ok=True)
+
+
 def execute(store, job):
     from PIL import Image
     from dronestrata.photo_map_engine import MapBuildConfig, inspect_photo_set, resolve_colmap_ortho_resolution_m
+
+    from .map_views import (Emerging, Ground, cover_picture, coverage_picture, flight_preview, ground_record,
+                            matched_points, ortho_picture, photo_wall, support_picture, surface_gaps, write_points)
 
     with store.db() as db:
         record = db.execute("SELECT * FROM jobs WHERE id=? AND state='running'", (job,)).fetchone()
     if not record:
         return
+    if record["mode"] == "scene":
+        from .scene_job import execute_scene
+        return execute_scene(store, job)
     root = store.jobs / job
     photos = root / "photos"
     summary = {"files": []}
@@ -41,7 +62,7 @@ def execute(store, job):
     state, stage = "failed", "processing_failed"
     try:
         with store.db() as db:
-            manifest = db.execute("SELECT name,sha256 FROM photos WHERE job=?", (job,)).fetchall()
+            manifest = db.execute("SELECT name,sha256 FROM photos WHERE job=? ORDER BY slot", (job,)).fetchall()
         for item in manifest:
             photo = photos / item["name"]
             with photo.open("rb") as source:
@@ -50,12 +71,18 @@ def execute(store, job):
                     return
             try:
                 with Image.open(photo) as im:
-                    if im.format != "JPEG" or im.width * im.height > 60_000_000:
+                    # DJI and many phones write JPEGs that carry a second, smaller picture. Pillow names
+                    # that container MPO; its first picture is the photograph and is an ordinary JPEG.
+                    if im.format not in ("JPEG", "MPO") or im.width * im.height > 60_000_000:
                         raise ValueError("JPEG size")
                     im.load()
             except (OSError, ValueError, Image.DecompressionBombError):
                 stage = "invalid_jpeg"
                 return
+        # The member sees their own photos on the project from here on, also after the originals are deleted.
+        show(store, job, root, "thumbs", lambda target: photo_wall(photos, [item["name"] for item in manifest], target))
+        # The project's card shows one of them until a result has a picture of its own.
+        show(store, job, root, "cover", lambda target: cover_picture(photos, [item["name"] for item in manifest], target))
         inspection = inspect_photo_set(photos)
         blockers = [i["code"] for i in inspection.preflight_blockers]
         report = {"schema": "dronestrata.member-inspection/v1", "photos": inspection.image_count,
@@ -74,15 +101,93 @@ def execute(store, job):
         from dronestrata.colmap_engine import run_colmap
 
         run = root / "run"
+        names = [item["name"] for item in manifest]
         resolution = resolve_colmap_ortho_resolution_m(MapBuildConfig(engine="colmap"), inspection)
         last = {}
         previous = None
+        beat = time.monotonic()
+        live = {"tries": 0, "flight": None, "depth": None, "seen": None, "sent": 0, "phase": None}
+
+        def emerge():
+            """Show the place taking shape: the photo positions once known, then the depth measured so far.
+
+            Every picture here is read from the engine's own files. None of it changes the outcome.
+            """
+            try:
+                if live["flight"] is None and live["tries"] < 6 and (run / "geo" / "points3D.bin").is_file():
+                    live["tries"] += 1
+                    flight = show(store, job, root, "cameras", lambda target: flight_preview(run, names, target))
+                    if flight:
+                        # The matched points are a bonus. Without them the depth still shows as it is measured.
+                        try:
+                            matched = matched_points(run, flight["middle"])
+                        except Exception:
+                            logging.exception("The matched points of job %s could not be read", job)
+                            matched = None
+                        if matched:
+                            show(store, job, root, "points", lambda target: write_points(target, *matched))
+                        live["depth"] = Emerging(run, flight["middle"], flight["placed"], matched)
+                        live["flight"] = flight
+                depth = live["depth"]
+                if depth is None or previous != "build_surface":
+                    return
+                first, checked, total = depth.progress()
+                if (first, checked) == live["seen"] and len(depth.seen) >= checked:
+                    return
+                live["seen"] = (first, checked)
+                # Depth is measured from every photo, then each measurement is checked against the
+                # others, then the checked measurements are joined into one surface.
+                phase = "surface_join" if checked >= total else "surface_check" if checked else "build_surface"
+                if phase != live["phase"]:
+                    live["phase"] = phase
+                    update(store, job, "running", phase)
+                if phase == "surface_join":
+                    store.note(job, phase)
+                else:
+                    store.note(job, phase, min(checked or first, total), total)
+                if depth.gather() and (len(depth.seen) - live["sent"] >= max(4, total // 12) or len(depth.seen) >= total):
+                    live["sent"] = len(depth.seen)
+                    show(store, job, root, "points", depth.write)
+            except Exception:
+                logging.exception("The live view of job %s was not updated", job)
+
         for event in run_colmap(photos, run, ortho_resolution_m=resolution, require_utm=True):
             last = event
             current = event.get("stage") or "processing"
             if current != previous and re.fullmatch(r"[a-z_]{1,48}", current):
                 update(store, job, "running", current)
-                previous = current
+                store.note(job, current)
+                previous, beat = current, time.monotonic()
+                live["phase"] = None
+                emerge()
+            elif time.monotonic() - beat >= 5:
+                # A heartbeat lets the member's page tell a long stage from a stalled one.
+                store.note(job)
+                beat = time.monotonic()
+                emerge()
+        # Accepted or not, the member can see where the surface was measured, estimated, filled or missing.
+        support = show(store, job, root, "support", lambda target: support_picture(run / "ortho_debug", target))
+        show(store, job, root, "ortho", lambda target: ortho_picture(run / "ortho_debug", target))
+        if support:
+            summary["map"] = {"support": support.get("area_m2") or support["cells"], "share": support["share"],
+                              "unit": "m2" if "area_m2" in support else "cells"}
+            gaps = surface_gaps(run / "ortho_debug")
+            if gaps:
+                summary["map"]["gaps"] = gaps
+            # Which photos had each place in frame, and why each place without a surface has none.
+            ground = {}
+
+            def survey(target, make):
+                if "it" not in ground:
+                    ground["it"] = Ground(run, names)
+                return make(ground["it"], target)
+
+            show(store, job, root, "coverage", lambda target: survey(target, coverage_picture))
+            covered = show(store, job, root, "ground", lambda target: survey(target, ground_record))
+            if covered:
+                summary["map"]["reasons"] = covered["reasons"]
+                summary["map"]["photos"] = {"registered": covered["registered"], "total": len(names),
+                                            "counted": covered["counted"]}
         if last.get("ok") and (last.get("product") or {}).get("state") == "accepted":
             for kind, field in (("ortho", "ortho_path"), ("dsm", "dsm_path")):
                 src = Path(last[field]).resolve()
@@ -115,7 +220,7 @@ def execute(store, job):
 
 
 def clean_work(root):
-    for name in ("run", "runtime", "photos"):
+    for name in ("run", "runtime", "photos", "scene-work"):
         shutil.rmtree(root / name, ignore_errors=True)
 
 
@@ -128,6 +233,8 @@ def serve(store):
         finished = db.execute("SELECT id FROM jobs WHERE state IN ('done','review','failed')").fetchall()
     for row in finished:
         clean_work(store.jobs / row["id"])
+        if store.stop_requested(row["id"]):         # its owner asked to stop it before this restart
+            store.discard(row["id"])
     next_expiry = 0
     while True:
         if time.monotonic() >= next_expiry:
@@ -157,9 +264,14 @@ def serve(store):
             deadline = time.monotonic() + 8*3600
             while process.poll() is None:
                 try:
-                    process.wait(timeout=30)
+                    process.wait(timeout=2)
                 except subprocess.TimeoutExpired:
                     now = time.monotonic()
+                    if store.stop_requested(job):
+                        # The owner asked to stop: end the engine's whole process group at once.
+                        os.killpg(process.pid, signal.SIGKILL)
+                        process.wait()
+                        break
                     if now >= deadline or shutil.disk_usage(root).free < 8*1024**3:
                         os.killpg(process.pid, signal.SIGKILL)
                         process.wait()
@@ -176,6 +288,9 @@ def serve(store):
             update(store, job, "failed", "processing_failed")
         finally:
             clean_work(root)
+            # Stopped, or finished in the same moment: either way the owner asked for the project to go.
+            if store.stop_requested(job):
+                store.discard(job)
 
 
 if __name__ == "__main__":

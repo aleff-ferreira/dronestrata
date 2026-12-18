@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 import hashlib
 import json
 
@@ -84,3 +85,70 @@ def test_job_checks_uploaded_bytes_before_decoding(tmp_path):
         execute(store,job)
         result = next(j for j in store.listing(owner)["jobs"] if j["id"] == job)
         assert (result["state"], result["stage"], result["summary"]["files"]) == ("failed", expected, [])
+
+
+def test_camera_jpeg_with_embedded_preview_is_admitted(tmp_path):
+    """DJI and phone JPEGs carry a second picture (Pillow calls the container MPO). They are photos, not errors."""
+    import io
+
+    from PIL import Image
+
+    from dronestrata.member_portal.worker import execute
+
+    buffer = io.BytesIO()
+    Image.new("RGB", (64, 48), (90, 120, 60)).save(buffer, "MPO", save_all=True,
+                                                    append_images=[Image.new("RGB", (16, 12), (90, 120, 60))])
+    data = buffer.getvalue()
+    with Image.open(io.BytesIO(data)) as probe:
+        assert probe.format == "MPO" and data[:2] == b"\xff\xd8"
+    store = Store(tmp_path)
+    _, token = store.account({"name": "pilot", "password": "another long password"}, "local", True)
+    owner = store.member(token)["id"]
+    job = store.create(owner, {"mode": "inspect", "files": [
+        {"name": "DJI_0001.JPG", "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}]})["id"]
+    store.chunk(owner, job, 0, 0, data)
+    store.submit(owner, job)
+    with store.db(True) as db:
+        db.execute("UPDATE jobs SET state='running' WHERE id=?", (job,))
+    execute(store, job)
+    result = next(j for j in store.listing(owner)["jobs"] if j["id"] == job)
+    assert result["stage"] != "invalid_jpeg"
+    assert result["state"] in ("done", "review") and result["summary"]["readable"] == 1
+
+
+
+def test_owner_can_stop_and_delete_a_running_project(tmp_path):
+    """Deleting a running project asks the worker to stop it; nobody else can, and nothing is removed behind the worker's back."""
+    store = Store(tmp_path)
+    _, token = store.account({"name": "pilot", "password": "another long password"}, "local", True)
+    owner = store.member(token)["id"]
+    _, other_token = store.account({"name": "visitor", "password": "a different long password"}, "local", True)
+    other = store.member(other_token)["id"]
+    data = b"\xff\xd8\xff photo"
+    job = store.create(owner, {"mode": "inspect", "files": [{"name": "a.jpg", "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}]})["id"]
+    store.chunk(owner, job, 0, 0, data)
+    store.submit(owner, job)
+    with store.db(True) as db:
+        db.execute("UPDATE jobs SET state='running' WHERE id=?", (job,))
+
+    with pytest.raises(Problem):
+        store.remove(other, job)
+    assert not store.stop_requested(job)
+
+    assert store.remove(owner, job) == {"stopping": True}
+    assert store.stop_requested(job)
+    assert [j["id"] for j in store.listing(owner)["jobs"]] == [job]        # still the worker's until it has stopped
+    assert (store.jobs / job / "photos").exists()
+
+    store.discard(job)                                                     # what the worker does once the work has ended
+    assert store.listing(owner)["jobs"] == [] and not (store.jobs / job).exists()
+
+
+def test_deleting_a_finished_project_is_immediate(tmp_path):
+    store = Store(tmp_path)
+    _, token = store.account({"name": "pilot", "password": "another long password"}, "local", True)
+    owner = store.member(token)["id"]
+    data = b"\xff\xd8\xff photo"
+    job = store.create(owner, {"mode": "inspect", "files": [{"name": "a.jpg", "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}]})["id"]
+    assert store.remove(owner, job) == {}
+    assert store.listing(owner)["jobs"] == [] and not (store.jobs / job).exists()

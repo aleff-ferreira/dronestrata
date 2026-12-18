@@ -35,4 +35,18 @@ The `dronestrata-gateway` Worker mounts the product under `/dronestrata/`. It ch
 
 Publish the relay first, then the gateway, running Wrangler from each Worker's directory. The gateway uses its own `PEER_KEY` secret for login throttling. Keep any Wrangler secrets files outside the source and assets directories. Normal institutional releases use `node build.mjs` from the site project. The source for the homepage card remains `wsl_home_aleff/amazonia_WORKS/index.html`.
 
-Run the private-job regression checks from the DroneStrata checkout with `.venv/bin/python -m pytest tests/test_member_portal.py`.
+## What a member sees while a job runs
+
+A job publishes small private views as it works: the member's photos as a wall, the photo positions, the matched points, the depth of each photo as it is measured, then the map with what supports each place. Each view is one fixed file name under the job's `views` folder, numbered by generation, and is served only to the owning session, including range requests. A view that cannot be made is skipped and logged. It never changes a job's outcome. A map that needs review shows where a surface was measured, where it was filled, where there is none and why, and which photos had each place in frame. These are places to look at. They are never flight instructions.
+
+Every project gets a card cover: one of the member's own photos, the middle of the set, reduced to 640x360 pixels with no metadata. Like the 320-pixel photo wall, it stays with the project's private views for the seven days. Raw photos are still removed at completion. The page's privacy sentence says so.
+
+A member can stop and delete their own running project. The worker ends the job's process group and removes its files.
+
+## Explore a space
+
+Photos without position can become a 3D space. It is off until the operator sets `DRONESTRATA_SCENE=1` on both units. Fitting needs a separate Python environment with PyTorch and gsplat and `DRONESTRATA_SCENE_TRAIN=1` on the job service. [Explore a space](../../docs/explore-a-space.md) lists every switch and explains the camera solve.
+
+The connector reads the list of view kinds when it starts. Restart it after an update that adds one.
+
+Run the private-job regression checks from the DroneStrata checkout with `.venv/bin/python -m pytest tests/test_member_portal.py tests/test_member_map_views.py tests/test_member_scene.py`.
