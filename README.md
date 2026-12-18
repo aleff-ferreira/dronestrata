@@ -60,6 +60,8 @@ checkpoints, ground control, RTK/PPK positions, or equivalent independent
 reference evidence, and the delivered report states which evidence was actually
 available.
 
+Both engines can score a frozen survey against the delivered orthomosaic and DSM. [Register a survey, review blind marks and export a measured assessment](docs/delivered-map-checks.md).
+
 ![Forest-canopy orthomosaic produced by dronestrata](dronestrata/web/media/orthomosaic-canopy.png)
 
 *Autonomous reconstruction of 105 DJI photos over dense tropical canopy: one

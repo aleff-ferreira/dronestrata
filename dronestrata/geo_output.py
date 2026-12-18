@@ -17,7 +17,18 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from .paths import MANAGED_TOOLS_ROOT
 from .process_guard import guarded_run
+
+
+def gdal_edit_command(gdal_bin: str) -> list[str]:
+    """Managed GDAL scripts can retain the old installation prefix after relocation."""
+    directory = Path(gdal_bin).resolve()
+    editor = directory / "gdal_edit.py"
+    if directory.is_relative_to(MANAGED_TOOLS_ROOT.resolve()):
+        # Use the same environment's bindings. Never search PATH for a Python interpreter.
+        return [str(directory / "python"), "-I", "-B", str(editor)]
+    return [str(Path(gdal_bin) / "gdal_edit.py")]
 
 
 def utm_epsg(lat: float, lon: float) -> int:
@@ -64,7 +75,7 @@ def assign_utm_crs(raster: str | Path, origin_lat: float, origin_lon: float, *, 
         lrx = ulx + w * gt[1]
         lry = uly + h * gt[5]
         guarded_run(
-            [f"{gdal_bin}/gdal_edit.py", "-a_srs", f"EPSG:{epsg}", "-a_ullr", str(ulx), str(uly), str(lrx), str(lry), str(raster)],
+            [*gdal_edit_command(gdal_bin), "-a_srs", f"EPSG:{epsg}", "-a_ullr", str(ulx), str(uly), str(lrx), str(lry), str(raster)],
             check=True, capture_output=True, text=True, env=env, timeout=60,
         )
         return True

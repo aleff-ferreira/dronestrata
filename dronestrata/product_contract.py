@@ -1565,7 +1565,9 @@ def gate_against_golden(
         return _json_copy(_merge_gate_failures(result, failures, overrides, replace_codes=_GOLDEN_FAILURE_CODES))
 
     displacement = document.get("candidate_vs_baseline_fixed_domain_displacement") or {}
+    quantiles = displacement.get("quantiles") or {}
     section.update({
+        "tested_quantity": "relative_coverage_against_golden",
         "audit_path": str(produced),
         "candidate_valid_fraction_within_common_expected_domain": document.get(
             "candidate_valid_fraction_within_common_expected_domain"
@@ -1573,9 +1575,11 @@ def gate_against_golden(
         "candidate_missing_fraction": missing_fraction,
         "coverage_tolerance": float(coverage_tolerance),
         "displacement": {
-            key: displacement.get(key)
-            for key in ("status", "measured_window_count", "expected_window_count", "p90_m", "penalized_p90_m")
-            if key in displacement
+            "status": displacement.get("status"),
+            "measured_window_count": displacement.get("measured_window_count"),
+            "expected_window_count": displacement.get("planned_window_count", displacement.get("expected_window_count")),
+            "p90_m": quantiles.get("p90_m", displacement.get("p90_m")),
+            "penalized_p90_m": displacement.get("coverage_penalized_p90_m", displacement.get("penalized_p90_m")),
         },
     })
     if missing_fraction > float(coverage_tolerance):

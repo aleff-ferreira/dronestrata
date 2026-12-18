@@ -1,0 +1,20 @@
+[Unit]
+Description=AmazoniaWorks DroneStrata photo processing queue
+After=local-fs.target
+
+[Service]
+WorkingDirectory=%h/nexus/amazoniaworks/dronestrata/dronesuit
+Environment=DRONESTRATA_PORTAL_ROOT=%h/.local/share/amazoniaworks-dronestrata/data
+Environment=OPENBLAS_NUM_THREADS=4
+Environment=OMP_NUM_THREADS=8
+ExecStart=%h/nexus/amazoniaworks/dronestrata/dronesuit/.venv/bin/python -m dronestrata.member_portal.worker
+Restart=always
+RestartSec=4
+KillMode=control-group
+TimeoutStopSec=30
+UMask=0077
+Nice=5
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

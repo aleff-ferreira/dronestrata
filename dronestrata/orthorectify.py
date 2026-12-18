@@ -232,7 +232,7 @@ def parse_images_txt(path: Path) -> list[dict]:
             continue
         if not stripped:
             continue
-        p = stripped.split()
+        p = stripped.split(maxsplit=9)
         qw, qx, qy, qz = (float(v) for v in p[1:5])
         t = np.array([float(v) for v in p[5:8]], dtype=np.float64)
         R = qvec2rotmat(qw, qx, qy, qz)

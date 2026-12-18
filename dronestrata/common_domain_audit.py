@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import sys
 import uuid
@@ -18,7 +19,7 @@ from .displacement_integrity import fixed_domain_displacement_metrics
 from .raster_integrity import METRIC_DEFINITION_VERSION, fragmentation_metrics
 
 
-SCHEMA = "dronestrata.baseline-common-domain-audit/v2"
+SCHEMA = "dronestrata.baseline-common-domain-audit/v3"
 
 
 def _configure_managed_gdal_data(
@@ -119,22 +120,23 @@ def common_domain_metrics(
     }
 
 
-def _rgba(dataset: Any, gdal: Any) -> tuple[np.ndarray, np.ndarray]:
-    alpha_index = next(
-        (
-            index
-            for index in range(1, dataset.RasterCount + 1)
-            if dataset.GetRasterBand(index).GetColorInterpretation() == gdal.GCI_AlphaBand
-        ),
-        4 if dataset.RasterCount >= 4 else None,
-    )
-    if alpha_index is None or dataset.RasterCount < 3:
+def _rgba_bands(dataset: Any, gdal: Any) -> list[int]:
+    bands = range(1, dataset.RasterCount + 1)
+    by_color = {dataset.GetRasterBand(i).GetColorInterpretation(): i for i in bands}
+    alpha = by_color.get(gdal.GCI_AlphaBand, 4 if dataset.RasterCount >= 4 else None)
+    if alpha is None or dataset.RasterCount < 4:
         raise ValueError("Common-domain comparison requires an RGB orthomosaic with an alpha band")
+    colors = (gdal.GCI_RedBand, gdal.GCI_GreenBand, gdal.GCI_BlueBand)
+    rgb = [by_color[c] for c in colors] if all(c in by_color for c in colors) else [i for i in bands if i != alpha][:3]
+    return [*rgb, alpha]
+
+
+def _rgba(dataset: Any) -> tuple[np.ndarray, np.ndarray]:
     rgb = np.stack(
         [dataset.GetRasterBand(index).ReadAsArray() for index in range(1, 4)],
         axis=2,
     ).astype(np.uint8, copy=False)
-    alpha = dataset.GetRasterBand(alpha_index).ReadAsArray()
+    alpha = dataset.GetRasterBand(4).ReadAsArray()
     return rgb, np.asarray(alpha) > 0
 
 
@@ -145,7 +147,7 @@ def audit_common_domain(
     *,
     expected_domain_path: Path | None = None,
 ) -> Path:
-    """Warp a baseline to the candidate grid and persist a content-bound audit."""
+    """Score both products on the supplied domain grid, or the baseline's grid."""
 
     _configure_managed_gdal_data()
     from osgeo import gdal
@@ -153,49 +155,54 @@ def audit_common_domain(
     gdal.UseExceptions()
     baseline_path = baseline_path.expanduser().resolve(strict=True)
     candidate_path = candidate_path.expanduser().resolve(strict=True)
+    baseline_ds = gdal.Open(str(baseline_path), gdal.GA_ReadOnly)
     candidate_ds = gdal.Open(str(candidate_path), gdal.GA_ReadOnly)
-    if candidate_ds is None:
-        raise ValueError(f"Cannot open candidate raster: {candidate_path}")
-    transform = tuple(float(value) for value in candidate_ds.GetGeoTransform())
-    if transform[2] != 0.0 or transform[4] != 0.0 or transform[1] <= 0 or transform[5] >= 0:
-        raise ValueError("Candidate raster must use a north-up metric affine transform")
-    width, height = candidate_ds.RasterXSize, candidate_ds.RasterYSize
-    xmin = transform[0]
-    ymax = transform[3]
-    xmax = xmin + width * transform[1]
-    ymin = ymax + height * transform[5]
-    projection = candidate_ds.GetProjection()
-    if not projection:
-        raise ValueError("Candidate raster has no CRS")
-    baseline_ds = gdal.Warp(
-        "",
-        str(baseline_path),
-        options=gdal.WarpOptions(
-            format="MEM",
-            outputBounds=(xmin, ymin, xmax, ymax),
-            width=width,
-            height=height,
-            dstSRS=projection,
-            resampleAlg="near",
-            srcAlpha=True,
-            dstAlpha=True,
-            warpOptions=["INIT_DEST=0"],
-        ),
+    for dataset in (baseline_ds, candidate_ds):
+        if dataset.GetSpatialRef() is None or dataset.GetGeoTransform(can_return_null=True) is None:
+            raise ValueError("Both orthomosaics require a CRS and an affine transform")
+
+    domain_ds = None
+    if expected_domain_path is not None:
+        expected_domain_path = expected_domain_path.expanduser().resolve(strict=True)
+        domain_ds = gdal.Open(str(expected_domain_path), gdal.GA_ReadOnly)
+    grid = domain_ds if domain_ds is not None else baseline_ds
+    reference = grid.GetSpatialRef()
+    if reference is None or not reference.IsProjected() or not math.isclose(reference.GetLinearUnits(), 1.0):
+        raise ValueError("The evaluation grid requires a projected CRS in metres")
+    transform = grid.GetGeoTransform(can_return_null=True)
+    if (transform is None or not all(math.isfinite(v) for v in transform)
+            or transform[2] != 0 or transform[4] != 0 or transform[1] <= 0
+            or not math.isclose(transform[1], -transform[5], rel_tol=1e-8)):
+        raise ValueError("The evaluation grid requires north-up, square metric pixels")
+    width, height = grid.RasterXSize, grid.RasterYSize
+    xmin, ymax = transform[0], transform[3]
+    xmax, ymin = xmin + width * transform[1], ymax + height * transform[5]
+    projection = grid.GetProjection()
+    options = gdal.WarpOptions(
+        format="VRT", outputBounds=(xmin, ymin, xmax, ymax), width=width, height=height,
+        dstSRS=projection, resampleAlg="near", srcAlpha=True, dstAlpha=True,
+        warpOptions=["INIT_DEST=0"],
     )
-    if baseline_ds is None:
-        raise ValueError("GDAL could not warp the baseline onto the candidate grid")
-    candidate_rgb, candidate_valid = _rgba(candidate_ds, gdal)
-    baseline_rgb, baseline_valid = _rgba(baseline_ds, gdal)
-    if expected_domain_path is None:
-        expected = baseline_valid.copy()
+
+    def on_grid(dataset: Any) -> tuple[np.ndarray, np.ndarray]:
+        bands = _rgba_bands(dataset, gdal)
+        if any(dataset.GetRasterBand(i).DataType != gdal.GDT_Byte for i in bands):
+            raise ValueError("Common-domain color and alpha metrics require byte-valued RGBA")
+        if bands != [1, 2, 3, 4] or dataset.RasterCount != 4:
+            dataset = gdal.Translate("", dataset, format="VRT", bandList=bands)
+        if (dataset.RasterXSize == width and dataset.RasterYSize == height
+                and tuple(dataset.GetGeoTransform()) == tuple(transform)
+                and dataset.GetSpatialRef().IsSame(reference)):
+            return _rgba(dataset)
+        return _rgba(gdal.Warp("", dataset, options=options))
+
+    baseline_rgb, baseline_valid = on_grid(baseline_ds)
+    candidate_rgb, candidate_valid = on_grid(candidate_ds)
+    if domain_ds is None:
+        expected = baseline_valid
     else:
-        expected_ds = gdal.Open(str(expected_domain_path.expanduser().resolve(strict=True)), gdal.GA_ReadOnly)
-        if expected_ds is None or (expected_ds.RasterYSize, expected_ds.RasterXSize) != candidate_valid.shape:
-            raise ValueError("Expected-domain raster does not match the candidate grid")
-        if not np.allclose(expected_ds.GetGeoTransform(), transform, atol=1e-9, rtol=0.0):
-            raise ValueError("Expected-domain affine transform does not match the candidate grid")
-        expected = expected_ds.GetRasterBand(1).ReadAsArray() > 0
-        expected_ds = None
+        band = domain_ds.GetRasterBand(1)
+        expected = (band.ReadAsArray() > 0) & (band.GetMaskBand().ReadAsArray() > 0)
     metrics = common_domain_metrics(
         baseline_rgb,
         candidate_rgb,
@@ -209,8 +216,15 @@ def audit_common_domain(
         "metric_definition_version": METRIC_DEFINITION_VERSION,
         "baseline": {"path": str(baseline_path), "sha256": _sha256(baseline_path)},
         "candidate": {"path": str(candidate_path), "sha256": _sha256(candidate_path)},
-        "expected_domain": str(expected_domain_path.resolve()) if expected_domain_path else "warped_baseline_alpha",
+        "expected_domain": str(expected_domain_path) if expected_domain_path else "baseline_alpha",
+        "expected_domain_sha256": _sha256(expected_domain_path) if expected_domain_path else None,
+        "requested_area": {
+            "pixel_count": int(expected.sum()),
+            "baseline_valid_pixels": int((expected & baseline_valid).sum()),
+            "candidate_valid_pixels": int((expected & candidate_valid).sum()),
+        },
         "grid": {
+            "source": "expected_domain" if expected_domain_path else "baseline",
             "width": width,
             "height": height,
             "pixel_size_m": abs(transform[1]),
