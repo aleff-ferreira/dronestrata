@@ -24,18 +24,34 @@ ACTIVE = "('uploading','queued','running')"
 ARTIFACTS = {"report": ("inspection.json", "application/json"),
              "ortho": ("Orthomosaic.tif", "image/tiff"), "dsm": ("DSM.tif", "image/tiff"),
              "ply": ("scene.ply", "application/octet-stream"), "tour": ("tour.mp4", "video/mp4"),
+             # A capture that came apart gives up to three more spaces, each with its own two files.
+             **{f"ply{n}": (f"scene-{n}.ply", "application/octet-stream") for n in (2, 3, 4)},
+             **{f"tour{n}": (f"tour-{n}.mp4", "video/mp4") for n in (2, 3, 4)},
              "receipt": ("receipt.json", "application/json")}
 TERMINAL = ("done", "review", "failed")
 STOP = ".stop"       # marker in a job's folder: its owner asked to stop and delete it
 # What a member's own page may display while a job runs and afterwards. Each kind is one
 # fixed file name under the job's private views folder; nothing else is ever served from it.
-VIEWS = {"thumbs": "application/octet-stream", "cameras": "application/json", "points": "application/octet-stream",
+VIEWS = {"thumbs": "application/octet-stream", "links": "application/json", "cameras": "application/json", "points": "application/octet-stream",
          "frame": "image/jpeg", "splats": "application/octet-stream", "scene": "application/json",
          "pack": "application/octet-stream", "shading1": "application/octet-stream",
          "shading2": "application/octet-stream", "poster": "image/jpeg", "movie": "video/mp4",
          "ortho": "image/jpeg", "support": "image/png", "evidence": "application/json",
-         "coverage": "image/png", "ground": "application/json", "cover": "image/jpeg",
+         "coverage": "image/png", "ground": "application/json", "cover": "image/jpeg", "relief": "application/octet-stream", "detail": "application/octet-stream",
          **{f"held{i}": "image/jpeg" for i in range(6)}}
+# The further spaces of a capture that came apart: the same views again, as p2pack, p3pack and so on.
+VIEWS.update({f"p{n}{kind}": VIEWS[kind] for n in (2, 3, 4)
+              for kind in ("cameras", "points", "scene", "pack", "shading1", "shading2", "poster", "movie", "evidence",
+                           *(f"held{i}" for i in range(6)))})
+
+
+def save_report(root, report, mode, state, stage, summary):
+    """Write a job's report into its folder, whole or not at all: its owner may be reading the one before."""
+    report["processing"] = {"mode": mode, "state": state, "stage": stage, "checks": summary.get("checks", [])}
+    target = root / ARTIFACTS["report"][0]
+    part = target.with_name(f".{target.name}.part")
+    part.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+    part.replace(target)
 
 
 def scene_enabled():
@@ -278,6 +294,25 @@ class Store:
         path = self.jobs / job / ARTIFACTS[kind][0]
         require(path.is_file(), 404, "missing")
         return path
+
+    def keep(self, job, summary, stage):
+        """Save a result that is complete while its job still works on something more.
+
+        However the job ends from here on, ``cut_short`` finds the result and gives it to its owner.
+        """
+        with self.db(True) as db:
+            db.execute("UPDATE jobs SET summary=?,updated=? WHERE id=?",
+                       (json.dumps({**summary, "ready": stage}), int(time.time()), job))
+
+    def cut_short(self, job, stage):
+        """End a job that stopped without saying how it ended: finished if a result was kept, failed otherwise."""
+        with self.db(True) as db:
+            row = db.execute("SELECT summary FROM jobs WHERE id=? AND state='running'", (job,)).fetchone()
+            if row:
+                summary = json.loads(row["summary"])
+                ready = summary.pop("ready", None)
+                db.execute("UPDATE jobs SET state=?,stage=?,summary=?,updated=? WHERE id=?",
+                           ("done" if ready else "failed", ready or stage, json.dumps(summary), int(time.time()), job))
 
     def note(self, job, stage=None, done=None, total=None, views=None):
         """Record how far a running job is. ``seq`` rises on every note and ``beat`` is its time."""

@@ -263,6 +263,44 @@ def test_an_accepted_map_shows_its_mosaic_with_the_support_beneath(tmp_path, mon
     assert result["summary"]["map"]["share"]["direct"] > 0.5
 
 
+def test_an_accepted_map_is_kept_before_the_ways_to_look_at_it_are_made(tmp_path, monkeypatch):
+    """Tiles and relief take a while. A job that ends there has delivered its map; one that was refused has not."""
+    from dronestrata.member_portal import worker
+
+    def accepted(run):
+        products = run / "products"
+        products.mkdir()
+        for name in ("Orthomosaic.tif", "DSM.tif"):
+            (products / name).write_bytes(b"II*\x00 stand-in product")
+        return {"ok": True, "stage": "inspect_outputs", "product": {"state": "accepted"},
+                "ortho_path": str(products / "Orthomosaic.tif"), "dsm_path": str(products / "DSM.tif")}
+
+    engine(monkeypatch, accepted)
+    store = Store(tmp_path)
+    _, token = store.account({"name": "pilot", "password": "another long password"}, "local", True)
+    owner = store.member(token)["id"]
+    job = submit_map(store, owner)
+    seen = {}
+
+    def tiles(ortho, target):
+        seen["row"] = store.listing(owner)["jobs"][0]
+        seen["report"] = json.loads((store.jobs / job / "inspection.json").read_text())["processing"]
+        with pytest.raises(Problem):
+            store.artifact(owner, job, "ortho")                          # nothing is handed out while the job runs
+        store.cut_short(job, "interrupted")
+        seen["end"] = store.listing(owner)["jobs"][0]
+        assert store.artifact(owner, job, "ortho").read_bytes() == b"II*\x00 stand-in product"
+
+    monkeypatch.setattr(map_views, "detail_pack", tiles)
+    worker.execute(store, job)
+    assert seen["row"]["state"] == "running" and seen["row"]["summary"]["ready"] == "map_ready"
+    assert (seen["report"]["state"], seen["report"]["stage"]) == ("done", "map_ready")
+    assert (seen["end"]["state"], seen["end"]["stage"]) == ("done", "map_ready") and "ready" not in seen["end"]["summary"]
+    assert seen["end"]["summary"]["files"] == ["report", "ortho", "dsm"]
+    last = store.listing(owner)["jobs"][0]
+    assert (last["state"], last["stage"]) == ("done", "map_ready") and "ready" not in last["summary"]
+
+
 def test_a_picture_that_cannot_be_made_never_changes_the_outcome(tmp_path, monkeypatch):
     from dronestrata.member_portal import worker
 
@@ -719,3 +757,116 @@ def test_a_live_view_that_cannot_be_made_never_changes_the_outcome(tmp_path, mon
     result = next(j for j in store.listing(owner)["jobs"] if j["id"] == job)
     assert (result["state"], result["stage"]) == ("review", "map_review")
     assert set(result["progress"]["views"]) == {"thumbs", "cover", "support"} and "reasons" not in result["summary"]["map"]
+
+
+def placed_raster(path, array, size, east, north, nodata=None):
+    """A small GeoTIFF as the engine writes them: one pixel size, the upper-left corner, a no-data value."""
+    from PIL import TiffImagePlugin
+    tags = TiffImagePlugin.ImageFileDirectory_v2()
+    tags[33550], tags[33922] = (size, size, 0.0), (0.0, 0.0, 0.0, east, north, 0.0)
+    if nodata is not None:
+        tags[42113] = str(nodata)
+    Image.fromarray(array).save(path, tiffinfo=tags)
+    return path
+
+
+def read_relief(path):
+    raw = path.read_bytes()
+    assert raw[:4] == b"DSRL"
+    length = struct.unpack("<I", raw[4:8])[0]
+    assert length % 4 == 0
+    header = json.loads(raw[8:8 + length])
+    grid = np.frombuffer(raw, "<u2", offset=8 + length).reshape(header["height"], header["width"])
+    return header, np.where(grid > 0, (grid.astype(float) - 1) * header["step"], np.nan)
+
+
+def test_heights_reach_the_page_on_the_mosaics_own_frame(tmp_path):
+    dsm = np.full((40, 60), -9999, np.float32)
+    rows, columns = np.mgrid[0:40, 0:60]
+    dsm[5:35, 10:55] = (200 + 0.5 * columns + 0.25 * rows)[5:35, 10:55]
+    placed_raster(tmp_path / "DSM.tif", dsm, 0.4, 441000.0, 9111000.0, -9999)
+    placed_raster(tmp_path / "Orthomosaic.tif", np.full((160, 240, 4), 255, np.uint8), 0.1, 441000.0, 9111000.0)
+    record = map_views.relief_record(tmp_path / "Orthomosaic.tif", tmp_path / "DSM.tif", tmp_path / "relief")
+    header, heights = read_relief(tmp_path / "relief")
+    assert (header["width"], header["height"]) == (60, 40) and header["metres"] == [24.0, 16.0] and header["cell"] == 0.4
+    lowest = float(dsm[dsm > 0].min())
+    known = dsm > 0
+    assert np.array_equal(np.isfinite(heights), known)                          # nothing filled in, nothing lost
+    assert np.allclose(heights[known], dsm[known] - lowest, atol=2e-3)
+    assert record["span"] == header["span"] == round(float(dsm[known].max()) - lowest, 3)
+    assert "441000" not in json.dumps(header) and not {"east", "north", "epsg"} & set(header)   # no position leaves with it
+
+
+def test_a_smaller_height_grid_averages_and_leaves_half_empty_cells_empty(tmp_path, monkeypatch):
+    monkeypatch.setattr(map_views, "RELIEF_EDGE", 16)
+    dsm = np.arange(64 * 32, dtype=np.float32).reshape(32, 64) / 100
+    dsm[:4, :4] = -9999                                                        # one whole cell of 4 x 4
+    dsm[4:8, 4:7] = -9999                                                      # three quarters of another
+    dsm[8:12, 8:10] = -9999                                                    # half of a third: kept, from what is there
+    placed_raster(tmp_path / "DSM.tif", dsm, 0.5, 100.0, 900.0, -9999)
+    placed_raster(tmp_path / "Orthomosaic.tif", np.zeros((64, 128, 3), np.uint8), 0.25, 100.0, 900.0)
+    header = map_views.relief_record(tmp_path / "Orthomosaic.tif", tmp_path / "DSM.tif", tmp_path / "relief")
+    _, heights = read_relief(tmp_path / "relief")
+    assert (header["width"], header["height"], header["cell"], header["reach"]) == (16, 8, 2.0, [1.0, 1.0])
+    assert np.isnan(heights[0, 0]) and np.isnan(heights[1, 1]) and np.isfinite(heights[2, 2])
+    # The lowest cell is the one right of the empty corner; every other is measured from it.
+    lowest = float(dsm[0:4, 4:8].mean())
+    assert heights[0, 1] == 0 and abs(heights[5, 9] - (float(dsm[20:24, 36:40].mean()) - lowest)) < 0.02
+    assert abs(heights[2, 2] - (float(dsm[8:12, 10:12].mean()) - lowest)) < 0.02           # only from its measured half
+
+
+def test_products_that_do_not_share_a_frame_give_no_relief(tmp_path):
+    dsm = np.ones((20, 20), np.float32)
+    ortho = placed_raster(tmp_path / "Orthomosaic.tif", np.full((80, 80, 4), 255, np.uint8), 0.1, 500.0, 700.0)
+    assert map_views.relief_record(ortho, placed_raster(tmp_path / "a.tif", dsm, 0.4, 500.13, 700.0), tmp_path / "r") is None    # a third of a cell aside
+    assert not (tmp_path / "r").exists()
+    assert map_views.relief_record(ortho, placed_raster(tmp_path / "far.tif", dsm, 0.4, 9000.0, 700.0), tmp_path / "r") is None
+    Image.fromarray(dsm).save(tmp_path / "nowhere.tif")
+    assert map_views.relief_record(ortho, tmp_path / "nowhere.tif", tmp_path / "r") is None
+    assert map_views.relief_record(ortho, tmp_path / "missing.tif", tmp_path / "r") is None
+    # A height model that covers only part of the mosaic leaves the rest without heights.
+    part = placed_raster(tmp_path / "part.tif", np.arange(100, dtype=np.float32).reshape(10, 10), 0.4, 502.0, 698.0)
+    header = map_views.relief_record(ortho, part, tmp_path / "relief")
+    _, heights = read_relief(tmp_path / "relief")
+    assert (header["width"], header["height"]) == (20, 20) and np.isfinite(heights).sum() == 100
+    assert np.isfinite(heights[5:15, 5:15]).all() and heights[5, 5] == 0
+
+
+def test_heights_without_a_picture_stay_in_the_geotiff(tmp_path):
+    dsm = np.arange(400, dtype=np.float32).reshape(20, 20)
+    mosaic = np.full((80, 80, 4), 255, np.uint8)
+    mosaic[:, 40:, 3] = 0                                              # the picture ends halfway
+    record = map_views.relief_record(placed_raster(tmp_path / "o.tif", mosaic, 0.1, 5.0, 9.0),
+                                     placed_raster(tmp_path / "d.tif", dsm, 0.4, 5.0, 9.0), tmp_path / "relief")
+    _, heights = read_relief(tmp_path / "relief")
+    assert np.isfinite(heights[:, :10]).all() and not np.isfinite(heights[:, 10:]).any() and record["known"] == 0.5
+
+
+def read_detail(path):
+    raw = path.read_bytes()
+    assert raw[:4] == b"DSTL"
+    length = struct.unpack("<I", raw[4:8])[0]
+    header = json.loads(raw[8:8 + length])
+    count = sum(level["columns"] * level["rows"] for level in header["levels"])
+    sizes = np.frombuffer(raw, "<u4", count=count, offset=8 + length)
+    starts = [int(v) for v in 8 + length + 4 * count + np.concatenate(([0], np.cumsum(sizes, dtype=np.int64)))]
+    assert starts[-1] == len(raw)
+    return header, sizes, lambda i: Image.open(io.BytesIO(raw[starts[i]:starts[i + 1]]))
+
+
+def test_the_mosaic_is_cut_into_tiles_at_its_own_resolution(tmp_path, monkeypatch):
+    monkeypatch.setattr(map_views, "PREVIEW_EDGE", 700)
+    rows, columns = np.mgrid[0:900, 0:1300]
+    mosaic = np.dstack((columns // 6, rows // 4, np.full_like(rows, 90), np.full_like(rows, 255))).astype(np.uint8)
+    mosaic[:512, :512, 3] = 0                                          # one tile of the full resolution is empty
+    record = map_views.detail_pack(placed_raster(tmp_path / "o.tif", mosaic, 0.05, 1.0, 1.0), tmp_path / "detail")
+    header, sizes, tile = read_detail(tmp_path / "detail")
+    assert [(v["width"], v["height"], v["columns"], v["rows"], v["first"]) for v in header["levels"]] == [(1300, 900, 3, 2, 0), (650, 450, 2, 1, 6)]
+    assert sizes[0] == 0 and (sizes[1:] > 0).all() and record["tiles"] == 7
+    right = np.asarray(tile(5)).astype(int)                            # the lower right corner of the full resolution
+    assert right.shape == (900 - 512, 1300 - 1024, 3)
+    assert abs(right[..., 0] - mosaic[512:, 1024:, 0]).mean() < 4 and abs(right[..., 1] - mosaic[512:, 1024:, 1]).mean() < 4
+    whole = np.asarray(tile(6)).astype(int)
+    assert whole.shape == (450, 512, 3) and abs(whole[300:, :, 0] - mosaic[600:900:2, 0:1024:2, 0]).mean() < 4
+    assert abs(whole[100, 100] - np.array([8, 19, 14])).max() < 6      # the empty part shows the stage behind it
+    assert not list(tmp_path.glob("*.part")) and not list(tmp_path.glob("*.tiles"))

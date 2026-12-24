@@ -26,6 +26,7 @@ import hashlib
 import io
 import json
 import math
+import shutil
 import struct
 import time
 from pathlib import Path
@@ -207,6 +208,158 @@ def ortho_picture(debug_dir: Path, target: Path) -> dict | None:
     flat.save(buffer, "JPEG", quality=86)
     _replace(target, buffer.getvalue())
     return {"width": flat.width, "height": flat.height}
+
+
+RELIEF_EDGE = 1024           # the height grid sent to the page has at most this many cells on its longer side
+_RELIEF_MAGIC = b"DSRL"
+
+
+def _placed_raster(path: Path, modes: tuple[str, ...]):
+    """A raster's open image, its pixel size and the easting and northing of its upper-left corner, or ``None``."""
+    image = Image.open(path)
+    tags = image.tag_v2 if hasattr(image, "tag_v2") else {}
+    scale, tie = tags.get(33550), tags.get(33922)
+    if (image.mode not in modes or image.width * image.height > MAX_RASTER_PIXELS or not scale or not tie or len(tie) < 6
+            or tie[0] or tie[1] or not 0 < scale[0] < 1000 or abs(scale[0] - scale[1]) > 1e-6 * scale[0]):
+        image.close()
+        return None
+    return image, float(scale[0]), float(tie[3]), float(tie[4])
+
+
+def relief_record(ortho: Path, dsm: Path, target: Path) -> dict | None:
+    """The delivered height model on the delivered mosaic's frame, small enough to turn by hand in a browser.
+
+    Only ever made from the two accepted products. The page gets what the DSM says, averaged over each
+    cell: nothing is filled in, smoothed or exaggerated here, and a cell less than half measured stays empty.
+    Heights without a picture of the place (the DSM can reach past the mosaic) are left to the GeoTIFF.
+
+    Layout: ``DSRL``, the length of a JSON header, the header (padded to four bytes), then rows of
+    little-endian 16-bit heights from the north edge. 0 is "no height"; v is ``low + (v - 1) * step`` metres.
+    """
+    limit, Image.MAX_IMAGE_PIXELS = Image.MAX_IMAGE_PIXELS, MAX_RASTER_PIXELS
+    try:
+        frame = _placed_raster(Path(ortho), ("RGB", "RGBA"))
+        if frame is None:
+            return None
+        image, size, east, north = frame
+        across, down = image.width * size, image.height * size
+        alpha = None
+        with image:
+            if image.mode == "RGBA":
+                image.load()
+                alpha = image.getchannel("A")
+        heights = _placed_raster(Path(dsm), ("F",))
+        if heights is None:
+            return None
+        image, cell, west, top = heights
+        with image:
+            nodata = image.tag_v2.get(42113)
+            grid = np.asarray(image, np.float32)
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return None
+    finally:
+        Image.MAX_IMAGE_PIXELS = limit
+    known = np.isfinite(grid)
+    if nodata is not None:
+        try:
+            known &= grid != np.float32(float(str(nodata).strip("\x00 ")))
+        except ValueError:
+            return None
+    # The mosaic's frame in height cells: where the two products differ in extent, the mosaic decides.
+    columns, rows = max(1, round(across / cell)), max(1, round(down / cell))
+    left, above = round((east - west) / cell), round((top - north) / cell)
+    # Both come from one build and share their corner. A shift of more than a quarter of a cell means they do not.
+    if abs((east - west) / cell - left) > 0.25 or abs((top - north) / cell - above) > 0.25 or columns * rows > MAX_RASTER_PIXELS:
+        return None
+    framed, valid = np.zeros((rows, columns), np.float32), np.zeros((rows, columns), bool)
+    y0, y1 = max(0, -above), min(rows, grid.shape[0] - above)
+    x0, x1 = max(0, -left), min(columns, grid.shape[1] - left)
+    if y0 >= y1 or x0 >= x1:
+        return None
+    framed[y0:y1, x0:x1] = grid[y0 + above:y1 + above, x0 + left:x1 + left]
+    valid[y0:y1, x0:x1] = known[y0 + above:y1 + above, x0 + left:x1 + left]
+    if alpha is not None:
+        valid &= np.asarray(alpha.resize((columns, rows), Image.Resampling.BOX)) > 127
+    framed[~valid] = 0
+    factor = max(1, -(-max(rows, columns) // RELIEF_EDGE))
+    if factor > 1:
+        high, wide = -(-rows // factor), -(-columns // factor)
+        pad = ((0, high * factor - rows), (0, wide * factor - columns))
+        shape = (high, factor, wide, factor)
+        count = np.pad(valid, pad).reshape(shape).sum(axis=(1, 3))
+        total = np.pad(framed, pad).reshape(shape).sum(axis=(1, 3), dtype=np.float64)
+        framed = np.divide(total, count, out=np.zeros_like(total), where=count > 0)
+        valid = 2 * count >= factor * factor
+    if int(valid.sum()) < 16:
+        return None
+    low, high_value = float(framed[valid].min()), float(framed[valid].max())
+    step = max((high_value - low) / 65534.0, 1e-4)
+    coded = np.zeros(framed.shape, "<u2")
+    coded[valid] = np.clip(np.rint((framed[valid] - low) / step) + 1, 1, 65535).astype("<u2")
+    record = {"schema": "dronestrata.map-relief/v1", "width": int(coded.shape[1]), "height": int(coded.shape[0]),
+              "metres": [round(across, 3), round(down, 3)], "cell": round(cell * factor, 5),
+              # How far the last cells reach past the mosaic's edge, as a part of the grid.
+              "reach": [round(columns / (coded.shape[1] * factor), 6), round(rows / (coded.shape[0] * factor), 6)],
+              "span": round(high_value - low, 3), "step": step, "known": round(float(valid.mean()), 4)}
+    header = json.dumps(record, separators=(",", ":")).encode()
+    header += b" " * (-len(header) % 4)
+    _replace(target, _RELIEF_MAGIC + struct.pack("<I", len(header)) + header + coded.tobytes())
+    return record
+
+
+DETAIL_TILE = 512
+_DETAIL_MAGIC = b"DSTL"
+
+
+def detail_pack(ortho: Path, target: Path) -> dict | None:
+    """The delivered mosaic at its own resolution, as tiles the page fetches only where someone looks closely.
+
+    Layout: ``DSTL``, the length of a JSON header, the header (padded to four bytes), one little-endian
+    32-bit size per tile (0 where the mosaic is empty), then the tiles as JPEG in the same order: level
+    by level from full resolution down, each half the one before, row by row from the north-west corner.
+    """
+    limit, Image.MAX_IMAGE_PIXELS = Image.MAX_IMAGE_PIXELS, MAX_RASTER_PIXELS
+    try:
+        with Image.open(ortho) as image:
+            if image.mode not in ("RGB", "RGBA") or image.width * image.height > MAX_RASTER_PIXELS:
+                return None
+            image.load()
+            alpha = image.getchannel("A") if image.mode == "RGBA" else Image.new("L", image.size, 255)
+            flat = Image.new("RGB", image.size, (8, 19, 14))
+            flat.paste(image, mask=alpha)
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return None
+    finally:
+        Image.MAX_IMAGE_PIXELS = limit
+    levels, sizes = [], []
+    body = target.with_name(target.name + ".tiles")
+    with body.open("wb") as out:
+        while True:
+            columns, rows = -(-flat.width // DETAIL_TILE), -(-flat.height // DETAIL_TILE)
+            levels.append({"width": flat.width, "height": flat.height, "columns": columns, "rows": rows, "first": len(sizes)})
+            for y in range(0, flat.height, DETAIL_TILE):
+                for x in range(0, flat.width, DETAIL_TILE):
+                    box = (x, y, min(x + DETAIL_TILE, flat.width), min(y + DETAIL_TILE, flat.height))
+                    if alpha.crop(box).getbbox() is None:
+                        sizes.append(0)
+                        continue
+                    buffer = io.BytesIO()
+                    flat.crop(box).save(buffer, "JPEG", quality=84, subsampling="4:2:0", optimize=True)
+                    out.write(buffer.getbuffer())
+                    sizes.append(buffer.tell())
+            if max(flat.size) <= PREVIEW_EDGE:
+                break
+            flat, alpha = flat.reduce(2), alpha.reduce(2)
+    record = {"schema": "dronestrata.map-detail/v1", "tile": DETAIL_TILE, "levels": levels}
+    header = json.dumps(record, separators=(",", ":")).encode()
+    header += b" " * (-len(header) % 4)
+    temporary = target.with_name(target.name + ".part")
+    with temporary.open("wb") as out, body.open("rb") as tiles:
+        out.write(_DETAIL_MAGIC + struct.pack("<I", len(header)) + header + np.asarray(sizes, "<u4").tobytes())
+        shutil.copyfileobj(tiles, out, 4 * 1024 ** 2)
+    body.unlink()
+    temporary.replace(target)
+    return {**record, "bytes": target.stat().st_size, "tiles": sum(1 for size in sizes if size)}
 
 
 class Ground:

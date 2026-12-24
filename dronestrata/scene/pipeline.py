@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -17,7 +18,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from . import FRAME, SCHEMA
+from . import FRAME, SCHEMA, walk
 from .bundle import export_bundle
 from .capture import Capture, CaptureError, intake, pack_thumbnails
 from .posegraph import Progress, SceneError, Solve, describe, preview_points, solve
@@ -64,29 +65,77 @@ def solve_capture(photos_dir: Path, manifest: list[dict], work: Path, progress: 
     """Normalize the photos and solve the cameras. Writes the three preview files and returns their record.
 
     ``on_view(kind, path)`` is called the moment each preview exists: ``thumbs``
-    before any solving, then ``cameras`` and ``points``.
+    before any solving, ``links`` once the photos are compared, then ``cameras`` and ``points``.
     """
     report: Progress = progress or (lambda stage, done, total: None)
     show = on_view or (lambda kind, path: None)
     report("scene_intake", 0, len(manifest))
     capture = intake(photos_dir, manifest, work, long_edge=long_edge,
                      on_progress=lambda done, total: report("scene_intake", done, total))
-    preview = work / "preview"
-    preview.mkdir(exist_ok=True)
-    thumbs = pack_thumbnails(work, capture, preview / "thumbs.bin")
-    show("thumbs", preview / "thumbs.bin")
-    result = solve(capture, work, report, gpu=gpu)
+    folder = work / "preview"
+    folder.mkdir(exist_ok=True)
+    thumbs = pack_thumbnails(work, capture, folder / "thumbs.bin")
+    show("thumbs", folder / "thumbs.bin")
+
+    def matched() -> None:
+        try:                             # something to look at while the solver works: it never decides a job
+            show("links", matched_photos(capture, work, folder / "links.json"))
+        except Exception:
+            logging.exception("The lines between matching photos were not made")
+
+    result = solve(capture, work, report, gpu=gpu, on_matched=matched)
+    files = preview(result)
+    if "points" in files:                # photos that share nothing have no points to show
+        show("points", files["points"])
+    show("cameras", files["cameras"])
+    return result, {"cameras": {"bytes": files["cameras"].stat().st_size}, "thumbs": thumbs,
+                    "points": {"bytes": files["points"].stat().st_size if "points" in files else 0},
+                    "verdict": result.verdict, "statistics": result.statistics, "seconds": result.seconds}
+
+
+def matched_photos(capture: Capture, work: Path, path: Path, *, few: int = 3) -> Path:
+    """Write which photos show matching details, for the page to draw while the solver works.
+
+    For every photo its best ``few`` partners among those taken shortly before and after it, and its best
+    from elsewhere in the capture: there the walk came back to a place, or to one that looks like it.
+    """
+    database = work / "features.db"
+    slot = walk.image_order(database, {photo.work: photo.slot for photo in capture.photos})
+    order = {photo.slot: photo.order for photo in capture.photos}
+    partners: dict[int, list[tuple[bool, int, int]]] = {}
+    for a, b, count in walk.read_pairs(database).values():
+        if count >= walk.LEAST_MATCHES and a in slot and b in slot:
+            a, b = slot[a], slot[b]
+            afar = abs(order[a] - order[b]) > walk.REACH
+            partners.setdefault(a, []).append((afar, -count, b))
+            partners.setdefault(b, []).append((afar, -count, a))
+    links: dict[tuple[int, int], int] = {}
+    for photo, all_of_it in partners.items():
+        for afar in (False, True):
+            for _, count, other in sorted(row for row in all_of_it if row[0] is afar)[:few]:
+                links[min(photo, other), max(photo, other)] = -count
+    rows = [[a, b, count] for (a, b), count in sorted(links.items())]
+    path.write_text(json.dumps({"schema": "dronestrata.scene-links/v1", "links": rows}, separators=(",", ":")), encoding="utf-8")
+    return path
+
+
+def preview(result: Solve) -> dict[str, Path]:
+    """Write what the page shows of a solve before any fitting: every photo with its pose, and the points."""
+    folder = result.work_dir / "preview"
+    folder.mkdir(exist_ok=True)
     description = describe(result)
     description["tour"] = build_tour(description["photos"])
     for photo in description["photos"]:
         photo.pop("name", None)          # the page already has the names the member chose to upload
-    payload = json.dumps(description, separators=(",", ":")).encode()
-    (preview / "cameras.json").write_bytes(payload)
-    points = preview_points(result, preview / "points.bin")
-    show("points", preview / "points.bin")
-    show("cameras", preview / "cameras.json")
-    return result, {"cameras": {"bytes": len(payload)}, "thumbs": thumbs, "points": points,
-                    "verdict": result.verdict, "statistics": result.statistics, "seconds": result.seconds}
+    (folder / "cameras.json").write_text(json.dumps(description, separators=(",", ":")), encoding="utf-8")
+    written = preview_points(result, folder / "points.bin")
+    return {"cameras": folder / "cameras.json", **({"points": folder / "points.bin"} if written["count"] else {})}
+
+
+def steps_for(quality: str, photos: int) -> int:
+    """Fitting steps for a further part of a capture: as many looks at each photo, within bounds."""
+    full = QUALITY[quality]["steps"]
+    return int(min(full, max(full // 3, full * photos / 120)))
 
 
 def build_scene(result: Solve, work: Path, *, quality: str = "standard", progress: Progress | None = None,
@@ -114,8 +163,8 @@ def build_scene(result: Solve, work: Path, *, quality: str = "standard", progres
     (work / "trainer.json").write_text(json.dumps(settings, indent=1) + "\n", encoding="utf-8")
 
     command, env = launch
-    stage = "scene_fit"
-    report(stage, 0, settings["steps"])
+    stage = "scene_load"                          # what the fitting starts with
+    report(stage, 0, result.verdict["joined"])
     with (work / "trainer.log").open("w", encoding="utf-8", errors="replace") as log:
         process = subprocess.Popen([*command, str(work), str(out), str(work / "trainer.json")], cwd=work, env=env,
                                    stdout=subprocess.PIPE, stderr=log, text=True, errors="replace")
@@ -137,6 +186,8 @@ def build_scene(result: Solve, work: Path, *, quality: str = "standard", progres
                 elif kind == "stage":
                     stage = event["stage"]
                     report(stage, None, None)
+                elif kind == "measuring":
+                    report("scene_measure", event["done"], event["total"])
                 elif kind == "loading":
                     report("scene_load", event["done"], event["total"])
                 elif kind == "tour":

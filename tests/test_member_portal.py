@@ -117,6 +117,57 @@ def test_camera_jpeg_with_embedded_preview_is_admitted(tmp_path):
 
 
 
+@pytest.mark.parametrize("ending, kept, outcome", [
+    ("crash", True, ("done", "scene_ready")), ("crash", False, ("failed", "processing_failed")),
+    ("full disk", True, ("done", "scene_ready")), ("full disk", False, ("failed", "disk_limit"))])
+def test_a_result_that_was_kept_is_what_a_job_ends_with(tmp_path, monkeypatch, ending, kept, outcome):
+    """The worker's own side of a job that ends early: what the job had finished goes to its owner."""
+    from types import SimpleNamespace
+
+    from dronestrata.member_portal import worker
+
+    class Idle(Exception):
+        pass
+
+    def idle(_):
+        raise Idle
+
+    store = Store(tmp_path)
+    _, token = store.account({"name": "pilot", "password": "another long password"}, "local", True)
+    owner = store.member(token)["id"]
+    data = b"\xff\xd8\xff photo"
+    job = store.create(owner, {"mode": "inspect", "files": [{"name": "a.jpg", "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}]})["id"]
+    store.chunk(owner, job, 0, 0, data)
+    store.submit(owner, job)
+
+    class Process:
+        pid, returncode = 0, None
+
+        def __init__(self, *arguments, **options):
+            if kept:
+                store.keep(job, {"files": ["report"]}, "scene_ready")
+            if ending == "crash":
+                self.returncode = -9
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout=None):
+            if timeout:
+                raise worker.subprocess.TimeoutExpired("job", timeout)
+
+    monkeypatch.setattr(worker.subprocess, "Popen", Process)
+    monkeypatch.setattr(worker.os, "killpg", lambda pid, sign: None)
+    if ending == "full disk":
+        monkeypatch.setattr(worker.shutil, "disk_usage", lambda path: SimpleNamespace(free=1024**3))
+    monkeypatch.setattr(worker.time, "sleep", idle)
+    with pytest.raises(Idle):
+        worker.serve(store)
+    record = store.listing(owner)["jobs"][0]
+    assert (record["state"], record["stage"]) == outcome
+    assert record["summary"] == ({"files": ["report"]} if kept else {})
+
+
 def test_owner_can_stop_and_delete_a_running_project(tmp_path):
     """Deleting a running project asks the worker to stop it; nobody else can, and nothing is removed behind the worker's back."""
     store = Store(tmp_path)

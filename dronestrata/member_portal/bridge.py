@@ -48,7 +48,7 @@ def dispatch(store, req, body):
         if method == "GET":
             return {}, store.listing(owner["id"])
     match = re.fullmatch(r"jobs/([a-f0-9]{32})(?:/(submit|photos|photos/(\d{1,3})/(\d{1,9})|"
-                         r"files/(report|ortho|dsm|ply|tour|receipt)|views/([a-z0-9]{1,12})/(\d{1,6})))?", path)
+                         r"files/(report|ortho|dsm|(?:ply|tour)[2-4]?|receipt)|views/([a-z0-9]{1,12})/(\d{1,6})))?", path)
     require(match, 404, "missing")
     job, op, slot, offset, kind, view, generation = match.groups()
     if not op and method == "DELETE":

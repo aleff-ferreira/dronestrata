@@ -3,16 +3,18 @@
 import hashlib
 import io
 import json
+import os
+import signal
 import sys
 
 import pytest
 from PIL import Image
 
-from dronestrata.member_portal import scene_job
+from dronestrata.member_portal import scene_job, worker
 from dronestrata.member_portal.bridge import dispatch
 from dronestrata.member_portal.store import PART, Problem, Store
 from dronestrata.member_portal.worker import clean_work, execute
-from dronestrata.scene import pipeline
+from dronestrata.scene import pipeline, posegraph
 from dronestrata.scene.capture import Capture, CaptureError, Photo
 from dronestrata.scene.posegraph import Solve, judge
 
@@ -292,6 +294,201 @@ def test_fidelity_floor_and_publication(tmp_path, monkeypatch):
     monkeypatch.setattr(pipeline, "build_scene", built(27.5, agreement=12.0))
     _, _, _, record, _ = run_scene(tmp_path / "pack", monkeypatch, fake_solve(30, [30]), DRONESTRATA_SCENE_TRAIN="1")
     assert (record["state"], record["stage"], record["summary"]["checks"]) == ("review", "scene_review", ["pack_mismatch"])
+
+
+def test_photos_that_share_nothing_end_in_review_not_in_failure(tmp_path, monkeypatch):
+    """No solve means no points to show: the job says so instead of failing on a file that was never written."""
+    monkeypatch.setenv("DRONESTRATA_SCENE", "1")
+    monkeypatch.setattr(sys.modules[__name__], "JPEG", photograph())
+    alone = fake_solve(4, [])
+
+    def solve(capture, work, report, gpu=True, **_):
+        return Solve(capture, work, None, [], [0, 1, 2, 3], [], None, {}, alone.verdict, {})
+    monkeypatch.setattr(pipeline, "solve", solve)
+    store = Store(tmp_path)
+    token = member(store, "ana")
+    job = upload(store, token)
+    execute(store, job)
+    record = call(store, token, "GET", "jobs")[1]["jobs"][0]
+    assert (record["state"], record["stage"]) == ("review", "scene_review")
+    assert record["summary"]["scene"]["verdict"]["code"] == "unconnected"
+    assert "cameras" in record["progress"]["views"] and "points" not in record["progress"]["views"]
+
+
+def fitted_space(psnr):
+    held = {"psnr": psnr - 1, "psnr_matched": psnr, "ssim": 0.9, "photos": 1}
+    return {"schema": "dronestrata.scene/v1", "frame": "local_unscaled", "up": [0, 1, 0], "count": 1000, "shading_degree": 0,
+            "shading_range": [], "scale_range": [-8, 0], "colour_range": [-1, 2], "quality_level": "standard",
+            "web_pack_agreement_db": {"mean": 45.0, "worst": 45.0}, "files": {"splats.bin": {"bytes": 10, "sha256": "a"}},
+            "photos": {"joined": 60, "total": 160, "training": 52, "held": 8},
+            "quality": {"held": held, "completion": {"steps": 5}, "fit_seconds": 9.0},
+            "held_photos": [{"slot": 4, "psnr": psnr - 1, "psnr_matched": psnr, "ssim": 0.9, "evidence": "held-0004.jpg"}],
+            "evidence": ["held-0004.jpg"], "tour": {"seconds": 12.0, "radius": 0.1, "movie": None}}
+
+
+def test_groups_that_did_not_connect_become_spaces_of_their_own(tmp_path, monkeypatch):
+    whole = fake_solve(160, [60, 50, 45])
+    built, stages = [], []
+
+    def further_parts(result, most):
+        assert result is whole and most == scene_job.PARTS
+        parts = []
+        for number in (2, 3, 4):
+            folder = tmp_path / "parts" / str(number)
+            folder.mkdir(parents=True)
+            chosen = whole.groups[1] if number < 4 else whole.groups[2]
+            parts.append(Solve(whole.capture, folder, None, [chosen, whole.groups[0]], whole.unplaced, [], None, whole.statistics,
+                               judge(160, [chosen, whole.groups[0]], whole.unplaced, 1.0), {}))
+        return parts
+
+    def build_scene(result, work, quality, progress, on_event, overrides=None):
+        number = int(work.name) if work.name.isdigit() else 1
+        built.append((number, (overrides or {}).get("steps")))
+        if number == 3:
+            raise pipeline.SceneError("trainer_failed", "exit 1")          # one that fails leaves the others as they are
+        out = work / "scene"
+        for folder in ("evidence", "live"):
+            (out / folder).mkdir(parents=True)
+        for name in ("splats.bin", "scene.ply", "tour.mp4", "poster.jpg"):
+            (out / name).write_bytes(f"{name} of {number}".encode())
+        (out / "evidence" / "held-0004.jpg").write_bytes(b"pair")
+        (out / "live" / "frame.jpg").write_bytes(f"frame of {number}".encode())
+        (out / "live" / "splats.bin").write_bytes(b"live")
+        progress("scene_fit", 10, 100)
+        on_event({"event": "step", "generation": 1, "live_pack": True})
+        return fitted_space(27.5 if number < 4 else 12.0)                  # the last one falls below the floor
+
+    note = Store.note
+    monkeypatch.setattr(Store, "note", lambda self, job, stage=None, done=None, total=None, views=None:
+                        (stages.append((stage, done, total)), note(self, job, stage, done, total, views))[1])
+    monkeypatch.setattr(pipeline, "trainer_command", lambda: (["python"], {}))
+    monkeypatch.setattr(pipeline, "build_scene", build_scene)
+    monkeypatch.setattr(posegraph, "further_parts", further_parts)
+    store, token, job, record, _ = run_scene(tmp_path / "store", monkeypatch, whole, DRONESTRATA_SCENE_TRAIN="1")
+    assert (record["state"], record["stage"]) == ("done", "scene_ready") and "checks" not in record["summary"]
+    # The main space as ever; the second beside it; the third failed and the fourth was too weak to offer.
+    assert [number for number, _ in built] == [1, 2, 3, 4] and built[0][1] is None
+    assert built[1][1] == pipeline.steps_for("standard", 50) == 12500
+    scene = record["summary"]["scene"]
+    assert scene["verdict"]["joined"] == 60 and [part["number"] for part in scene["parts"]] == [2]
+    assert scene["parts"][0]["verdict"]["joined"] == 50 and scene["parts"][0]["quality"]["psnr_matched"] == 27.5
+    assert record["summary"]["files"] == ["report", "ply", "tour", "ply2", "tour2"]
+    views = record["progress"]["views"]
+    assert views["frame"] == 3 and views["splats"] == 1                    # the small picture follows every part, the view only the first
+    assert {kind for kind in views if kind.startswith("p2")} == {"p2held0", "p2evidence", "p2poster", "p2movie", "p2pack", "p2scene", "p2cameras"}
+    assert not any(kind.startswith(("p3", "p4")) for kind in views)
+    assert call(store, token, "GET", f"jobs/{job}/views/p2pack/1", start=0)[1] == b"splats.bin of 2"
+    assert call(store, token, "GET", f"jobs/{job}/files/ply2", start=0)[1] == b"scene.ply of 2"
+    assert call(store, token, "GET", f"jobs/{job}/files/ply", start=0)[1] == b"scene.ply of 1"
+    evidence = json.loads(call(store, token, "GET", f"jobs/{job}/views/p2evidence/1", start=0)[1])
+    assert evidence["held"][0]["view"] == "p2held0"
+    report = json.loads(call(store, token, "GET", f"jobs/{job}/files/report", start=0)[1])
+    assert [(part["number"], part["check"]) for part in report["parts"]] == [(2, None), (4, "low_fidelity")]
+    assert str(tmp_path) not in json.dumps(report)
+    assert ("scene_parts", 0, 3000) in stages                              # later notes of the same second are left out
+    bruno = member(store, "bruno")
+    for path in ("views/p2pack/1", "views/p2scene/1", "files/ply2", "files/tour2"):
+        with pytest.raises(Problem) as caught:
+            call(store, bruno, "GET", f"jobs/{job}/{path}", start=0)
+        assert caught.value.status == 404
+    for path in ("files/ply3", "files/ply5", "views/p5pack/1", "views/p3pack/1"):
+        with pytest.raises(Problem) as caught:
+            call(store, token, "GET", f"jobs/{job}/{path}", start=0)
+        assert caught.value.status == 404
+
+
+class Stopped(Exception):
+    pass
+
+
+def restart(store, monkeypatch):
+    """What the worker does when it starts, up to the moment it would wait for work."""
+    def idle(_):
+        raise Stopped
+
+    monkeypatch.setattr(worker.time, "sleep", idle)
+    with pytest.raises(Stopped):
+        worker.serve(store)
+
+
+def two_spaces(tmp_path, monkeypatch, during=lambda number: None, groups=None):
+    """A capture that came apart in two. ``during(number)`` is called while that space is fitted."""
+    whole = fake_solve(160, [60, 50, 45])
+
+    def further_parts(result, most):
+        folder = tmp_path / "parts" / "2"
+        folder.mkdir(parents=True)
+        return [Solve(whole.capture, folder, None, [whole.groups[1], whole.groups[0]], whole.unplaced, [], None, whole.statistics,
+                      judge(160, [whole.groups[1], whole.groups[0]], whole.unplaced, 1.0), {})]
+
+    def build_scene(result, work, quality, progress, on_event, overrides=None):
+        number = int(work.name) if work.name.isdigit() else 1
+        during(number)
+        out = work / "scene"
+        for folder in ("evidence", "live"):
+            (out / folder).mkdir(parents=True)
+        for name in ("splats.bin", "scene.ply", "tour.mp4", "poster.jpg"):
+            (out / name).write_bytes(f"{name} of {number}".encode())
+        (out / "evidence" / "held-0004.jpg").write_bytes(b"pair")
+        return fitted_space(27.5)
+
+    monkeypatch.setattr(pipeline, "trainer_command", lambda: (["python"], {}))
+    monkeypatch.setattr(pipeline, "build_scene", build_scene)
+    monkeypatch.setattr(posegraph, "further_parts", groups or further_parts)
+    return whole
+
+
+def finished_main_space(store, token, job):
+    record = call(store, token, "GET", "jobs")[1]["jobs"][0]
+    assert (record["state"], record["stage"]) == ("done", "scene_ready")
+    assert record["summary"]["files"] == ["report", "ply", "tour"] and "ready" not in record["summary"]
+    assert record["summary"]["scene"]["quality"]["psnr_matched"] == 27.5 and "parts" not in record["summary"]["scene"]
+    assert call(store, token, "GET", f"jobs/{job}/files/ply", start=0)[1] == b"scene.ply of 1"
+    report = json.loads(call(store, token, "GET", f"jobs/{job}/files/report", start=0)[1])
+    assert report["processing"] == {"mode": "scene", "state": "done", "stage": "scene_ready", "checks": []}
+    assert not {"p2scene", "p2pack"} & set(record["progress"]["views"])
+    return record
+
+
+@pytest.mark.parametrize("killed_during, owner_stopped", [(1, False), (2, False), (2, True)])
+def test_a_finished_space_outlives_a_job_that_is_killed(tmp_path, monkeypatch, killed_during, owner_stopped):
+    child = os.fork()
+    if not child:                                                          # the job's own process, ended from outside
+        try:
+            whole = two_spaces(tmp_path, monkeypatch, lambda number: number == killed_during and os.kill(os.getpid(), signal.SIGKILL))
+            run_scene(tmp_path / "store", monkeypatch, whole, DRONESTRATA_SCENE_TRAIN="1")
+        finally:
+            os._exit(3)
+    assert os.waitpid(child, 0)[1] == signal.SIGKILL
+    monkeypatch.setenv("DRONESTRATA_SCENE", "1")
+    store = Store(tmp_path / "store")
+    token = store.account({"name": "ana", "password": "a long enough password"}, "ana", False)[1]
+    record = call(store, token, "GET", "jobs")[1]["jobs"][0]
+    job = record["id"]
+    assert record["state"] == "running"
+    with pytest.raises(Problem):
+        call(store, token, "GET", f"jobs/{job}/files/ply", start=0)        # nothing is handed out while the job runs
+    if owner_stopped:
+        call(store, token, "DELETE", f"jobs/{job}")
+        restart(store, monkeypatch)
+        assert call(store, token, "GET", "jobs")[1]["jobs"] == [] and not (store.jobs / job).exists()
+        return
+    restart(store, monkeypatch)
+    if killed_during == 2:
+        finished_main_space(store, token, job)
+        assert not (store.jobs / job / "photos").exists()
+    else:                                                                  # nothing was finished yet: said as before
+        record = call(store, token, "GET", "jobs")[1]["jobs"][0]
+        assert (record["state"], record["stage"], record["summary"]) == ("failed", "interrupted", {})
+
+
+def test_a_finished_space_outlives_a_further_one_that_cannot_be_prepared(tmp_path, monkeypatch):
+    def full(result, most):
+        raise OSError(28, "No space left on device")
+
+    whole = two_spaces(tmp_path, monkeypatch, groups=full)
+    store, token, job, _, _ = run_scene(tmp_path / "store", monkeypatch, whole, DRONESTRATA_SCENE_TRAIN="1")
+    finished_main_space(store, token, job)
 
 
 def test_scene_job_module_reads_no_environment_at_import():

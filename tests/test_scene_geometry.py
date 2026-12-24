@@ -2,6 +2,7 @@
 """Conventions of the GPS-free scene path: frames, files and verdicts. No solver, no GPU."""
 import hashlib
 import json
+import sqlite3
 import struct
 
 import numpy as np
@@ -140,11 +141,40 @@ def test_verdicts_never_overstate():
     assert code(40, [30, 10]) == {"code": "split", "joined": 30, "photos": 40, "separate": 10, "unplaced": 0,
                                   "walkable": True}
     assert code(40, [8])["code"] == "fragment" and not code(40, [8])["walkable"]
+    # A long film may give several rooms: forty photos are a space whatever share of the film they are.
+    assert code(240, [40, 39])["code"] == "split" and code(240, [40, 39])["walkable"]
+    assert code(240, [39, 38])["code"] == "fragment" and not code(240, [39, 38])["walkable"]
     assert code(6, [6])["code"] == "small" and not code(6, [6])["walkable"]
     assert code(40, [2])["code"] == "unconnected"
     assert code(40, [])["code"] == "unconnected"
     assert code(40, [40], parallax=0.01)["code"] == "no_parallax"
     assert not code(40, [40], parallax=0.01)["walkable"]
+
+
+def test_a_group_that_did_not_connect_can_be_a_space_of_its_own(tmp_path):
+    images, _ = ring(120)
+    keys = list(images)
+    capture = scene_capture.Capture(list(photos_for(images).values()), [{"id": 0}], "file_name", 3200)
+    (tmp_path / "capture.json").write_text(json.dumps(capture.to_json()))
+    points = {5: (0.1, 0.2, 0.3), 9: (0.0, 0.4, 0.1), 11: (0.3, 0.0, 0.2), 12: (-0.2, 0.1, 0.4)}
+    for number, chosen in enumerate((keys[:52], keys[52:96], keys[96:111])):
+        write_model(tmp_path / "sparse" / str(number), {key: images[key] for key in chosen}, points)
+    with sqlite3.connect(tmp_path / "features.db") as db:
+        db.execute("CREATE TABLE images (image_id INTEGER, name TEXT)")
+        db.executemany("INSERT INTO images VALUES (?,?)", [(key, image["name"]) for key, image in images.items()])
+        db.execute("CREATE TABLE two_view_geometries (pair_id INTEGER, rows INTEGER)")
+    whole = posegraph.conclude(capture, tmp_path, walked={"parts": [52, 44, 15]})
+    assert [len(group) for group in whole.groups] == [52, 44, 15] and whole.verdict["code"] == "split"
+    assert posegraph.load_solve(tmp_path).models == whole.models == [tmp_path / "sparse" / str(n) for n in range(3)]
+    # The second group has photos enough for a space; the third does not, and neither is ever moved into the first.
+    second, = posegraph.further_parts(whole, 4)
+    assert second.work_dir == tmp_path / "parts" / "2" and second.groups[0] == whole.groups[1] and second.unplaced == whole.unplaced
+    assert second.verdict["walkable"] and second.verdict["joined"] == 44 and second.verdict["photos"] == 120
+    states = {photo["slot"]: photo for photo in posegraph.describe(second)["photos"]}
+    assert {slot for slot, photo in states.items() if photo["state"] == "joined"} == set(range(52, 96))
+    assert all(("c2w" in photo) == (photo["state"] == "joined") for photo in states.values())
+    assert states[0]["state"] == "separate" and states[119]["state"] == "unplaced"
+    assert posegraph.further_parts(whole, 1) == []
 
 
 def test_held_photos_are_spread_and_never_the_ends():
@@ -280,3 +310,21 @@ def test_tour_is_level_right_handed_and_stays_on_the_route():
     for photo in photos[12:24]:
         photo["c2w"][3] += 400.0
     assert len(tour.build_tour(photos)["shots"]) == 2
+
+
+def test_the_tour_opens_and_closes_on_sharp_photos():
+    def walked(soft, count=40):
+        level = [1.0, 0, 0, 0, 0, -1.0, 0, 1.5, 0, 0, -1.0, 0]                 # looks ahead, along -z
+        photos = [{"slot": i, "order": i, "state": "joined", "focal": 500.0, "width": 640, "height": 480,
+                   "flags": ["soft"] if i in soft else [], "c2w": [*level[:11], -0.3 * i]} for i in range(count)]
+        made = tour.build_tour(photos)
+        assert len(made["frames"]) == round(made["seconds"] * made["fps"])
+        return made
+    # The first three in a row that are sharp open it, the last three close it. A blurred one in between stays.
+    made = walked({0, 2, 3, 20, 38})
+    assert made["shots"][0]["photos"] == [4, 37]
+    assert made["frames"][0]["c2w"][11] <= -0.3 * 4 and made["frames"][-1]["c2w"][11] >= -0.3 * 37
+    assert walked(set())["shots"][0]["photos"] == [0, 39]
+    assert walked(set(range(40)))["shots"][0]["photos"] == [0, 39]             # nothing sharp to open on
+    assert walked(set(range(15)))["shots"][0]["photos"] == [0, 39]             # not a rough end but a blurred walk
+    assert walked({0, 5}, count=6)["shots"][0]["photos"] == [0, 5]             # too few to leave any out

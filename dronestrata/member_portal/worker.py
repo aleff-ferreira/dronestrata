@@ -13,7 +13,7 @@ import sys
 import time
 from pathlib import Path
 
-from .store import ARTIFACTS, Store
+from .store import ARTIFACTS, Store, save_report
 
 
 def update(store, job, state, stage, summary=None):
@@ -45,8 +45,9 @@ def execute(store, job):
     from PIL import Image
     from dronestrata.photo_map_engine import MapBuildConfig, inspect_photo_set, resolve_colmap_ortho_resolution_m
 
-    from .map_views import (Emerging, Ground, cover_picture, coverage_picture, flight_preview, ground_record,
-                            matched_points, ortho_picture, photo_wall, support_picture, surface_gaps, write_points)
+    from .map_views import (Emerging, Ground, cover_picture, coverage_picture, detail_pack, flight_preview, ground_record,
+                            matched_points, ortho_picture, photo_wall, relief_record, support_picture, surface_gaps,
+                            write_points)
 
     with store.db() as db:
         record = db.execute("SELECT * FROM jobs WHERE id=? AND state='running'", (job,)).fetchone()
@@ -195,7 +196,16 @@ def execute(store, job):
                     raise ValueError("Missing validated product")
                 os.link(src, root / ARTIFACTS[kind][0])
             summary["files"] += ["ortho", "dsm"]
+            # The map is accepted and delivered. What follows only adds ways to look at it, and never takes it away.
             state, stage = "done", "map_ready"
+            save_report(root, report, record["mode"], state, stage, summary)
+            store.keep(job, summary, stage)
+            # The page's own way to look closely, and to see the land in relief. Neither changes the products.
+            show(store, job, root, "detail", lambda target: detail_pack(root / ARTIFACTS["ortho"][0], target))
+            relief = show(store, job, root, "relief",
+                          lambda target: relief_record(root / ARTIFACTS["ortho"][0], root / ARTIFACTS["dsm"][0], target))
+            if relief:
+                summary.setdefault("map", {})["relief"] = {key: relief[key] for key in ("span", "cell", "known")}
         else:
             fail = last.get("failure") or {}
             codes = [f.get("code") for f in last.get("qa_failures", []) if isinstance(f, dict)]
@@ -213,9 +223,7 @@ def execute(store, job):
         logging.exception("Job %s stopped", job)
     finally:
         if report is not None:
-            report["processing"] = {"mode": record["mode"], "state": state, "stage": stage,
-                                    "checks": summary.get("checks", [])}
-            (root / ARTIFACTS["report"][0]).write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+            save_report(root, report, record["mode"], state, stage, summary)
         update(store, job, state, stage, summary)
 
 
@@ -227,9 +235,11 @@ def clean_work(root):
 def serve(store):
     lock = (store.root / "worker.lock").open("a")
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    with store.db(True) as db:
-        db.execute("UPDATE jobs SET state='failed',stage='interrupted',updated=? WHERE state='running'",
-                   (int(time.time()),))
+    with store.db() as db:
+        interrupted = db.execute("SELECT id FROM jobs WHERE state='running'").fetchall()
+    for row in interrupted:
+        store.cut_short(row["id"], "interrupted")
+    with store.db() as db:
         finished = db.execute("SELECT id FROM jobs WHERE state IN ('done','review','failed')").fetchall()
     for row in finished:
         clean_work(store.jobs / row["id"])
@@ -275,17 +285,17 @@ def serve(store):
                     if now >= deadline or shutil.disk_usage(root).free < 8*1024**3:
                         os.killpg(process.pid, signal.SIGKILL)
                         process.wait()
-                        update(store, job, "failed", "time_limit" if now >= deadline else "disk_limit")
+                        store.cut_short(job, "time_limit" if now >= deadline else "disk_limit")
                         break
                     if now >= next_expiry:
                         store.expire()
                         next_expiry = now + 300
             else:
                 if process.returncode:
-                    update(store, job, "failed", "processing_failed")
+                    store.cut_short(job, "processing_failed")
         except Exception:
             logging.exception("Job %s failed to start", job)
-            update(store, job, "failed", "processing_failed")
+            store.cut_short(job, "processing_failed")
         finally:
             clean_work(root)
             # Stopped, or finished in the same moment: either way the owner asked for the project to go.

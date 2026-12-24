@@ -17,6 +17,7 @@ SECONDS_PER_PHOTO = 0.32
 MIN_SECONDS, MAX_SECONDS = 9.0, 80.0
 JUMP = 5.0                # a step this many times the median starts a new shot
 MIN_SHOT = 4
+SHARP = 3                 # sharp photos in a row that a shot opens and closes on
 
 
 def _smooth(values: np.ndarray, sigma: float) -> np.ndarray:
@@ -67,6 +68,14 @@ def _frame(position: np.ndarray, forward: np.ndarray, down_hint: np.ndarray) -> 
     return np.column_stack((right, down, forward, position))
 
 
+def _blurred(soft: list[bool]) -> int:
+    """How many photos at the start of a shot come before the first sharp ones, at most a quarter of the shot."""
+    for skipped in range(max(0, len(soft) - MIN_SHOT) // 4 + 1):
+        if not any(soft[skipped:skipped + SHARP]):
+            return skipped
+    return 0
+
+
 def build_tour(photos: list[dict], *, fps: int = FPS) -> dict:
     """Tour frames and the walkable tube from the ``joined`` photo entries of a solve description."""
     joined = sorted((p for p in photos if p.get("state") == "joined" and "c2w" in p), key=lambda p: p["order"])
@@ -80,6 +89,10 @@ def build_tour(photos: list[dict], *, fps: int = FPS) -> dict:
     shots = [(a, b) for a, b in zip(cuts[:-1], cuts[1:]) if b - a >= MIN_SHOT]
     if not shots:
         shots = [(0, len(joined))]
+    # A walk is lost where the camera moved too fast, so a space often begins and ends on blurred photos. They
+    # belong to the space, and nothing near them looks better than they do: the tour opens and closes on sharp ones.
+    soft = ["soft" in p.get("flags", ()) for p in joined]
+    shots = [(a + _blurred(soft[a:b]), b - _blurred(soft[a:b][::-1])) for a, b in shots]
     used = sum(b - a for a, b in shots)
     seconds = min(MAX_SECONDS, max(MIN_SECONDS, used * SECONDS_PER_PHOTO))
 

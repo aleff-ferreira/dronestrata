@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import struct
 import subprocess
 import time
@@ -21,7 +22,7 @@ from typing import Callable
 
 import numpy as np
 
-from . import FRAME
+from . import FRAME, sequence, walk
 from .capture import ORIENTATION_UP, Capture, Photo, focal_prior_px
 from .colmap_io import (camera_centre, focal_length, qvec_to_rotation, read_cameras, read_images,
                         read_match_graph, read_points, registered_count)
@@ -29,8 +30,13 @@ from .colmap_io import (camera_centre, focal_length, qvec_to_rotation, read_came
 MIN_GROUP = 3            # COLMAP's smallest useful model
 MIN_SPACE = 5            # fewer joined photos cannot describe a space
 MIN_WALK = 8             # fewer joined photos are shown as cameras and points only
+ENOUGH = 40              # photos that make a space of their own, however many others did not connect
+MIN_WALK_PHOTOS = 24     # fewer photos are too few to know a walk's pace
 MIN_PARALLAX = 0.03      # camera spread relative to the median viewing distance
+LENS = (0.3, 4.0)        # focal length against the longer side of the photo: lenses between 11 and 150 mm
+NEWS = 5.0               # seconds after which a solver that is still at work says so
 PREVIEW_POINTS = 40_000
+BY_MATCHES = "matches"   # order_source of photos that told their own order (sequence.py)
 FEATURES = 8192
 FALLBACK_FOCAL_35MM = 26.0   # photos without lens data: the main camera of a phone or a small drone
 
@@ -57,6 +63,7 @@ class Solve:
     statistics: dict
     verdict: dict
     seconds: dict = field(default_factory=dict)
+    models: list[Path] = field(default_factory=list)      # the solver's model of each group
 
 
 def colmap_executable() -> Path:
@@ -192,6 +199,70 @@ def _map(work: Path, total: int, progress: Progress, *, threads: int) -> None:
          work / "mapper.log", cwd=work, timeout=4 * 3600, on_line=registered)
 
 
+def _sound(model: Path) -> bool:
+    """A solve real cameras could have made: surfaces behind it, and nearly every photo through a likely lens.
+
+    Each lens is judged by the size of its own photos, which one capture may have several of.
+    """
+    photos = read_images(model / "images.bin", with_points=False).values()
+    likely = {number: LENS[0] <= focal_length(camera) / max(camera["width"], camera["height"]) <= LENS[1]
+              for number, camera in read_cameras(model / "cameras.bin").items()}
+    return (len(photos) >= MIN_GROUP and len(read_points(model / "points3D.bin")["ids"]) >= max(30, 3 * len(photos))
+            and sum(likely[photo["camera_id"]] for photo in photos) >= 0.9 * len(photos))
+
+
+def _along_the_walk(capture: Capture, work: Path) -> tuple[dict[str, int], float]:
+    """Where along the walk each photo was taken, and how much of a walk it is.
+
+    Photos that arrived in another order are put in the one they tell themselves (see sequence.py), for
+    everything that follows: the tour goes along it, and the strip of photos shows it.
+    """
+    database = work / "features.db"
+    order = {p.work: p.order for p in capture.photos}
+    pairs, place = walk.read_pairs(database), walk.image_order(database, order)
+    told = sequence.arrange(pairs, place, reach=walk.REACH, least=walk.LEAST_MATCHES)
+    if told is not None:
+        by_place = {spot: name for name, spot in order.items()}
+        order = {by_place[place[image_id]]: spot for image_id, spot in told.items()}
+        ranked = sorted(capture.photos, key=lambda p: (order.get(p.work, len(order) * walk.REACH * 2), p.order))
+        for position, photo in enumerate(ranked):
+            photo.order = position
+        capture.order_source = BY_MATCHES
+        (work / "capture.json").write_text(json.dumps(capture.to_json(), indent=1) + "\n", encoding="utf-8")
+        place = told
+    return order, walk.in_order(pairs, place)
+
+
+def _map_apart(capture: Capture, work: Path, progress: Progress, *, threads: int) -> dict | None:
+    """Solve so that places which only look alike stay apart (see walk.py and alike.py).
+
+    ``None`` when the capture is too small to tell, or too little that is sound came out: then the solver
+    gets every match and its answer stands.
+    """
+    total = len(capture.photos)
+    if total < MIN_WALK_PHOTOS:
+        return None
+    order, share = _along_the_walk(capture, work)
+    said = {"joined": 0, "at": time.monotonic()}
+
+    def tell(joined: int) -> None:
+        said.update(joined=joined, at=time.monotonic())
+        progress("scene_solve", joined, total)
+
+    def still_at_it(_line: str) -> None:
+        """A hard walk is solved several times over, for minutes without a larger part to report."""
+        if time.monotonic() - said["at"] >= NEWS:
+            tell(said["joined"])
+
+    record = walk.solve(work, order, lambda arguments, log: _run(arguments, log, cwd=work, timeout=4 * 3600, on_line=still_at_it),
+                        threads=threads, ordered=share >= walk.IN_ORDER, tell=tell)
+    first = work / "sparse" / "0"
+    if not first.is_dir() or registered_count(first) < MIN_WALK or not _sound(first):
+        shutil.rmtree(work / "sparse", ignore_errors=True)
+        return None
+    return {"in_order": round(share, 3), **record}
+
+
 def _up_vector(images: dict, photos_by_work: dict[str, Photo]) -> tuple[np.ndarray, str]:
     """World up from camera roll. Handheld photos and gimbals keep the horizon level."""
     rights, ups = [], []
@@ -276,8 +347,12 @@ def _statistics(images: dict, points: dict) -> dict:
             "parallax": round(spread / depth, 5) if depth > 0 else 0.0}
 
 
-def _bridges(capture: Capture, groups: list[list[int]], unplaced: list[int], database: Path) -> list[dict]:
-    """For every photo set outside the main group, the two photos that come closest to connecting."""
+def _bridges(capture: Capture, groups: list[list[int]], unplaced: list[int], database: Path, by_order: bool = False) -> list[dict]:
+    """For every photo set outside the main group, the two photos that come closest to connecting.
+
+    Of a walk that is the place where it was lost: the last photo that joined and the next one that did
+    not. The best match may be a look-alike at the other end of the building.
+    """
     if not groups:
         return []
     by_work = capture.by_work()
@@ -296,7 +371,11 @@ def _bridges(capture: Capture, groups: list[list[int]], unplaced: list[int], dat
     outside += [("photo", None, [slot]) for slot in unplaced]
     for kind, index, members in outside:
         best = max(((links.get((a, b), 0), a, b) for a in main for b in members), default=(0, None, None))
-        if best[0] > 0:
+        if by_order:
+            inside, away = min(((a, b) for a in main for b in members),
+                               key=lambda pair: (abs(order[pair[0]] - order[pair[1]]), pair))
+            matches = links.get((inside, away), 0)
+        elif best[0] > 0:
             matches, inside, away = best
         else:
             matches = 0
@@ -313,7 +392,8 @@ def judge(total: int, groups: list[list[int]], unplaced: list[int], parallax: fl
 
     * ``unconnected``: no three photos agree on a shape.
     * ``no_parallax``: the camera turned on the spot, so depth is not measurable.
-    * ``fragment``: a small part connected and most of the capture did not.
+    * ``fragment``: a small part connected and most of the capture did not. ``ENOUGH`` photos are a space
+      of their own whatever share of the capture they are.
     * ``split``: a usable space, with more than a tenth of the photos outside it.
     * ``small``: everything connected but there are too few photos to walk through.
     * ``connected``: one space.
@@ -325,7 +405,7 @@ def judge(total: int, groups: list[list[int]], unplaced: list[int], parallax: fl
         code = "no_parallax"
     elif joined < MIN_SPACE and joined < total:
         code = "fragment"
-    elif joined < 0.3 * total:
+    elif joined < min(ENOUGH, 0.3 * total):
         code = "fragment"
     elif total - joined > max(2, round(0.1 * total)):
         code = "split" if joined >= MIN_WALK else "fragment"
@@ -339,8 +419,11 @@ def judge(total: int, groups: list[list[int]], unplaced: list[int], parallax: fl
 
 
 def solve(capture: Capture, work_dir: Path, progress: Progress | None = None, *,
-          gpu: bool = True, threads: int = 8) -> Solve:
-    """Extract, match and map in a local frame. Never raises for a weak capture: it reports one."""
+          gpu: bool = True, threads: int = 8, on_matched: Callable[[], None] | None = None) -> Solve:
+    """Extract, match and map in a local frame. Never raises for a weak capture: it reports one.
+
+    ``on_matched()`` is called once the photos have been compared with each other, before any is placed.
+    """
     work = Path(work_dir)
     report: Progress = progress or (lambda stage, done, total: None)
     total = len(capture.photos)
@@ -352,18 +435,31 @@ def solve(capture: Capture, work_dir: Path, progress: Progress | None = None, *,
     database = work / "features.db"
     if database.exists():
         database.unlink()
+    walked: dict | None = None
+
+    def arrange() -> None:
+        nonlocal walked
+        walked = _map_apart(capture, work, report, threads=threads)
+        if walked is None:
+            _map(work, total, report, threads=threads)
+
     for stage, action in (("scene_features", lambda: _features(capture, work, report, gpu=gpu, threads=threads)),
                           ("scene_matching", lambda: _match(work, report, gpu=gpu, threads=threads)),
-                          ("scene_solve", lambda: _map(work, total, report, threads=threads))):
+                          ("scene_solve", arrange)):
         started = time.monotonic()
         report(stage, 0 if stage != "scene_matching" else None, total if stage != "scene_matching" else None)
         action()
         seconds[stage] = round(time.monotonic() - started, 2)
-    return conclude(capture, work, seconds)
+        if stage == "scene_matching" and on_matched:
+            on_matched()
+    return conclude(capture, work, seconds, walked)
 
 
-def conclude(capture: Capture, work_dir: Path, seconds: dict | None = None) -> Solve:
-    """Read the solver's models in a work folder and say what they support. Runs no solver."""
+def conclude(capture: Capture, work_dir: Path, seconds: dict | None = None, walked: dict | None = None) -> Solve:
+    """Read the solver's models in a work folder and say what they support. Runs no solver.
+
+    ``walked`` is the record of a solve that kept look-alike places apart, when there was one.
+    """
     work = Path(work_dir)
     seconds = dict(seconds or {})
     total = len(capture.photos)
@@ -372,6 +468,7 @@ def conclude(capture: Capture, work_dir: Path, seconds: dict | None = None) -> S
     models = sorted((p for p in (work / "sparse").iterdir() if registered_count(p) >= 2),
                     key=lambda p: (-registered_count(p), p.name))
     groups: list[list[int]] = []
+    kept: list[Path] = []
     taken: set[int] = set()
     main_model = None
     for model in models:
@@ -382,6 +479,7 @@ def conclude(capture: Capture, work_dir: Path, seconds: dict | None = None) -> S
         elif len(slots) < 2:
             continue
         groups.append(slots)
+        kept.append(model)
         taken.update(slots)
     unplaced = sorted(p.slot for p in capture.photos if p.slot not in taken)
     joined = len(groups[0]) if groups else 0
@@ -395,14 +493,19 @@ def conclude(capture: Capture, work_dir: Path, seconds: dict | None = None) -> S
         statistics["cameras"] = [{"id": cid, "model": c["model"], "width": c["width"], "height": c["height"],
                                   "focal_px": round(focal_length(c), 3)} for cid, c in sorted(cameras.items())]
         similarity = _similarity(images, by_work)
-    bridges = _bridges(capture, groups, unplaced, database) if groups else []
+        if walked:
+            statistics["walk"] = walked
+    # Strings of photos that nothing ties follow one another by chance in an order the photos told.
+    ordered = bool(walked) and walked.get("in_order", 1.0) >= walk.IN_ORDER and capture.order_source != BY_MATCHES
+    bridges = _bridges(capture, groups, unplaced, database, by_order=ordered) if groups else []
 
     verdict = judge(total, groups, unplaced, statistics.get("parallax", 0.0))
-    result = Solve(capture, work, main_model, groups, unplaced, bridges, similarity, statistics, verdict, seconds)
+    result = Solve(capture, work, main_model, groups, unplaced, bridges, similarity, statistics, verdict, seconds, kept)
     (work / "solve.json").write_text(json.dumps(describe(result), indent=1) + "\n", encoding="utf-8")
     state = {"main_model": str(main_model.relative_to(work)) if main_model is not None else None,
              "groups": groups, "unplaced": unplaced, "bridges": bridges, "similarity": similarity,
-             "statistics": statistics, "verdict": verdict, "seconds": seconds}
+             "statistics": statistics, "verdict": verdict, "seconds": seconds,
+             "models": [str(model.relative_to(work)) for model in kept]}
     (work / "solve-state.json").write_text(json.dumps(state) + "\n", encoding="utf-8")
     return result
 
@@ -414,7 +517,38 @@ def load_solve(work_dir: Path) -> Solve:
     state = json.loads((work / "solve-state.json").read_text(encoding="utf-8"))
     main_model = work / state["main_model"] if state["main_model"] else None
     return Solve(capture, work, main_model, state["groups"], state["unplaced"], state["bridges"],
-                 state["similarity"], state["statistics"], state["verdict"], state["seconds"])
+                 state["similarity"], state["statistics"], state["verdict"], state["seconds"],
+                 [work / name for name in state.get("models", [])])
+
+
+def another_part(result: Solve, index: int) -> Solve:
+    """A group that did not connect to the main one, as a solve of its own, to be shown and fitted by itself.
+
+    Nothing is said about where it lies against the main space: each part has its own frame and its own
+    size. Its work folder is ``parts/<number>`` inside the capture's.
+    """
+    work = result.work_dir / "parts" / str(index + 1)
+    model = work / "sparse" / "0"
+    model.parent.mkdir(parents=True)
+    model.symlink_to(result.models[index].resolve(), target_is_directory=True)
+    (work / "images").symlink_to((result.work_dir / "images").resolve(), target_is_directory=True)
+    images, points = read_images(model / "images.bin"), read_points(model / "points3D.bin")
+    groups = [result.groups[index], *(g for i, g in enumerate(result.groups) if i != index)]
+    statistics = _statistics(images, points)
+    verdict = judge(len(result.capture.photos), groups, result.unplaced, statistics.get("parallax", 0.0))
+    return Solve(result.capture, work, model, groups, result.unplaced, [], _similarity(images, result.capture.by_work()),
+                 statistics, verdict, {}, [model])
+
+
+def further_parts(result: Solve, most: int) -> list[Solve]:
+    """The groups beside the main one that make a space of their own, largest first; ``most`` counts the main one."""
+    parts = []
+    for index in range(1, min(len(result.groups), len(result.models), most)):
+        if len(result.groups[index]) >= ENOUGH:
+            part = another_part(result, index)
+            if part.verdict["walkable"]:
+                parts.append(part)
+    return parts
 
 
 def describe(result: Solve) -> dict:

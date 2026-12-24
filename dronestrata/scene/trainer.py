@@ -48,6 +48,10 @@ DEFAULTS = {
     "exposure": True,             # per-photo affine colour during fitting only
     "depth_weight": 0.01,         # pull toward solver points where they exist
     "opacity_reg": 0.01, "scale_reg": 0.01,
+    # Depth measured among the fitted photos on the card (sweep.py).
+    "dense_start": True,          # start from its surface points as well as the solver's own
+    "dense_depth_weight": [0.2, 0.02],   # hold the rendered depth to it: at the first step and at the last
+    "sweep": {"radius": 4, "votes": 3, "agree": 0.015, "neighbours": 8},
     "geometry_check": True,       # keep the bundle's withheld solver points out of the fit and compare depth with them
     "state": False,               # also write the Gaussians exactly as compared (fitted.npz), for measurement work
     "random_background": True,
@@ -190,7 +194,58 @@ class Scene:
         self.cap = int(min(config["cap"], max(config["min_cap"], pixels // config["pixels_per_gaussian"])))
         self.long_edge = float(np.median([max(f["width"], f["height"]) for f in self.frames]))
         self.window = _window(device)
+        self.dense, self.surface, self.measured = [None] * len(self.frames), None, None
+        try:
+            self._measure_depth(arrays)
+        except RuntimeError as error:             # above all, no room left on the card
+            # An addition: without it the space is fitted as it always was, and the record says so.
+            self.dense, self.surface, self.measured = [None] * len(self.frames), None, {"failed": type(error).__name__}
+            torch.cuda.empty_cache()
+            say("measured", **self.measured)
         self._initialize(arrays)
+
+    def _measure_depth(self, arrays):
+        """Depth the fitted photos show among themselves (see sweep.py), and surface points from it.
+
+        Only fitted photos are read, and solver points kept aside for the check take no part."""
+        config = self.config
+        if not (config["dense_start"] or config["dense_depth_weight"]) or len(self.train) < 8:
+            return
+        import sweep
+        started, order = time.time(), self.train
+        depths = [self.anchors[i][:, 2].cpu().numpy() for i in order]
+        known = np.concatenate(depths)
+        if len(known) < 100:
+            return
+        usual = (float(np.percentile(known, 2)) * 0.6, float(np.percentile(known, 98)) * 1.6)
+        ranges = [(float(np.percentile(z, 2)) * 0.6, float(np.percentile(z, 98)) * 1.6) if len(z) >= 20 else usual for z in depths]
+        rows, offsets = arrays["anchor_point"].astype(np.int64), arrays["anchor_offsets"]
+        seen = torch.zeros((len(order), len(arrays["xyz"])))
+        for row, i in enumerate(order):
+            own = rows[offsets[i]:offsets[i + 1]]
+            seen[row, torch.from_numpy(own[~self.check[own]] if self.check is not None else own)] = 1
+        weights = torch.tensor([0.299, 0.587, 0.114])
+        gray = [(self.images[i].cpu().float() / 255.0) @ weights for i in order]
+        engine = sweep.Sweep(gray, [self.viewmats[i] for i in order], [self.intrinsics[i] for i in order],
+                             [(self.frames[i]["width"], self.frames[i]["height"]) for i in order], ranges, seen @ seen.T, self.device, config["sweep"])
+        agreed = engine.run(lambda done, total: say("measuring", done=done, total=total) if done % 8 == 0 or done == total else None)
+        if config["dense_start"]:
+            self.surface = engine.points(agreed, [self.images[i] for i in order], 200_000, torch.Generator(self.device).manual_seed(config["seed"]))
+        share = [float((d > 0).float().mean()) for d in agreed if d is not None]
+        if config["dense_depth_weight"]:
+            for i, depth in zip(order, agreed):
+                if depth is None or not bool((depth > 0).any()):
+                    continue
+                frame, (height, width) = self.frames[i], depth.shape
+                # Where the centre of each measured pixel falls in the photo as it is fitted.
+                at_rows = ((torch.arange(height, device=self.device) + 0.5) * frame["height"] / height).long().clamp(max=frame["height"] - 1)
+                at_columns = ((torch.arange(width, device=self.device) + 0.5) * frame["width"] / width).long().clamp(max=frame["width"] - 1)
+                self.dense[i] = (at_rows, at_columns, depth.half())
+        self.measured = {"seconds": round(time.time() - started, 1), "share": round(float(np.mean(share)), 4) if share else 0.0,
+                         "surface_points": 0 if self.surface is None else len(self.surface[0])}
+        say("measured", **self.measured)
+        del engine, agreed
+        torch.cuda.empty_cache()
 
     def _initialize(self, arrays):
         config, device = self.config, self.device
@@ -207,6 +262,13 @@ class Scene:
             extra = centres.mean(0) + (torch.rand((20000, 3), generator=generator) - 0.5) * 6 * self.radius
             xyz = torch.cat((xyz, extra))
             rgb = torch.cat((rgb, torch.full((len(extra), 3), 0.5)))
+        if self.surface is not None:
+            # At most half the room goes to the measured surface: the rest is for what the fitting finds out.
+            points, colours = self.surface[0].cpu(), self.surface[1].cpu()
+            if len(points) > self.cap // 2:
+                keep = torch.randperm(len(points), generator=generator)[:self.cap // 2]
+                points, colours = points[keep], colours[keep]
+            xyz, rgb = torch.cat((xyz, points)), torch.cat((rgb, colours))
         if len(xyz) > self.cap:
             keep = torch.randperm(len(xyz), generator=generator)[:self.cap]
             xyz, rgb = xyz[keep], rgb[keep]
@@ -276,8 +338,9 @@ class Scene:
         degree = min(step // 1000, config["sh_degree"])
         anchors = self.anchors[index]
         use_depth = config["depth_weight"] > 0 and len(anchors) > 0
+        dense = self.dense[index]
         image, alpha, info = self.render(self.viewmats[index], self.intrinsics[index], frame["width"],
-                                         frame["height"], degree=degree, depth=use_depth)
+                                         frame["height"], degree=degree, depth=use_depth or dense is not None)
         rgb = image[..., :3]
         if config["exposure"]:
             transform = self.colour_transform(index)
@@ -294,6 +357,16 @@ class Scene:
             valid = rendered > 1e-6
             if valid.any():
                 loss = loss + config["depth_weight"] * (1.0 / rendered[valid] - 1.0 / anchors[valid, 2]).abs().mean()
+        if dense is not None:
+            at_rows, at_columns, measured = dense
+            shown = image[..., 3][at_rows][:, at_columns]
+            valid = (measured > 0) & (shown > 1e-6)
+            first, last = config["dense_depth_weight"]
+            weight = first * (last / first) ** min(1.0, step / max(1, config["steps"]))
+            # Relative error, limited so that a wrong match cannot pull hard. Averaged over the whole photo:
+            # one with little measured depth has little say.
+            error = (torch.log(shown.clamp_min(1e-6)) - torch.log(measured.float().clamp_min(1e-6))).abs().clamp_max(0.5)
+            loss = loss + weight * (error * valid).sum() / valid.numel()
         loss = loss + config["opacity_reg"] * torch.sigmoid(self.splats["opacities"]).mean()
         loss = loss + config["scale_reg"] * torch.exp(self.splats["scales"]).mean()
         if config["exposure"]:
