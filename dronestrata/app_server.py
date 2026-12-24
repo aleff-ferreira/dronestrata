@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import mimetypes
@@ -150,6 +151,8 @@ PRIMARY_ROUTES = {
         "/api/project/mission",
         "/api/journey/event",
         "/api/map/report",
+        "/api/map/accuracy-plan",
+        "/api/map/accuracy-review",
         "/api/map/evidence-disposition",
         "/api/waypoint/discover",
         "/api/waypoint/analyze",
@@ -488,6 +491,15 @@ class DroneStrataHandler(BaseHTTPRequestHandler):
                 return
             if parsed.path in {"/api/journey/event", "/api/workflow/event"}:
                 self._journey_event(payload)
+                return
+            if parsed.path == "/api/map/accuracy-plan":
+                from .delivery_accuracy import admit
+                raw = base64.b64decode(str(payload.get("survey_base64") or ""), validate=True)
+                self._json(HTTPStatus.OK, admit(raw, payload.get("plan", {})))
+                return
+            if parsed.path == "/api/map/accuracy-review":
+                with WORKFLOW_LOCK:
+                    self._map_accuracy_review(payload)
                 return
             if parsed.path == "/api/map/report":
                 self._map_compliance_report(payload)
@@ -1790,6 +1802,30 @@ class DroneStrataHandler(BaseHTTPRequestHandler):
             return None
         return run_id, run_dir
 
+    def _map_accuracy_review(self, payload: dict) -> None:
+        from . import delivery_accuracy as assessment
+        resolved = self._resolve_run_root(payload)
+        if resolved is None:
+            return
+        run_id, root = resolved
+        run = PROJECTS.run(run_id)
+        if run.get("running"):
+            raise WorkflowConflict("Complete the map build before assessing its delivery")
+        contract = run.get("product") or {}
+        if not contract.get("accuracy_plan_id"):
+            self._json(HTTPStatus.OK, {"state": "not_tested"})
+            return
+        if "marks_base64" in payload:
+            marks = base64.b64decode(str(payload["marks_base64"]), validate=True)
+            report = assessment.review(root, contract, marks)
+            PROJECTS.register_artifacts(run_id, root, [root / assessment.REPORT])
+        else:
+            report = assessment.read_current(root, contract)
+        if not report:
+            self._json(HTTPStatus.OK, {"state":"insufficient_evidence","reason":contract.get("accuracy_unavailable")})
+            return
+        self._json(HTTPStatus.OK, assessment.receipt(root, contract, report))
+
     def _map_compliance_report(self, payload: dict) -> None:
         resolved = self._resolve_run_root(payload)
         if resolved is None:
@@ -1894,13 +1930,25 @@ class DroneStrataHandler(BaseHTTPRequestHandler):
                     + "; ".join(str(item.get("message")) for item in identity_issues)
                 )
 
+        from . import delivery_accuracy as assessment
+        measured = None
+        if isinstance(product_contract, dict) and product_contract.get("accuracy_plan_id"):
+            measured = assessment.read_current(Path(run["run_dir"]), product_contract)
+        if payload.get("require_measured_accuracy") and (not measured or measured["state"] != "measured_pass"):
+            raise ValueError("Measured delivery requires a passing independent assessment for these exact products")
+        if payload.get("require_measured_accuracy") and measured.get("evidence_kind") != "field":
+            raise ValueError("Measured field delivery requires a plan registered as field evidence")
+        if payload.get("require_measured_accuracy") and run.get("product_status") != "accepted":
+            raise ValueError("Measured field delivery requires a product accepted without a QA override")
+        accuracy_bytes = assessment.encoded(measured) if measured else None
+
         delivery_format = str(payload.get("format") or "").strip().lower()
         if delivery_format:
             plugin_exporter = plugin_seam.REGISTRY.exporters.get(delivery_format)
             if plugin_exporter is not None:
                 # Runs only after the product-identity gate above; a plugin
                 # exporter can never deliver bytes that failed verification.
-                plugin_exporter(self, payload, {"run": run, "project": PROJECTS.snapshot()})
+                plugin_exporter(self, payload, {"run": run, "project": PROJECTS.snapshot(), "accuracy": measured})
                 return
 
         project = PROJECTS.snapshot()
@@ -1915,6 +1963,11 @@ class DroneStrataHandler(BaseHTTPRequestHandler):
             "environment": _delivery_safe(environment_summary()),
             "operator_notes": payload.get("operator_notes", ""),
         }
+        report["measured_accuracy"] = ({
+            "state":measured["state"], "scope":measured["claim"], "evidence_kind":measured["evidence_kind"], "report_sha256":assessment.digest(accuracy_bytes),
+            "report":"qa/accuracy_report.json", "survey_sha256":measured["survey_sha256"],
+            "marks_sha256":measured["marks_sha256"], "raster_sha256":measured["raster_sha256"],
+        } if measured else {"state":"not_tested"})
         export_root = (OP_LOG_DIR / "exports").resolve(strict=False)
         export_root.mkdir(parents=True, exist_ok=True)
         safe_project = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in str(project.get("name") or "dronestrata"))[:56]
@@ -1929,7 +1982,23 @@ class DroneStrataHandler(BaseHTTPRequestHandler):
             path = PROJECTS.resolve_artifact(str(record.get("artifact_id") or ""))
             if path is None or (not include_rejected and "quarantine" in {part.lower() for part in path.parts}):
                 continue
+            if ".accuracy" in path.parts or (accuracy_bytes and path.resolve() == (Path(run["run_dir"])/assessment.REPORT).resolve()):
+                continue
             artifact_files.append((record, path))
+        expected_bytes = {}
+        if isinstance(product_contract, dict):
+            for group in (product_contract.get("artifacts") or {}, (product_contract.get("bundle") or {}).get("artifacts") or {}):
+                for item in group.values():
+                    if isinstance(item, dict) and item.get("path") and item.get("content_sha256"):
+                        expected_bytes[Path(item["path"]).resolve()] = item["content_sha256"]
+        if accuracy_bytes:
+            selected = {p.resolve() for _,p in artifact_files}
+            root = Path(run["run_dir"]).resolve()
+            for path in expected_bytes:
+                if path not in selected:
+                    if root not in path.parents:
+                        raise ValueError("Product artifact is outside the selected run")
+                    artifact_files.append(({},path))
         source_bytes = sum(path.stat().st_size for _, path in artifact_files)
         export_free = shutil.disk_usage(export_root).free
         if export_free < source_bytes + 512 * 1024**2:
@@ -1959,12 +2028,24 @@ class DroneStrataHandler(BaseHTTPRequestHandler):
         try:
             with zipfile.ZipFile(staging, "w", allowZip64=True) as bundle:
                 bundle.writestr("delivery.json", json.dumps(report, indent=2, sort_keys=True))
+                if accuracy_bytes:
+                    name = "qa/accuracy_report.json"
+                    used_names.add(name)
+                    bundle.writestr(name, accuracy_bytes)
+                    checksums.append(f"{assessment.digest(accuracy_bytes)}  {name}")
                 for record, path in artifact_files:
                     arcname = arcname_for(record, path)
-                    digest = _sha256_path(path)
-                    checksums.append(f"{digest}  {arcname}")
-                    compression = zipfile.ZIP_STORED if path.suffix.lower() in {".tif", ".tiff", ".jpg", ".jpeg", ".png", ".zip"} else zipfile.ZIP_DEFLATED
-                    bundle.write(path, arcname, compress_type=compression)
+                    entry = zipfile.ZipInfo.from_file(path, arcname)
+                    entry.compress_type = zipfile.ZIP_STORED if path.suffix.lower() in {".tif", ".tiff", ".jpg", ".jpeg", ".png", ".zip"} else zipfile.ZIP_DEFLATED
+                    hashed = hashlib.sha256()
+                    with path.open("rb") as source, bundle.open(entry, "w", force_zip64=True) as archived:
+                        for block in iter(lambda: source.read(4 * 1024 * 1024), b""):
+                            hashed.update(block)
+                            archived.write(block)
+                    value = hashed.hexdigest()
+                    if path.resolve() in expected_bytes and value != expected_bytes[path.resolve()]:
+                        raise ValueError("Archived product bytes changed after validation")
+                    checksums.append(f"{value}  {arcname}")
                 bundle.writestr("checksums.sha256", "\n".join(checksums) + ("\n" if checksums else ""))
             os.replace(staging, destination)
         finally:
@@ -2132,6 +2213,11 @@ def _map_georeference_preflight(config: Any, inspection: Any) -> dict[str, Any]:
             "status": "unreferenced_diagnostic_allowed",
             "message": "UTM publication is disabled by an explicit expert override.",
         }
+    if mode == "gcp" and getattr(config, "accuracy_plan_id", None):
+        from . import delivery_accuracy as assessment
+        points, _ = assessment.admitted(config.accuracy_plan_id)
+        assessment.control_files(points)
+        return {"ok": True, "status":"frozen_ground_control", "message":"Only surveyed controls will be fitted"}
     if mode == "gcp":
         missing = [
             label
@@ -2412,6 +2498,8 @@ def _persist_map_snapshot_locked(status: dict[str, Any]) -> None:
     candidates = set(_flatten_artifact_paths(product or {}))
     if not accepted_product:
         candidates.update(_flatten_artifact_paths(status.get("artifacts") or {}))
+    if (product or {}).get("accuracy_plan_id") and (run_dir / "QA/accuracy_report.json").is_file():
+        candidates.add(str(run_dir / "QA/accuracy_report.json"))
     for name in ("dronestrata_map_run.json", "manifest.json", "run.json"):
         path = run_dir / name
         if path.is_file():

@@ -151,9 +151,13 @@ class MapBuildConfig:
     photo_selection_policy: str = "safe_auto"
     excluded_images: list[str] = field(default_factory=list)
     photo_preflight_signature: str | None = None
+    accuracy_plan_id: str | None = None
 
     def to_json(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        if self.accuracy_plan_id is None:
+            data.pop("accuracy_plan_id")
+        return data
 
 
 def resolve_colmap_ortho_resolution_m(
@@ -3128,6 +3132,7 @@ class MapBuildManager:
                 spatial_max_num_neighbors=config.gps_max_degree if use_graph_bounds else None,
                 acquisition_manifest=config.acquisition_manifest,
                 resume_run_dir=resume_run_dir,
+                **({"accuracy_plan_id": config.accuracy_plan_id} if config.accuracy_plan_id else {}),
             ):
                 with self.lock:
                     if update.get("ortho_path") and update.get("run_dir"):
@@ -3563,6 +3568,7 @@ class MapBuildManager:
                 pilot_count=None,
                 make_sparse_cloud=True,
                 georef_mode=config.georef_mode,
+                **({"accuracy_plan_id": config.accuracy_plan_id} if config.accuracy_plan_id else {}),
                 gcp_def=config.gcp_def,
                 gcp_meas=config.gcp_meas,
                 zoomF=_dense_params(config.dense_quality)[0],
@@ -4003,6 +4009,15 @@ def config_from_payload(payload: Mapping[str, Any], inspection: PhotoSetInspecti
     if engine not in {"micmac", "colmap", "odm"} and engine not in _PLUGIN_ENGINES:
         raise ValueError(f"Unknown map engine: {engine!r}.")
     data["engine"] = engine
+    if data.get("accuracy_plan_id"):
+        from . import delivery_accuracy
+        if engine not in {"colmap", "micmac"}:
+            raise ValueError("Delivered-map assessment requires COLMAP or MicMac")
+        if data.get("gcp_def") or data.get("gcp_meas"):
+            raise ValueError("Assessed builds use the roles in the frozen survey")
+        if engine == "colmap" and data.get("georef_mode") == "gcp":
+            raise ValueError("COLMAP uses camera georeferencing. Use MicMac for a control-only fit.")
+        delivery_accuracy.admitted(data["accuracy_plan_id"])
     acquisition_manifest = data.get("acquisition_manifest")
     if acquisition_manifest is not None:
         if not isinstance(acquisition_manifest, Mapping):

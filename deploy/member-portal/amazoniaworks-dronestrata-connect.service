@@ -1,0 +1,17 @@
+[Unit]
+Description=AmazoniaWorks DroneStrata outbound member connection
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/nexus/amazoniaworks/dronestrata/dronesuit
+Environment=DRONESTRATA_PORTAL_ROOT=%h/.local/share/amazoniaworks-dronestrata/data
+EnvironmentFile=%h/.config/amazoniaworks-dronestrata/connector.env
+ExecStart=%h/.local/share/amazoniaworks-dronestrata/connector/bin/python -m dronestrata.member_portal.bridge
+Restart=always
+RestartSec=4
+UMask=0077
+NoNewPrivileges=true
+MemoryMax=512M
+
+[Install]
+WantedBy=default.target

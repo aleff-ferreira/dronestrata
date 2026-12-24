@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 from __future__ import annotations
 
+import json
+from pathlib import Path
+import subprocess
+
 import numpy as np
 
 from dronestrata import common_domain_audit
@@ -51,3 +55,71 @@ def test_common_domain_keeps_candidate_missing_pixels_in_denominator() -> None:
         result["candidate_vs_baseline_fixed_domain_displacement"]["method_version"]
         == DISPLACEMENT_METHOD_VERSION
     )
+
+
+def _check_gdal_grid(tmp: Path) -> None:
+    common_domain_audit._configure_managed_gdal_data()
+    from osgeo import gdal, osr
+
+    gdal.UseExceptions()
+    crs = osr.SpatialReference()
+    crs.ImportFromEPSG(32720)
+    reference = tmp / "reference.tif"
+    crop = tmp / "crop.tif"
+    domain = tmp / "domain.tif"
+    driver = gdal.GetDriverByName("GTiff")
+    ds = driver.Create(str(reference), 128, 128, 4, gdal.GDT_Byte)
+    affine = (442000, 0.1, 0, 9111000, 0, -0.1)
+    ds.SetGeoTransform(affine)
+    ds.SetProjection(crs.ExportToWkt())
+    ds.GetRasterBand(4).SetColorInterpretation(gdal.GCI_AlphaBand)
+    ds.GetRasterBand(4).Fill(255)
+    ds.Close()
+    gdal.Translate(str(crop), str(reference), srcWin=[32, 0, 96, 128]).Close()
+    output = tmp / "report.json"
+    common_domain_audit.audit_common_domain(reference, crop, output)
+    result = json.loads(output.read_text())
+    assert result["candidate_missing_fraction"] == 0.25
+    assert result["grid"]["source"] == "baseline"
+    assert result["expected_pixel_count"] == 128 * 128
+
+    mask = driver.Create(str(domain), 128, 128, 1, gdal.GDT_Byte)
+    mask.SetProjection(crs.ExportToWkt())
+    mask.SetGeoTransform(affine)
+    values = np.ones((128, 128), np.uint8)
+    values[:, :32] = 255
+    mask.GetRasterBand(1).SetNoDataValue(255)
+    mask.GetRasterBand(1).WriteArray(values)
+    mask.Close()
+    common_domain_audit.audit_common_domain(reference, crop, output, expected_domain_path=domain)
+    result = json.loads(output.read_text())
+    assert result["expected_pixel_count"] == 96 * 128
+    assert result["candidate_missing_fraction"] == 0
+    assert len(result["expected_domain_sha256"]) == 64
+    assert result["grid"]["source"] == "expected_domain"
+
+    crs.ImportFromEPSG(32620)
+    mask = gdal.Open(str(domain), gdal.GA_Update)
+    mask.SetProjection(crs.ExportToWkt())
+    mask.Close()
+    try:
+        common_domain_audit.audit_common_domain(reference, crop, output, expected_domain_path=domain)
+    except ValueError as exc:
+        assert "overlap" in str(exc)
+    else:
+        raise AssertionError("Opposite-hemisphere mask at the same numeric coordinates was accepted")
+
+
+def test_locked_domain_through_managed_gdal(tmp_path: Path) -> None:
+    import pytest
+
+    root = Path(__file__).resolve().parents[1]
+    python = root / ".dronestrata_tools/env_colmap/bin/python"
+    if not python.is_file():
+        pytest.skip("Managed GDAL interpreter unavailable")
+    subprocess.run([
+        str(python), "-B", "-c",
+        "import runpy,sys; from pathlib import Path; "
+        "runpy.run_path(sys.argv[1])['_check_gdal_grid'](Path(sys.argv[2]))",
+        str(Path(__file__).resolve()), str(tmp_path),
+    ], cwd=root, check=True)

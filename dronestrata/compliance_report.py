@@ -68,6 +68,13 @@ def collect_report_inputs(run_dir: Path) -> dict[str, Any]:
         return _load_json(path) if parse else record
 
     inputs["contract"] = bind("product_contract", qa_dir / "product_contract.json")
+    if (inputs["contract"] or {}).get("accuracy_plan_id"):
+        from . import delivery_accuracy
+        report = delivery_accuracy.read_current(run_dir, inputs["contract"])
+        if report:
+            inputs["accuracy"] = report
+            inputs["artifacts"]["delivered_accuracy"] = {"path":delivery_accuracy.REPORT,
+                                                        "sha256":delivery_accuracy.digest(delivery_accuracy.encoded(report))}
     inputs["stats"] = bind("qa_stats", debug_dir / "stats.json")
     inputs["evidence_store"] = bind("evidence_store", run_dir / "evidence" / "evidence_store.json")
     inputs["fusion_policy"] = bind("fusion_policy", debug_dir / "fusion_policy.json")
@@ -206,11 +213,16 @@ def render_report_html(inputs: Mapping[str, Any], *, generated_at: str | None = 
             ("Battery segments", _fmt(estimate.get("battery_segments"))),
         ]) + "<p>The plan is advisory evidence only; the pilot verifies airspace, terrain, obstacles, weather, and battery before any flight.</p>"))
 
-    parts.append(_section("Accuracy statement", (
-        "<p>Reported residuals are camera-reference residuals, not independent survey accuracy. "
-        "Without ground control points or independent checkpoints, absolute accuracy is an "
-        "expectation, not a validated result. Relative confidence products are separate evidence.</p>"
-    )))
+    measured = inputs.get("accuracy")
+    if measured:
+        parts.append(_section("Delivered-map accuracy", _kv_table(
+            [("Engineering assessment", str(measured["state"])), ("Survey SHA-256", measured["survey_sha256"])]
+            + [(k.upper() if k=="dsm" else k.title(),str(measured[k]["state"]))
+               for k in ("camera","ortho","dsm","coverage","seams")]
+        )))
+    else:
+        parts.append(_section("Accuracy statement", "<p>Independent survey accuracy has not been measured for this delivery. "
+                              "The report records camera-reference residuals and relative confidence separately.</p>"))
 
     artifact_rows = "".join(
         f"<tr><td>{html.escape(key)}</td><td class='mono'>{html.escape(record['sha256'])}</td></tr>"
